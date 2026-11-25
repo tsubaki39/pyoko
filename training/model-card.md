@@ -7,11 +7,11 @@ tags: [rust, viseme, audio, vrm, live2d]
 
 # Pyoko acoustic frontend
 
-A 150 → 96 → 48 → 8 causal EMA-CMN MLP for the Pyoko Rust engine. Its
-little-endian `acoustic.pyk` (`PYK2`) file contains row-major float32 weights,
-with no Python, ML framework or GPU needed at inference. The input applies
-causal speech-weighted exponential moving average cepstral mean subtraction
-(EMA-CMN) over the 24 spectral bands and packs five strided frames
+A 150 → 96 → 48 → 8 causal EMA-CMVN MLP for the Pyoko Rust engine. Its
+little-endian `acoustic.pyk` (`PYK2`) file contains column-broadcast float32
+weights, with no Python, ML framework or GPU needed at inference. The input applies
+causal speech-weighted exponential moving average cepstral mean and variance
+normalization (EMA-CMVN) over the 24 spectral bands and packs five strided frames
 (`[t-6, t-4, t-2, t-1, t]`). The outputs are five vowel logits (A/I/U/E/O)
 and closure, accent and breath logits.
 
@@ -24,8 +24,9 @@ from [THCHS-30 Segment](https://huggingface.co/datasets/changelinglab/thchs30-se
 Apache-2.0, based on [CSLT's THCHS-30](https://www.openslr.org/18) and
 the anyspeech alignments. The Apache-2.0
 [Japanese HuBERT phoneme CTC model](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2)
-performs CTC Viterbi forced alignment against reference kana/romaji transcripts
-on Japanese FLEURS speech.
+performs CTC forced alignment (`torchaudio`) against `pyopenjtalk-plus`
+phoneme transcripts on Japanese FLEURS speech, alongside `cn2an` + `pypinyin-g2pW`
+for Mandarin G2P and `Whisper tiny` attention timestamps.
 Pinyin, kana readings, and phoneme classes map to the five visemes. Closure, prosodic
 accent and breath targets combine aligned bilabial intervals and signal-based estimates.
 

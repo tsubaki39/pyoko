@@ -18,6 +18,7 @@ profiles = ["dep:serde", "dep:serde_json"]
 offline = ["dep:clap", "dep:glam", "dep:gltf", "dep:hound", "profiles"]
 
 [dependencies]
+biquad = "0.6"
 clap = { version = "4.5", features = ["derive"], optional = true }
 glam = { version = "0.34", optional = true }
 gltf = { version = "1.4", default-features = false, features = ["extensions", "names"], optional = true }
@@ -32,7 +33,6 @@ name = "pyoko"
 path = "src/bin/pyoko.rs"
 required-features = ["offline"]
 
-[[bin]]
-name = "pyoko-features"
-path = "src/bin/features.rs"
-required-features = ["offline"]
+[profile.release]
+lto = "thin"
+codegen-units = 1

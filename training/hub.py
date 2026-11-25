@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Fetch pinned inputs or publish trained artifacts to an explicit HF repo."""
 import argparse
+import shutil
 import subprocess
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 
 WHISPER = "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
 FLEURS = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
 LANGUAGES = ("cmn_hans_cn", "ja_jp")
 THCHS = "c8b881592bd339e9cf0483e9d686c832d4e60361"
 JAPANESE_TEACHER = "f38383fcd1871577f8bb26d7007452916bd2db9d"
+G2PW = "fb4784f7dce8466a53dd4f3552f5a4c5b657b90c"
+BERT_CHINESE = "8f23c25b06e129b6c986331a13d8d025a92cf0ea"
 THCHS_TRAIN = "data/train-00000-of-00005.parquet"
 THCHS_VALIDATION = "data/val-00000-of-00001.parquet"
 WHISPER_FILES = [
@@ -20,6 +24,27 @@ WHISPER_FILES = [
 
 def hf(*args):
     subprocess.run(["hf", *map(str, args)], check=True)
+
+
+def unpack_g2pw(archive, target):
+    """Extract G2PWModel-v2-onnx.zip into target without nesting the top folder."""
+    if (target / "version").is_file():
+        return
+    staging = target.with_name(f"{target.name}.tmp")
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            parts = PurePosixPath(info.filename).parts
+            rel = PurePosixPath(*parts[1:]) if len(parts) > 1 else PurePosixPath(*parts)
+            dest = staging / Path(*rel.parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+    shutil.rmtree(target, ignore_errors=True)
+    staging.replace(target)
 
 
 def main():
@@ -44,6 +69,13 @@ def main():
         hf("download", "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2", "--revision", JAPANESE_TEACHER,
            "--local-dir", args.data / "japanese-hubert-v2", "config.json", "preprocessor_config.json",
            "vocab.json", "model.safetensors", "README.md")
+        g2pw_archive = args.data / "g2pw-archive"
+        hf("download", "YC-Chen/g2pW", "--revision", G2PW,
+           "--local-dir", g2pw_archive, "G2PWModel-v2-onnx.zip")
+        unpack_g2pw(g2pw_archive / "G2PWModel-v2-onnx.zip", args.data / "g2pw")
+        hf("download", "google-bert/bert-base-chinese", "--revision", BERT_CHINESE,
+           "--local-dir", args.data / "bert-base-chinese",
+           "config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt")
     else:
         files = ("acoustic.pyk", "metrics.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE")
         for name in files:

@@ -14,8 +14,79 @@ use gltf::{
         validation::{Checked::Valid, USize64},
     },
 };
-use serde_json::{Map, Value, json};
-use std::{borrow::Cow, error::Error};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::{borrow::Cow, collections::BTreeMap, error::Error};
+
+#[derive(Serialize)]
+struct VrmaNodeRef {
+    node: Index<Node>,
+}
+
+#[derive(Serialize)]
+struct VrmaExpressions<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    preset: BTreeMap<&'a str, VrmaNodeRef>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    custom: BTreeMap<&'a str, VrmaNodeRef>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VrmaHumanoid {
+    human_bones: BTreeMap<&'static str, VrmaNodeRef>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VrmaExtension<'a> {
+    spec_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expressions: Option<VrmaExpressions<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    humanoid: Option<VrmaHumanoid>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
+enum Motion3Segment {
+    Kind(u8),
+    Scalar(f64),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Motion3Curve<'a> {
+    target: &'static str,
+    id: &'a str,
+    segments: Vec<Motion3Segment>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Motion3Meta {
+    duration: f64,
+    fps: u32,
+    #[serde(rename = "Loop")]
+    is_loop: bool,
+    are_beziers_restricted: bool,
+    curve_count: usize,
+    total_segment_count: usize,
+    total_point_count: usize,
+    user_data_count: usize,
+    total_user_data_size: usize,
+    fade_in_time: f64,
+    fade_out_time: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Motion3<'a> {
+    version: u32,
+    meta: Motion3Meta,
+    curves: Vec<Motion3Curve<'a>>,
+    user_data: [(); 0],
+}
 
 struct Track<'a> {
     id: &'a str,
@@ -82,12 +153,12 @@ impl Clip {
     }
 
     /// Serializes Cubism v3 parameter curves, with linear segments.
-    pub fn motion3(
+    pub fn motion3_document<'a>(
         &self,
-        profile: &Profile,
+        profile: &'a Profile,
         mask: TrackMask,
         tolerance: f32,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Motion3<'a>, CompileError> {
         validate_tolerance(tolerance)?;
         let mut curves = Vec::new();
         let mut segments_count = 0;
@@ -98,27 +169,51 @@ impl Clip {
         for track in tracks {
             segments_count += indices.len() - 1;
             points += indices.len();
-            let mut segments = vec![json!(0), json!(track.values[0])];
+            let mut segments = Vec::with_capacity(2 + (indices.len() - 1) * 3);
+            segments.push(Motion3Segment::Kind(0));
+            segments.push(Motion3Segment::Scalar(f64::from(track.values[0])));
             for &index in &indices[1..] {
-                segments.extend([
-                    json!(0),
-                    json!(self.frames[index].seconds()),
-                    json!(track.values[index]),
-                ]);
+                segments.push(Motion3Segment::Kind(0));
+                segments.push(Motion3Segment::Scalar(self.frames[index].seconds()));
+                segments.push(Motion3Segment::Scalar(f64::from(track.values[index])));
             }
-            curves.push(json!({"Target":"Parameter","Id":track.id,"Segments":segments}));
+            curves.push(Motion3Curve {
+                target: "Parameter",
+                id: track.id,
+                segments,
+            });
         }
-        Ok(json!({
-            "Version": 3,
-            "Meta": {
-                "Duration": self.duration_seconds(), "Fps": TICK_HZ, "Loop": false,
-                "AreBeziersRestricted": true, "CurveCount": curves.len(),
-                "TotalSegmentCount": segments_count, "TotalPointCount": points,
-                "UserDataCount": 0, "TotalUserDataSize": 0, "FadeInTime": 0.0, "FadeOutTime": 0.0
+        Ok(Motion3 {
+            version: 3,
+            meta: Motion3Meta {
+                duration: self.duration_seconds(),
+                fps: TICK_HZ,
+                is_loop: false,
+                are_beziers_restricted: true,
+                curve_count: curves.len(),
+                total_segment_count: segments_count,
+                total_point_count: points,
+                user_data_count: 0,
+                total_user_data_size: 0,
+                fade_in_time: 0.0,
+                fade_out_time: 0.0,
             },
-            "Curves": curves,
-            "UserData": []
-        }))
+            curves,
+            user_data: [],
+        })
+    }
+
+    /// Serializes Cubism v3 parameter curves, with linear segments.
+    pub fn motion3(
+        &self,
+        profile: &Profile,
+        mask: TrackMask,
+        tolerance: f32,
+    ) -> Result<Value, CompileError> {
+        Ok(serde_json::to_value(
+            self.motion3_document(profile, mask, tolerance)?,
+        )
+        .expect("Motion3 serialization is infallible"))
     }
 
     /// Exports GLB with VRMC_vrm_animation 1.0. `head.pitch` and `head.yaw` are
@@ -135,9 +230,8 @@ impl Clip {
             .into_iter()
             .partition(|track| matches!(track.id, "head.pitch" | "head.yaw"));
         let mut gltf = Gltf::default();
-        let mut extension = json!({"specVersion":"1.0"});
-        let mut presets = Map::new();
-        let mut custom = Map::new();
+        let mut preset = BTreeMap::new();
+        let mut custom = BTreeMap::new();
         if !expressions.is_empty() {
             for track in &mut expressions {
                 if matches!(track.id, "lookUp" | "lookDown" | "lookLeft" | "lookRight") {
@@ -160,23 +254,16 @@ impl Clip {
                 let table = match id {
                     "aa" | "ih" | "ou" | "ee" | "oh" | "happy" | "angry" | "sad" | "relaxed"
                     | "surprised" | "blink" | "blinkLeft" | "blinkRight" | "neutral" => {
-                        &mut presets
+                        &mut preset
                     }
                     _ => &mut custom,
                 };
-                table.insert(id.to_owned(), json!({"node":node}));
+                table.insert(id, VrmaNodeRef { node });
             }
         }
-        if !presets.is_empty() || !custom.is_empty() {
-            let mut expressions = Map::new();
-            if !presets.is_empty() {
-                expressions.insert("preset".into(), Value::Object(presets));
-            }
-            if !custom.is_empty() {
-                expressions.insert("custom".into(), Value::Object(custom));
-            }
-            extension["expressions"] = Value::Object(expressions);
-        }
+        let expressions = (!preset.is_empty() || !custom.is_empty())
+            .then_some(VrmaExpressions { preset, custom });
+        let mut humanoid = None;
         if !head.is_empty() {
             let pitch = head.iter().find(|track| track.id == "head.pitch");
             let yaw = head.iter().find(|track| track.id == "head.yaw");
@@ -204,7 +291,7 @@ impl Clip {
             );
             let times = self.times(&indices)?;
             let (head, bones) = gltf.humanoid();
-            extension["humanoid"] = json!({"humanBones":bones});
+            humanoid = Some(VrmaHumanoid { human_bones: bones });
             let input = gltf.time_accessor(&times);
             let output = gltf.accessor(
                 indices.iter().flat_map(|&i| rotations[i].to_array()),
@@ -214,7 +301,11 @@ impl Clip {
             );
             gltf.channel(head, Property::Rotation, input, output);
         }
-        gltf.glb(extension)
+        gltf.glb(VrmaExtension {
+            spec_version: "1.0",
+            expressions,
+            humanoid,
+        })
     }
 
     fn times(&self, indices: &[usize]) -> Result<Vec<f32>, CompileError> {
@@ -276,8 +367,8 @@ impl Gltf {
             count: USize64(count as u64),
             component_type: Valid(GenericComponentType(ComponentType::F32)),
             type_: Valid(kind),
-            min: range.map(|[min, _]| json!([min])),
-            max: range.map(|[_, max]| json!([max])),
+            min: range.map(|[min, _]| serde_json::to_value([min]).expect("finite float array serializes")),
+            max: range.map(|[_, max]| serde_json::to_value([max]).expect("finite float array serializes")),
             normalized: false,
             sparse: None,
             name: None,
@@ -325,7 +416,7 @@ impl Gltf {
         });
     }
 
-    fn humanoid(&mut self) -> (Index<Node>, Map<String, Value>) {
+    fn humanoid(&mut self) -> (Index<Node>, BTreeMap<&'static str, VrmaNodeRef>) {
         // VRM axes, required joints, and a metre-scale T pose.
         let skeleton = [
             ("hips", [0.0, 0.9, 0.0], None),
@@ -363,12 +454,12 @@ impl Gltf {
         let bones = skeleton
             .iter()
             .zip(indices)
-            .map(|(&(name, _, _), node)| (name.into(), json!({"node":node})))
+            .map(|(&(name, _, _), node)| (name, VrmaNodeRef { node }))
             .collect();
         (indices[2], bones)
     }
 
-    fn glb(mut self, extension: Value) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn glb(mut self, extension: VrmaExtension<'_>) -> Result<Vec<u8>, Box<dyn Error>> {
         const EXTENSION: &str = "VRMC_vrm_animation";
         self.document.asset = Asset {
             generator: Some("Pyoko".into()),
@@ -382,7 +473,7 @@ impl Gltf {
         }));
         self.document.extensions_used.push(EXTENSION.into());
         self.document.extensions = Some(gltf::json::extensions::Root {
-            others: Map::from_iter([(EXTENSION.into(), extension)]),
+            others: Map::from_iter([(EXTENSION.into(), serde_json::to_value(extension)?)]),
         });
         self.document.push(Buffer {
             byte_length: USize64(self.binary.len() as u64),

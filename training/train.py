@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
 """Train the 150×96×48×8 causal EMA-CMN student on aligned Mandarin and Japanese PCM."""
 import argparse
+import ctypes
 import hashlib
 import io
 import json
 import math
 import os
-import re
 import shutil
 import struct
-import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
 import soundfile as sf
 import torch
-from pykakasi import kakasi
-from pypinyin import lazy_pinyin
+import torchaudio
 from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.signal import resample_poly
 from torch import nn
 from transformers import AutoTokenizer, WhisperFeatureExtractor, WhisperModel
 
 from hub import FLEURS, JAPANESE_TEACHER, LANGUAGES, THCHS, THCHS_TRAIN, THCHS_VALIDATION, WHISPER
-from phones import JapanesePhoneTeacher, labeled_phones, select_device
+from phones import (
+    JapanesePhoneTeacher,
+    MandarinG2P,
+    japanese_pronunciation,
+    labeled_phones,
+    select_device,
+)
 
 RATE = 16_000
-BANDS = 24
 FEATURES = 30
 STRIDED_LAGS = (6, 4, 2, 1, 0)
 INPUTS = FEATURES * len(STRIDED_LAGS)
@@ -38,68 +42,125 @@ VOWELS = "aiueo"
 SEED = 1729
 TIMED_DATA = ("thchs30", "ja_phone_ctc")
 FEATURE_ARRAYS = ("x", "vowel", "confidence", "controls", "closure_mask")
-CACHE_VERSION = 2
-EMA_ALPHA_ACTIVE = 0.015
-EMA_ALPHA_IDLE = 0.001
-SPECTRUM_BIN_EDGES = (
-    1, 4, 6, 8, 10, 12, 14, 16, 19, 22, 26, 31, 37, 44, 51, 59, 68, 78, 90, 104, 120, 140, 162,
-    194, 257,
-)
+CACHE_VERSION = 4
 
 
-class FeatureReader:
-    def __init__(self, program):
-        self.pipe = subprocess.Popen([str(program.resolve())], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.pipe.stdin.close()
-        self.pipe.stdout.close()
-        self.pipe.wait()
-
-    def __call__(self, audio):
-        self.pipe.stdin.write(struct.pack("<I", len(audio)))
-        self.pipe.stdin.write(audio.astype("<f4", copy=False).tobytes())
-        self.pipe.stdin.flush()
-        raw_count = self.pipe.stdout.read(4)
-        if len(raw_count) != 4:
-            raise RuntimeError("Rust feature extractor terminated")
-        count, = struct.unpack("<I", raw_count)
-        return np.frombuffer(self.pipe.stdout.read(count * FEATURES * 4), "<f4").reshape(count, FEATURES)
+def default_library_path():
+    if os.name == "nt":
+        name = "pyoko_c.dll"
+    elif sys.platform == "darwin":
+        name = "libpyoko_c.dylib"
+    else:
+        name = "libpyoko_c.so"
+    return Path("target/release") / name
 
 
-def pronunciation(text, lang, converter):
+class RustFrontend:
+    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and EMA-CMVN."""
+
+    def __init__(self, library_path):
+        resolved = Path(library_path).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(
+                f"missing {resolved}; run `cargo build -p pyoko-c --release` first"
+            )
+        self.lib = ctypes.CDLL(str(resolved))
+        self.lib.pyoko_extract_features.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        self.lib.pyoko_extract_features.restype = ctypes.c_ssize_t
+        self.lib.pyoko_ema_strided.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        self.lib.pyoko_ema_strided.restype = ctypes.c_int32
+        self.lib.pyoko_dsp_vowels.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.pyoko_dsp_vowels.restype = ctypes.c_int32
+        self.lib.pyoko_create_with_weights.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+        ]
+        self.lib.pyoko_create_with_weights.restype = ctypes.c_void_p
+        self.lib.pyoko_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.pyoko_destroy.restype = None
+
+    def extract_features(self, audio, sample_rate=RATE):
+        pcm = np.ascontiguousarray(audio, dtype=np.float32)
+        rows = len(pcm) // (sample_rate // 100)
+        if rows == 0:
+            return np.empty((0, FEATURES), dtype=np.float32)
+        out = np.empty((rows, FEATURES), dtype=np.float32)
+        written = self.lib.pyoko_extract_features(
+            sample_rate,
+            pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            len(pcm),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            rows,
+        )
+        if written < 0:
+            raise RuntimeError("pyoko_extract_features failed")
+        return out[:written]
+
+    def ema_strided(self, raw_x, lengths):
+        total = len(raw_x)
+        out = np.empty((total, INPUTS), dtype=np.float32)
+        cursor = 0
+        for length in lengths:
+            n = int(length)
+            if n == 0:
+                continue
+            seg = np.ascontiguousarray(raw_x[cursor:cursor + n], dtype=np.float32)
+            dst = out[cursor:cursor + n]
+            rc = self.lib.pyoko_ema_strided(
+                seg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                n,
+                dst.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                dst.size,
+            )
+            if rc != 0:
+                raise RuntimeError("pyoko_ema_strided failed")
+            cursor += n
+        return out
+
+    def dsp_vowels(self, raw_x):
+        if len(raw_x) == 0:
+            return np.empty((0,), dtype=np.uint8)
+        arr = np.ascontiguousarray(raw_x, dtype=np.float32)
+        out = np.empty((len(arr),), dtype=np.uint8)
+        rc = self.lib.pyoko_dsp_vowels(
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            len(arr),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError("pyoko_dsp_vowels failed")
+        return out
+
+    def verify_weights(self, payload):
+        buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
+        handle = self.lib.pyoko_create_with_weights(RATE, buf, len(payload), 0)
+        if not handle:
+            raise RuntimeError("pyoko_create_with_weights rejected trained PYK2 payload")
+        self.lib.pyoko_destroy(handle)
+
+
+def pronunciation(text, lang, mandarin):
     """Return reference character spans and their sequences of mouth gestures."""
     if lang == "cmn_hans_cn":
-        result = []
-        for i, syllable in enumerate(lazy_pinyin(text, errors=lambda chars: list(chars))):
-            if not ("\u3400" <= text[i] <= "\u9fff"):
-                continue
-            if syllable.startswith(("zi", "ci", "si", "zhi", "chi", "shi", "ri")) and syllable.endswith("i"):
-                vowels = ["i"]
-            elif syllable.endswith("ong"):
-                vowels = ["o"]
-            else:
-                vowels = [v for v in syllable.replace("ü", "u").replace("v", "u").replace("ê", "e") if v in VOWELS]
-            if vowels:
-                result.append((i, i + 1, (["closed"] if syllable.startswith(("b", "p", "m")) else []) + vowels))
-        return result
-    result = []
-    cursor = 0
-    for segment in converter.convert(text):
-        end = cursor + len(segment["orig"])
-        reading = segment["hepburn"].lower()
-        gestures = []
-        for mora in re.finditer(r"([bcdfghjklmnpqrstvwxyz]*)([aiueo])", reading):
-            if mora[1] and mora[1][-1] in "bmp":
-                gestures.append("closed")
-            gestures.append(mora[2])
-        if gestures:
-            result.append((cursor, end, gestures))
-        cursor = end
-    return result
+        return mandarin.pronunciation(text)
+    return japanese_pronunciation(text)
 
 
 def token_boundaries(scores):
@@ -147,7 +208,7 @@ def timed_visemes(reading, offsets, times):
 
 
 class Aligner:
-    def __init__(self, directory, device=None):
+    def __init__(self, directory, device=None, data_dir=None):
         self.device = device if device is not None else select_device()
         self.extract = WhisperFeatureExtractor.from_pretrained(directory, local_files_only=True)
         self.tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, use_fast=True)
@@ -161,7 +222,10 @@ class Aligner:
         self.prefix = {lang: [self.model.config.decoder_start_token_id, config["lang_to_id"][f"<|{lang}|>"],
                               config["task_to_id"]["transcribe"], config["no_timestamps_token_id"]]
                        for lang in ("zh", "ja")}
-        self.converter = kakasi()
+        resolved_data = Path(data_dir) if data_dir is not None else Path(directory).parent
+        if not (resolved_data / "g2pw" / "version").is_file():
+            resolved_data = Path("training/data")
+        self.mandarin = MandarinG2P(resolved_data)
 
     @torch.inference_mode()
     def __call__(self, audio, text, language):
@@ -181,7 +245,7 @@ class Aligner:
         weights = (weights - weights.mean(dim=-2, keepdim=True)) / weights.std(dim=-2, keepdim=True).clamp_min(1e-6)
         smooth = median_filter(weights.numpy(), size=(1, 1, 5)).mean(axis=0)
         times = token_boundaries(smooth) * 0.02
-        return timed_visemes(pronunciation(text, language, self.converter), offsets, times)
+        return timed_visemes(pronunciation(text, language, self.mandarin), offsets, times)
 
 
 def labels(features, spans):
@@ -247,7 +311,7 @@ def extract_examples(source, columns, extract, align, limit, rng, status):
     raise RuntimeError(f"only {len(rows)} suitable samples in {source} (requested {limit})")
 
 
-def prepare(args, device):
+def prepare(args, device, rust):
     # These four caches are one seeded traversal, so rebuild the set after a partial run.
     files = [args.output / f"{language}-{split}.npz" for language in LANGUAGES
              for split in ("train", "validation")]
@@ -256,19 +320,18 @@ def prepare(args, device):
         print("Using the prepared Whisper features", flush=True)
         return
     rng = np.random.default_rng(SEED)
-    align = Aligner(args.data / "whisper-tiny", device=device)
-    with FeatureReader(args.features) as extract:
-        for language in LANGUAGES:
-            for split, limit in (("train", args.train_count), ("validation", args.validation_count)):
-                cache = args.output / f"{language}-{split}.npz"
-                source = args.data / f"fleurs/{language}/{split}/0000.parquet"
-                def align_reference(row, audio):
-                    text = row["transcription"]
-                    return align(audio, text, language) if text else []
+    align = Aligner(args.data / "whisper-tiny", device=device, data_dir=args.data)
+    for language in LANGUAGES:
+        for split, limit in (("train", args.train_count), ("validation", args.validation_count)):
+            cache = args.output / f"{language}-{split}.npz"
+            source = args.data / f"fleurs/{language}/{split}/0000.parquet"
+            def align_reference(row, audio):
+                text = row["transcription"]
+                return align(audio, text, language) if text else []
 
-                rows = extract_examples(source, ["audio", "transcription"], extract,
-                                        align_reference, limit, rng, f"{language} {split}")
-                save_features(cache, rows)
+            rows = extract_examples(source, ["audio", "transcription"], rust.extract_features,
+                                    align_reference, limit, rng, f"{language} {split}")
+            save_features(cache, rows)
 
 
 def save_features(cache, rows):
@@ -297,83 +360,42 @@ def cache_matches(path, count):
         )
 
 
-def prepare_timed(args, device):
+def prepare_timed(args, device, rust):
     japanese = None
-    with FeatureReader(args.features) as extract:
-        for data_index, corpus in enumerate(TIMED_DATA):
-            for split_index, (split, limit) in enumerate((("train", args.phone_count),
-                                                         ("validation", args.phone_validation_count))):
-                cache = args.output / f"{corpus}-{split}.npz"
-                if cache_matches(cache, limit):
-                    print(f"Using {cache}", flush=True)
-                    continue
-                if corpus == "thchs30":
-                    source = args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)
-                    columns = ["audio", "phones", "phone_starts", "phone_ends"]
-                    align = lambda row, _: labeled_phones(row)
-                else:
-                    source = args.data / f"fleurs/ja_jp/{split}/0000.parquet"
-                    columns = ["audio", "transcription"]
-                    if japanese is None:
-                        japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
+    for data_index, corpus in enumerate(TIMED_DATA):
+        train_limit = args.thchs_count if corpus == "thchs30" else args.phone_count
+        for split_index, (split, limit) in enumerate((("train", train_limit),
+                                                     ("validation", args.phone_validation_count))):
+            cache = args.output / f"{corpus}-{split}.npz"
+            if cache_matches(cache, limit):
+                print(f"Using {cache}", flush=True)
+                continue
+            if corpus == "thchs30":
+                source = args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)
+                columns = ["audio", "phones", "phone_starts", "phone_ends"]
+                align = lambda row, _: labeled_phones(row)
+            else:
+                source = args.data / f"fleurs/ja_jp/{split}/0000.parquet"
+                columns = ["audio", "transcription"]
+                if japanese is None:
+                    japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
 
-                    def align(row, audio):
-                        text = row["transcription"]
-                        return japanese.align(audio, text) if text else japanese(audio)
-                rng = np.random.default_rng(SEED + 10 + data_index * 2 + split_index)
-                rows = extract_examples(source, columns, extract, align, limit, rng, f"{corpus} {split}")
-                save_features(cache, rows)
-
-
-def build_ema_strided(raw_x, lengths):
-    """Apply causal EMA-CMN per utterance and pack strided [t-6, t-4, t-2, t-1, t] frames."""
-    total = len(raw_x)
-    normed = np.empty_like(raw_x, dtype=np.float32)
-    out = np.zeros((total, INPUTS), dtype=np.float32)
-    cursor = 0
-    for length in lengths:
-        length = int(length)
-        end = cursor + length
-        seg = raw_x[cursor:end]
-        ema = seg[0, :BANDS].copy()
-        normed[cursor, :BANDS] = 0.0
-        normed[cursor, BANDS:] = seg[0, BANDS:]
-        for t in range(1, length):
-            alpha = EMA_ALPHA_ACTIVE if seg[t, BANDS] > 0.25 else EMA_ALPHA_IDLE
-            ema = (1.0 - alpha) * ema + alpha * seg[t, :BANDS]
-            normed[cursor + t, :BANDS] = seg[t, :BANDS] - ema
-            normed[cursor + t, BANDS:] = seg[t, BANDS:]
-        for slot, lag in enumerate(STRIDED_LAGS):
-            if lag == 0:
-                out[cursor:end, slot * FEATURES:(slot + 1) * FEATURES] = normed[cursor:end]
-            elif length > lag:
-                out[cursor + lag:end, slot * FEATURES:(slot + 1) * FEATURES] = normed[cursor:end - lag]
-        cursor = end
-    return out
+                def align(row, audio):
+                    text = row["transcription"]
+                    if text:
+                        return japanese.align(audio, text, strict=(split == "train"))
+                    return [] if split == "train" else japanese(audio)
+            rng = np.random.default_rng(SEED + 10 + data_index * 2 + split_index)
+            rows = extract_examples(source, columns, rust.extract_features, align, limit, rng, f"{corpus} {split}")
+            save_features(cache, rows)
 
 
-def training_arrays(data, name):
+def training_arrays(data, name, rust):
     raw_x, y, confidence, controls, closure_mask = [data[key] for key in FEATURE_ARRAYS]
-    x = build_ema_strided(raw_x, data["lengths"])
+    x = rust.ema_strided(raw_x, data["lengths"])
     if name in LANGUAGES:
         closure_mask = closure_mask * 0.15
     return x, y, confidence, controls, closure_mask
-
-
-def dsp_predict(raw_x):
-    """Mirror Rust Dsp::infer formant estimation on raw 30-dim feature frames."""
-    centers = np.array([
-        31.25 * math.sqrt(SPECTRUM_BIN_EDGES[i] * SPECTRUM_BIN_EDGES[i + 1])
-        for i in range(3, BANDS)
-    ], dtype=np.float32)
-    formants = [(750.0, 1350.0), (310.0, 2450.0), (340.0, 950.0), (480.0, 2050.0), (520.0, 1100.0)]
-    bands = raw_x[:, 3:BANDS]
-    scores = []
-    for f1, f2 in formants:
-        p1 = np.max(bands - np.abs(np.log2(centers / f1)) * 0.67, axis=1)
-        p2 = np.max(bands - np.abs(np.log2(centers / f2)) * 0.67, axis=1)
-        scores.append(0.58 * p1 + 0.42 * p2)
-    return np.stack(scores, axis=1).argmax(axis=1)
 
 
 def pearson(a, b):
@@ -383,20 +405,24 @@ def pearson(a, b):
     return float((a_c * b_c).sum() / denom) if denom > 1e-8 else 0.0
 
 
-def train(args, device):
+def train(args, device, rust):
     torch.manual_seed(SEED)
     corpora = LANGUAGES if args.weak_only else LANGUAGES + TIMED_DATA
     train_data = {name: np.load(args.output / f"{name}-train.npz") for name in corpora}
-    arrays = [training_arrays(data, name) for name, data in train_data.items()]
+    arrays = [training_arrays(data, name, rust) for name, data in train_data.items()]
     x_np, y_np, conf_np, ctrl_np, cmask_np = map(np.concatenate, zip(*arrays))
     del arrays
     if not args.weak_only:
         cmn_rows = len(train_data["cmn_hans_cn"]["vowel"])
         ja_weak_rows = len(train_data["ja_jp"]["vowel"])
         thchs_rows = len(train_data["thchs30"]["vowel"])
-        conf_np[:cmn_rows] *= 0.08
+        conf_np[:cmn_rows] *= 0.05
         conf_np[cmn_rows:cmn_rows + ja_weak_rows] = 0.0
-        conf_np[cmn_rows + ja_weak_rows + thchs_rows:] *= 1.35
+        th_start = cmn_rows + ja_weak_rows
+        th_end = th_start + thchs_rows
+        th_y = y_np[th_start:th_end]
+        conf_np[th_start:th_end][th_y == 3] *= 0.72
+        conf_np[th_end:] *= 1.70
 
     x = torch.from_numpy(x_np).to(device)
     y = torch.from_numpy(y_np).to(device)
@@ -409,7 +435,6 @@ def train(args, device):
     cl_pos_weight = torch.tensor([min(8.0, max(2.0, neg_cl / max(1.0, pos_cl) * 0.35))], device=device)
     ctrl_pos_weight = torch.tensor([1.1, 1.7], device=device)
 
-    tilt_ramp = torch.linspace(-1.0, 1.0, BANDS, device=device)
     network = nn.Sequential(
         nn.Linear(INPUTS, HIDDEN1),
         nn.ReLU(),
@@ -417,24 +442,16 @@ def train(args, device):
         nn.ReLU(),
         nn.Linear(HIDDEN2, OUTPUTS),
     ).to(device)
-    batch_size = 8192 if device.type != "cpu" else 2048
-    lr = 0.005 if device.type != "cpu" else 0.004
+    batch_size = 16384 if device.type != "cpu" else 2048
+    lr = 0.006 if device.type != "cpu" else 0.004
     optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=1e-4)
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00025)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.0003)
 
     for epoch in range(args.epochs):
         network.train()
         running = 0.0
         for index in torch.randperm(len(x), device=device).split(batch_size):
-            xb = x[index].clone()
-            # Mild spectral tilt + jitter augmentation on EMA-normalized bands across all context slots.
-            tilt = (torch.rand((len(xb), 1), device=device) * 2.0 - 1.0) * 0.06
-            band_delta = tilt * tilt_ramp + torch.randn((len(xb), BANDS), device=device) * 0.010
-            for slot in range(len(STRIDED_LAGS)):
-                off = slot * FEATURES
-                xb[:, off:off + BANDS] += band_delta
-
-            pred = network(xb)
+            pred = network(x[index])
             vowel = nn.functional.cross_entropy(
                 pred[:, :5], y[index], ignore_index=-1, reduction="none"
             )
@@ -471,23 +488,29 @@ def train(args, device):
         "whisper_revision": WHISPER,
         "device": str(device),
         "validation": {},
-        "tool_versions": {"torch": torch.__version__, "numpy": np.__version__},
+        "tool_versions": {
+            "torch": torch.__version__,
+            "torchaudio": torchaudio.__version__,
+            "numpy": np.__version__,
+        },
     }
     if not args.weak_only:
         metrics["thchs30_revision"] = THCHS
         metrics["japanese_ctc_revision"] = JAPANESE_TEACHER
-        metrics["japanese_alignment"] = "ctc_viterbi_forced"
+        metrics["japanese_alignment"] = "torchaudio_forced_align"
+    metrics["normalization"] = "ema_cmvn"
+    metrics["weight_layout"] = "col_broadcast"
 
     cpu_net = network.cpu()
     with torch.inference_mode():
         for name in corpora:
             data = np.load(args.output / f"{name}-validation.npz")
-            x_validation, y_validation, _, ctrl_val, cmask_val = training_arrays(data, name)
+            x_validation, y_validation, _, ctrl_val, cmask_val = training_arrays(data, name, rust)
             selected = y_validation >= 0
             actual = y_validation[selected]
             pred = cpu_net(torch.from_numpy(x_validation)).numpy()
             predicted = pred[selected, :5].argmax(axis=1)
-            dsp_pred = dsp_predict(data["x"][selected])
+            dsp_pred = rust.dsp_vowels(data["x"][selected])
             matrix = np.bincount(actual * 5 + predicted, minlength=25).reshape(5, 5)
 
             cl_prob = 1.0 / (1.0 + np.exp(-pred[:, 5]))
@@ -518,12 +541,13 @@ def train(args, device):
             }
 
     tensors = [
-        cpu_net[0].weight, cpu_net[0].bias,
-        cpu_net[2].weight, cpu_net[2].bias,
-        cpu_net[4].weight, cpu_net[4].bias,
+        cpu_net[0].weight.t().contiguous(), cpu_net[0].bias,
+        cpu_net[2].weight.t().contiguous(), cpu_net[2].bias,
+        cpu_net[4].weight.t().contiguous(), cpu_net[4].bias,
     ]
     payload = struct.pack("<4s4H", b"PYK2", INPUTS, HIDDEN1, HIDDEN2, OUTPUTS)
     payload += b"".join(t.detach().numpy().astype("<f4", copy=False).tobytes() for t in tensors)
+    rust.verify_weights(payload)
     (args.output / "acoustic.pyk").write_bytes(payload)
     metrics["sha256"] = hashlib.sha256(payload).hexdigest()
     (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
@@ -535,14 +559,15 @@ def train(args, device):
 
 
 def main():
-    default_binary = "target/release/pyoko-features" + (".exe" if os.name == "nt" else "")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("training/data"))
     parser.add_argument("--output", type=Path, default=Path("training/runs/fleurs"))
-    parser.add_argument("--features", type=Path, default=Path(default_binary))
+    parser.add_argument("--lib", type=Path, default=default_library_path(),
+                        help="path to built pyoko_c shared library")
     parser.add_argument("--train-count", type=int, default=600, help="utterances per Whisper language")
     parser.add_argument("--validation-count", type=int, default=128, help="utterances per Whisper language")
-    parser.add_argument("--phone-count", type=int, default=1600, help="training utterances per phone source")
+    parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
+    parser.add_argument("--phone-count", type=int, default=1100, help="training utterances for Japanese forced alignment")
     parser.add_argument("--phone-validation-count", type=int, default=160)
     parser.add_argument("--weak-only", action="store_true", help="use only Whisper-aligned FLEURS")
     parser.add_argument("--epochs", type=int, default=42)
@@ -552,21 +577,22 @@ def main():
     parser.add_argument("--train-only", action="store_true", help="reuse the prepared .npz files")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
-    if min(args.train_count, args.validation_count, args.phone_count, args.phone_validation_count,
-           args.epochs, args.threads) < 1:
+    if min(args.train_count, args.validation_count, args.thchs_count, args.phone_count,
+           args.phone_validation_count, args.epochs, args.threads) < 1:
         parser.error("sample counts, epochs and threads must be positive")
     if args.train_only and args.prepare_only:
         parser.error("select at most one stage override")
     torch.set_num_threads(args.threads)
     device = select_device(args.device)
+    rust = RustFrontend(args.lib)
     print(f"Using training device: {device}", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.train_only:
-        prepare(args, device)
+        prepare(args, device, rust)
         if not args.weak_only:
-            prepare_timed(args, device)
+            prepare_timed(args, device, rust)
     if not args.prepare_only:
-        train(args, device)
+        train(args, device, rust)
 
 
 if __name__ == "__main__":

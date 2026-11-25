@@ -22,9 +22,20 @@ export const workletLayout = Object.freeze({
   FRAME_WORDS, PAIR_WORDS, PAIR_START, ORIGIN_WORD, STARTED_WORD, CAPACITY: 4096,
 });
 
+const retargetInstances = new WeakMap();
+
+function retargetApi(module) {
+  let api = retargetInstances.get(module);
+  if (!api) {
+    api = new WebAssembly.Instance(module).exports;
+    retargetInstances.set(module, api);
+  }
+  return api;
+}
+
 /** Prepare a built-in profile or a ProfileSpec object on the main thread. */
 export function createRetargeter(module, spec = "live2d") {
-  const api = new WebAssembly.Instance(module).exports;
+  const api = retargetApi(module);
   let handle;
   if (typeof spec === "string") {
     handle = api.pyoko_profile_create(spec === "live2d" ? 0 : spec === "vrm" ? 1 : 2);
@@ -41,20 +52,26 @@ export function createRetargeter(module, spec = "live2d") {
   }
   if (!handle) throw new Error("Invalid Pyoko profile");
   const input = api.pyoko_profile_wasm_input(handle);
+  const output = api.pyoko_profile_wasm_output(handle);
   const count = api.pyoko_profile_count(handle);
   const decoder = new TextDecoder();
-  const memory = api.memory.buffer;
+  let cachedBuffer = api.memory.buffer;
   const ids = Object.freeze(Array.from({ length: count }, (_, index) => {
     const span = api.pyoko_profile_wasm_id(handle, index);
-    return decoder.decode(new Uint8Array(memory, Number(span & 0xffffffffn), Number(span >> 32n)));
+    return decoder.decode(new Uint8Array(cachedBuffer, Number(span & 0xffffffffn), Number(span >> 32n)));
   }));
-  const canonical = new Float32Array(memory, input, Parameters.length);
-  const result = new Float32Array(memory, api.pyoko_profile_wasm_output(handle), count);
+  let canonical = new Float32Array(cachedBuffer, input, Parameters.length);
+  let result = new Float32Array(cachedBuffer, output, count);
   return {
     ids,
     /** Returns a reused array in ID order. Masked slots retain their previous values. */
     apply(frame, trackMask = Tracks.all) {
       if (!handle || frame.values.length !== Parameters.length) throw new Error("Invalid retargeter or frame");
+      if (api.memory.buffer !== cachedBuffer) {
+        cachedBuffer = api.memory.buffer;
+        canonical = new Float32Array(cachedBuffer, input, Parameters.length);
+        result = new Float32Array(cachedBuffer, output, count);
+      }
       canonical.set(frame.values);
       api.pyoko_profile_wasm_apply(handle, trackMask);
       return result;

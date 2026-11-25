@@ -25,3 +25,21 @@ test("WASM accepts UTF-8 custom profiles and can reuse their result buffers", as
   profile.dispose();
   assert.throws(() => profile.apply({ values }), /Invalid retargeter/);
 });
+
+test("WASM shares one instance safely across concurrent profiles", async () => {
+  const wasm = new URL("../../target/wasm32-unknown-unknown/release/pyoko_c.wasm", import.meta.url);
+  const module = await WebAssembly.compile(await readFile(wasm));
+  const vrm = createRetargeter(module, "vrm");
+  const live2d = createRetargeter(module, "live2d");
+  const values = new Float32Array(Parameters.length);
+  values[Parameters.indexOf("jaw_open")] = 0.5;
+  values[Parameters.indexOf("a")] = 0.8;
+  const vrmOut = vrm.apply({ values });
+  const l2dOut = live2d.apply({ values });
+  assert.equal(vrm.ids[0], "aa");
+  assert.equal(live2d.ids[0], "ParamMouthOpenY");
+  assert.equal(vrmOut[0], 1);
+  assert.equal(l2dOut[0], 0.5);
+  vrm.dispose();
+  live2d.dispose();
+});

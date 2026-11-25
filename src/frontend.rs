@@ -1,5 +1,6 @@
 //! Shared causal feature extraction and interchangeable acoustic estimators.
 
+use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
@@ -12,7 +13,8 @@ pub const FEATURE_COUNT: usize = 30;
 const STRIDED_LAGS: [usize; 5] = [6, 4, 2, 1, 0];
 const CONTEXT: usize = STRIDED_LAGS.len();
 const MAX_LAG: usize = 6;
-const INPUTS: usize = FEATURE_COUNT * CONTEXT;
+pub const INPUT_COUNT: usize = FEATURE_COUNT * CONTEXT;
+const INPUTS: usize = INPUT_COUNT;
 const HIDDEN1: usize = 96;
 const HIDDEN2: usize = 48;
 const OUTPUTS: usize = 8;
@@ -83,8 +85,7 @@ pub struct PcmAnalyzer {
     decimate_left: u32,
     phase: u32,
     last: f32,
-    filter: [f32; 2],
-    filter_alpha: f32,
+    filter: Option<DirectForm2Transposed<f32>>,
     samples: [f32; WINDOW],
     head: usize,
     since_tick: usize,
@@ -109,14 +110,23 @@ impl PcmAnalyzer {
         } else {
             0
         };
+        let filter = (sample_rate > SAMPLE_RATE).then(|| {
+            let coeffs = Coefficients::<f32>::from_params(
+                Type::LowPass,
+                sample_rate.hz(),
+                6_400_u32.hz(),
+                Q_BUTTERWORTH_F32,
+            )
+            .expect("sample rate above 16 kHz is above 6.4 kHz Nyquist");
+            DirectForm2Transposed::<f32>::new(coeffs)
+        });
         Ok(Self {
             input_rate: sample_rate,
             decimate,
             decimate_left: decimate,
             phase: 0,
             last: 0.0,
-            filter: [0.0; 2],
-            filter_alpha: 1.0 - (-tau * 6_400.0 / sample_rate as f32).exp(),
+            filter,
             samples: [0.0; WINDOW],
             head: 0,
             since_tick: 0,
@@ -141,10 +151,8 @@ impl PcmAnalyzer {
                 self.add(sample, &mut emit);
                 continue;
             }
-            if self.input_rate > SAMPLE_RATE {
-                self.filter[0] += self.filter_alpha * (sample - self.filter[0]);
-                self.filter[1] += self.filter_alpha * (self.filter[0] - self.filter[1]);
-                sample = self.filter[1];
+            if let Some(filter) = &mut self.filter {
+                sample = filter.run(sample);
             }
             if self.decimate != 0 {
                 self.decimate_left -= 1;
@@ -226,18 +234,17 @@ impl PcmAnalyzer {
                 .map(|&x| x * x)
                 .sum();
             let mut best_sq: f32 = 0.0;
-            for lag in (26..=196).step_by(2) {
-                let (mut cross, mut b) = (0.0_f32, 0.0_f32);
-                for (&x, &y) in centered[196..WINDOW]
-                    .iter()
-                    .step_by(4)
-                    .zip(centered[196 - lag..WINDOW - lag].iter().step_by(4))
-                {
-                    cross += x * y;
-                    b += y * y;
+            let mut best_lag: usize = 26;
+            for lag in (26..=194).step_by(4) {
+                let sq = autocorr_sq(&centered, a, lag);
+                if sq > best_sq {
+                    best_sq = sq;
+                    best_lag = lag;
                 }
-                if cross > 0.0 {
-                    best_sq = best_sq.max((cross * cross) / (a * b + 1e-16));
+            }
+            for lag in [best_lag.saturating_sub(2), best_lag + 2] {
+                if (26..=196).contains(&lag) {
+                    best_sq = best_sq.max(autocorr_sq(&centered, a, lag));
                 }
             }
             periodicity = best_sq.sqrt();
@@ -265,8 +272,9 @@ impl PcmAnalyzer {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Dsp;
 
-impl Frontend for Dsp {
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+impl Dsp {
+    /// Evaluates normalized 5-vowel formant softmax scores on one feature frame.
+    pub fn vowels(f: &[f32; FEATURE_COUNT]) -> [f32; 5] {
         // Broad formant bands in Hz for Japanese and Mandarin viseme groups.
         let formants = [
             (750., 1350.),
@@ -288,16 +296,109 @@ impl Frontend for Dsp {
             (8.0 * (0.58 * local_peak(first) + 0.42 * local_peak(second))).exp()
         });
         let total = scores.iter().sum::<f32>();
-        controls(f, scores.map(|v| v / total), None)
+        scores.map(|v| v / total)
+    }
+
+    /// Returns the winning vowel index in `0..5` for one feature frame.
+    pub fn vowel_class(f: &[f32; FEATURE_COUNT]) -> u8 {
+        Self::vowels(f)
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i as u8)
     }
 }
 
-/// Five strided EMA-normalized frames (150 inputs), 96 -> 48 ReLU MLP, 8 logits.
-pub struct Micro {
-    weights: [f32; WEIGHT_COUNT],
+impl Frontend for Dsp {
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+        controls(f, Self::vowels(f), None)
+    }
+}
+
+/// Causal utterance-level EMA-CMVN state paired with strided context `[t-6, t-4, t-2, t-1, t]`.
+#[derive(Clone, Debug)]
+pub struct CausalContext {
     history: [[f32; FEATURE_COUNT]; MAX_LAG],
     ema: [f32; BANDS],
+    var: [f32; BANDS],
     ema_initialized: bool,
+}
+
+impl Default for CausalContext {
+    fn default() -> Self {
+        Self {
+            history: [[0.0; FEATURE_COUNT]; MAX_LAG],
+            ema: [0.0; BANDS],
+            var: [0.02; BANDS],
+            ema_initialized: false,
+        }
+    }
+}
+
+impl CausalContext {
+    /// Applies causal speech-gated EMA mean and variance normalization to one frame.
+    pub fn normalize(&mut self, f: &[f32; FEATURE_COUNT]) -> [f32; FEATURE_COUNT] {
+        let mut current = [0.0_f32; FEATURE_COUNT];
+        if !self.ema_initialized {
+            self.ema.copy_from_slice(&f[..BANDS]);
+            self.ema_initialized = true;
+        } else {
+            let alpha = if f[BANDS] > 0.25 {
+                EMA_ALPHA_ACTIVE
+            } else {
+                EMA_ALPHA_IDLE
+            };
+            for i in 0..BANDS {
+                let diff = f[i] - self.ema[i];
+                self.ema[i] += alpha * diff;
+                self.var[i] += alpha * (diff * diff - self.var[i]);
+                current[i] =
+                    ((f[i] - self.ema[i]) / (self.var[i] + 2e-3).sqrt()).clamp(-4.0, 4.0);
+            }
+        }
+        current[BANDS..].copy_from_slice(&f[BANDS..]);
+        current
+    }
+
+    /// Returns the strided lags `[t-6, t-4, t-2, t-1, t]` for a normalized `current` frame.
+    pub fn window<'a>(
+        &'a self,
+        current: &'a [f32; FEATURE_COUNT],
+    ) -> [&'a [f32; FEATURE_COUNT]; CONTEXT] {
+        [
+            &self.history[0],
+            &self.history[2],
+            &self.history[4],
+            &self.history[5],
+            current,
+        ]
+    }
+
+    /// Pushes a normalized `current` frame into the trailing causal history buffer.
+    pub fn commit(&mut self, current: [f32; FEATURE_COUNT]) {
+        self.history.copy_within(1.., 0);
+        self.history[MAX_LAG - 1] = current;
+    }
+
+    /// Encodes one raw feature row into its 150-element strided EMA-CMVN vector and advances state.
+    pub fn push(&mut self, f: &[f32; FEATURE_COUNT], out: &mut [f32; INPUT_COUNT]) {
+        let current = self.normalize(f);
+        for (slot, src) in out
+            .as_chunks_mut::<FEATURE_COUNT>()
+            .0
+            .iter_mut()
+            .zip(self.window(&current))
+        {
+            slot.copy_from_slice(src);
+        }
+        self.commit(current);
+    }
+}
+
+/// Five strided EMA-CMVN frames (150 inputs), 96 -> 48 ReLU MLP, 8 logits.
+pub struct Micro {
+    weights: [f32; WEIGHT_COUNT],
+    context: CausalContext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -311,7 +412,7 @@ impl Default for Micro {
 }
 
 impl Micro {
-    /// Reads a PYK2 export with little-endian f32 row-major dense matrices.
+    /// Reads a PYK2 export with little-endian f32 column-broadcast dense matrices.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
         let mut expected_header = [0_u8; 8];
         expected_header[0..2].copy_from_slice(&(INPUTS as u16).to_le_bytes());
@@ -333,70 +434,58 @@ impl Micro {
         }
         Ok(Self {
             weights,
-            history: [[0.0; FEATURE_COUNT]; MAX_LAG],
-            ema: [0.0; BANDS],
-            ema_initialized: false,
+            context: CausalContext::default(),
         })
     }
 }
 
 impl Frontend for Micro {
     fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        if !self.ema_initialized {
-            self.ema.copy_from_slice(&f[..BANDS]);
-            self.ema_initialized = true;
-        } else {
-            let alpha = if f[BANDS] > 0.25 {
-                EMA_ALPHA_ACTIVE
-            } else {
-                EMA_ALPHA_IDLE
-            };
-            for (ema, &band) in self.ema.iter_mut().zip(&f[..BANDS]) {
-                *ema += alpha * (band - *ema);
-            }
-        }
-        let mut current = [0.0; FEATURE_COUNT];
-        for ((dst, &band), &ema) in current[..BANDS].iter_mut().zip(&f[..BANDS]).zip(&self.ema) {
-            *dst = band - ema;
-        }
-        current[BANDS..].copy_from_slice(&f[BANDS..]);
+        let current = self.context.normalize(f);
 
-        let mut input = [0.0_f32; INPUTS];
-        input[..FEATURE_COUNT].copy_from_slice(&self.history[0]);
-        input[FEATURE_COUNT..2 * FEATURE_COUNT].copy_from_slice(&self.history[2]);
-        input[2 * FEATURE_COUNT..3 * FEATURE_COUNT].copy_from_slice(&self.history[4]);
-        input[3 * FEATURE_COUNT..4 * FEATURE_COUNT].copy_from_slice(&self.history[5]);
-        input[4 * FEATURE_COUNT..].copy_from_slice(&current);
-
-        let (w1, tail) = self.weights.split_at(HIDDEN1 * INPUTS);
+        let (w1, tail) = self.weights.split_at(INPUTS * HIDDEN1);
         let (b1, tail) = tail.split_at(HIDDEN1);
-        let (w2, tail) = tail.split_at(HIDDEN2 * HIDDEN1);
+        let (w2, tail) = tail.split_at(HIDDEN1 * HIDDEN2);
         let (b2, tail) = tail.split_at(HIDDEN2);
-        let (w3, b3) = tail.split_at(OUTPUTS * HIDDEN2);
+        let (w3, b3) = tail.split_at(HIDDEN2 * OUTPUTS);
 
         let mut h1 = [0.0_f32; HIDDEN1];
-        for (i, row) in w1.as_chunks::<INPUTS>().0.iter().enumerate() {
-            let sum = b1[i] + input.iter().zip(row).map(|(&x, &w)| x * w).sum::<f32>();
-            h1[i] = sum.max(0.0);
+        h1.copy_from_slice(b1);
+        for (frame_idx, frame) in self.context.window(&current).into_iter().enumerate() {
+            let block = &w1[frame_idx * FEATURE_COUNT * HIDDEN1..];
+            for (k, &x) in frame.iter().enumerate() {
+                if x != 0.0 {
+                    let row = &block[k * HIDDEN1..(k + 1) * HIDDEN1];
+                    for (acc, &w) in h1.iter_mut().zip(row) {
+                        *acc += x * w;
+                    }
+                }
+            }
         }
 
         let mut h2 = [0.0_f32; HIDDEN2];
-        for (i, row) in w2.as_chunks::<HIDDEN1>().0.iter().enumerate() {
-            let sum = b2[i] + h1.iter().zip(row).map(|(&x, &w)| x * w).sum::<f32>();
-            h2[i] = sum.max(0.0);
+        h2.copy_from_slice(b2);
+        for (i, &val) in h1.iter().enumerate() {
+            if val > 0.0 {
+                let row = &w2[i * HIDDEN2..(i + 1) * HIDDEN2];
+                for (acc, &w) in h2.iter_mut().zip(row) {
+                    *acc += val * w;
+                }
+            }
         }
 
-        let logits: [f32; OUTPUTS] = std::array::from_fn(|i| {
-            b3[i]
-                + w3[i * HIDDEN2..(i + 1) * HIDDEN2]
-                    .iter()
-                    .zip(h2)
-                    .map(|(&weight, value)| weight * value)
-                    .sum::<f32>()
-        });
+        let mut logits = [0.0_f32; OUTPUTS];
+        logits.copy_from_slice(b3);
+        for (i, &val) in h2.iter().enumerate() {
+            if val > 0.0 {
+                let row = &w3[i * OUTPUTS..(i + 1) * OUTPUTS];
+                for (acc, &w) in logits.iter_mut().zip(row) {
+                    *acc += val * w;
+                }
+            }
+        }
 
-        self.history.copy_within(1.., 0);
-        self.history[MAX_LAG - 1] = current;
+        self.context.commit(current);
 
         let peak = logits[..5]
             .iter()
@@ -406,6 +495,24 @@ impl Frontend for Micro {
         let total = scores.iter().sum::<f32>();
         let learned = std::array::from_fn(|i| 1.0 / (1.0 + (-logits[i + 5]).exp()));
         controls(f, scores.map(|v| v / total), Some(learned))
+    }
+}
+
+#[inline]
+fn autocorr_sq(centered: &[f32; WINDOW], a: f32, lag: usize) -> f32 {
+    let (mut cross, mut b) = (0.0_f32, 0.0_f32);
+    for (&x, &y) in centered[196..WINDOW]
+        .iter()
+        .step_by(4)
+        .zip(centered[196 - lag..WINDOW - lag].iter().step_by(4))
+    {
+        cross += x * y;
+        b += y * y;
+    }
+    if cross > 0.0 {
+        (cross * cross) / (a * b + 1e-16)
+    } else {
+        0.0
     }
 }
 

@@ -155,7 +155,7 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
         alignment,
     )?;
     let bytes = match format {
-        Format::Motion3 => serde_json::to_vec_pretty(&clip.motion3(
+        Format::Motion3 => serde_json::to_vec_pretty(&clip.motion3_document(
             &profile.unwrap_or_else(Profile::live2d),
             mask,
             tolerance,

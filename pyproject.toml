@@ -7,6 +7,7 @@ dependencies = ["huggingface-hub==2.4.0"]
 [dependency-groups]
 training = [
     "torch==2.15.0",
+    "torchaudio==2.11.1",
     "triton-xpu>=3.9.0; sys_platform == 'win32'",
     "numpy==2.5.5",
     "scipy==1.18.1",
@@ -14,7 +15,9 @@ training = [
     "pyarrow==26.0.1",
     "transformers==5.24.1",
     "pypinyin==0.55.0",
-    "pykakasi==2.3.0",
+    "pypinyin-g2pw==0.4.0",
+    "cn2an==0.5.24",
+    "pyopenjtalk-plus==0.4.1.post10",
 ]
 
 [tool.uv]
@@ -27,6 +30,10 @@ environments = [
 
 [tool.uv.sources]
 torch = [
+    { index = "pytorch-xpu", marker = "sys_platform == 'win32'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+torchaudio = [
     { index = "pytorch-xpu", marker = "sys_platform == 'win32'" },
     { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
 ]

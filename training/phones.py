@@ -1,11 +1,17 @@
 """Timed Mandarin IPA and Japanese phoneme alignments for training."""
 import json
+import re
 import unicodedata
 from itertools import groupby
+from pathlib import Path
 
+import cn2an
 import numpy as np
+import pyopenjtalk
 import torch
-from pykakasi import kakasi
+import torchaudio
+from pypinyin import Style
+from pypinyin_g2pw import G2PWPinyin
 from transformers import AutoFeatureExtractor, HubertForCTC
 
 GROUPS = {
@@ -17,14 +23,10 @@ GROUPS = {
     "closed": "pbm",
 }
 
-DIGRAPHS = (
-    "sh", "ch", "ts", "ky", "gy", "hy", "by", "py",
-    "my", "ny", "ry", "fy", "dy", "kw", "gw",
-)
-MACRONS = str.maketrans({
-    "ā": "aa", "ī": "ii", "ū": "uu", "ē": "ee", "ō": "oo",
-    "â": "aa", "î": "ii", "û": "uu", "ê": "ee", "ô": "oo",
-})
+DIGIT_RE = re.compile(r"\d+(?:\.\d+)?")
+HANZI_RE = re.compile(r"[\u3400-\u9fff]")
+LABIAL_PHONES = frozenset({"b", "p", "m", "by", "py", "my"})
+SKIP_OPENJTALK_PHONES = frozenset({"pau", "sil"})
 
 
 def select_device(requested="auto"):
@@ -41,7 +43,7 @@ def select_device(requested="auto"):
 
 
 def viseme(phone):
-    normalized = unicodedata.normalize("NFD", phone)
+    normalized = unicodedata.normalize("NFD", phone).lower()
     first = normalized[:1]
     return next((shape for shape, letters in GROUPS.items() if first and first in letters), None)
 
@@ -52,107 +54,166 @@ def labeled_phones(row):
             if (shape := viseme(phone))]
 
 
-def text_to_hubert_phones(text, converter, vocab):
-    """Convert Japanese text into HuBERT CTC vocabulary phone symbols."""
-    phones = []
-    for segment in converter.convert(text):
-        romaji = segment["hepburn"].lower().translate(MACRONS)
-        romaji = (
-            romaji.replace("si", "shi")
-            .replace("ti", "chi")
-            .replace("tu", "tsu")
-            .replace("hu", "fu")
-            .replace("sy", "sh")
-            .replace("ty", "ch")
-            .replace("zy", "j")
-            .replace("dz", "z")
+def _pron_to_visemes(pron, prev_vowel=None):
+    gestures = []
+    while pron.startswith("ー"):
+        if prev_vowel is not None:
+            gestures.append(prev_vowel)
+        pron = pron[1:]
+    if pron:
+        for phone in pyopenjtalk.g2p(pron).split():
+            if phone in LABIAL_PHONES:
+                gestures.append("closed")
+            elif phone.lower() in "aiueo":
+                gestures.append(phone.lower())
+    return gestures
+
+
+def _is_expandable_char(ch):
+    return ch.isascii() or "０" <= ch <= "９" or "Ａ" <= ch <= "ｚ" or ch.isspace() or unicodedata.category(ch).startswith("P")
+
+
+def _match_surface_near(norm_text, surf, cursor):
+    """Locate surface text without jumping across unrelated non-expandable kana/kanji."""
+    if not surf:
+        return -1
+    if norm_text.startswith(surf, cursor):
+        return cursor
+    scan = cursor
+    while scan < len(norm_text) and _is_expandable_char(norm_text[scan]):
+        if norm_text.startswith(surf, scan):
+            return scan
+        scan += 1
+    return scan if norm_text.startswith(surf, scan) else -1
+
+
+def japanese_pronunciation(text):
+    """Convert Japanese text into character-aligned [(start, end, visemes)] using pyopenjtalk-plus."""
+    if not text:
+        return []
+    norm_text = unicodedata.normalize("NFKC", text)
+    pos_map = []
+    for orig_idx, ch in enumerate(text):
+        n = unicodedata.normalize("NFKC", ch)
+        for _ in n:
+            pos_map.append(orig_idx)
+    pos_map.append(len(text))
+
+    result = []
+    prev_vowel = None
+    cursor = 0
+    pending_prons = []
+    pending_start = 0
+
+    def append_gestures(start, end, pron):
+        nonlocal prev_vowel
+        gestures = _pron_to_visemes(pron, prev_vowel)
+        if gestures:
+            for g in reversed(gestures):
+                if g in "aiueo":
+                    prev_vowel = g
+                    break
+            result.append((start, end, gestures))
+
+    for entry in pyopenjtalk.run_frontend(text):
+        surf = unicodedata.normalize("NFKC", entry.get("string", ""))
+        pron = entry.get("pron", "").replace("’", "")
+        idx = _match_surface_near(norm_text, surf, cursor)
+        if idx == -1:
+            if not pending_prons:
+                pending_start = cursor
+            pending_prons.append(pron)
+            continue
+
+        if pending_prons:
+            joined = "".join(pending_prons)
+            if joined and idx > pending_start:
+                append_gestures(pos_map[pending_start], pos_map[idx], joined)
+            pending_prons.clear()
+
+        if pron and surf and not unicodedata.category(surf[0]).startswith("P"):
+            append_gestures(pos_map[idx], pos_map[idx + len(surf)], pron)
+        cursor = idx + len(surf)
+
+    if pending_prons and cursor < len(norm_text):
+        append_gestures(pos_map[pending_start], len(text), "".join(pending_prons))
+    return result
+
+
+class MandarinG2P:
+    """Mandarin pronunciation using cn2an numeral expansion and ONNX g2pW disambiguation."""
+
+    def __init__(self, data_dir=Path("training/data")):
+        g2pw_dir = Path(data_dir) / "g2pw"
+        bert_dir = Path(data_dir) / "bert-base-chinese"
+        if not (g2pw_dir / "version").is_file() or not (bert_dir / "vocab.txt").is_file():
+            raise FileNotFoundError(
+                f"missing g2pw/bert-base-chinese under {data_dir}; run `uv run --locked training/hub.py fetch`"
+            )
+        self.pinyin = G2PWPinyin(
+            model_dir=str(g2pw_dir),
+            model_source=str(bert_dir),
+            style=Style.NORMAL,
+            turnoff_tqdm=True,
         )
-        i = 0
-        while i < len(romaji):
-            ch = romaji[i]
-            if not ch.isalpha():
-                i += 1
+        # g2pw.__init__ falls back to config num_workers=2 when passed 0; force single-process CPU ORT.
+        self.pinyin._g2pw.num_workers = 0
+
+    def pronunciation(self, text):
+        if not text:
+            return []
+        expanded_chars = []
+        orig_spans = []
+        cursor = 0
+        for match in DIGIT_RE.finditer(text):
+            start, end = match.span()
+            for idx in range(cursor, start):
+                expanded_chars.append(text[idx])
+                orig_spans.append((idx, idx + 1))
+            spoken = cn2an.transform(match.group(0), "an2cn")
+            for ch in spoken:
+                expanded_chars.append(ch)
+                orig_spans.append((start, end))
+            cursor = end
+        for idx in range(cursor, len(text)):
+            expanded_chars.append(text[idx])
+            orig_spans.append((idx, idx + 1))
+
+        expanded = "".join(expanded_chars)
+        if not expanded:
+            return []
+        syllables = self.pinyin.lazy_pinyin(expanded, style=Style.NORMAL, errors=lambda chars: list(chars))
+        if len(syllables) != len(expanded):
+            # Preserve exact alignment with orig_spans if custom text produces combined non-Han tokens.
+            return []
+
+        result = []
+        for idx, syllable in enumerate(syllables):
+            if not HANZI_RE.match(expanded[idx]):
                 continue
-            if ch == "n":
-                if i + 1 >= len(romaji) or romaji[i + 1] == "'" or romaji[i + 1] not in "aiueoy":
-                    phones.append("N")
-                    i += 2 if i + 1 < len(romaji) and romaji[i + 1] == "'" else 1
-                    continue
-            if romaji[i:i + 3] in ("tch", "cch"):
-                phones.append("cl")
-                i += 1
-                continue
-            if i + 1 < len(romaji) and romaji[i] == romaji[i + 1] and ch not in "aiueon":
-                phones.append("cl")
-                i += 1
-                continue
-            if i + 1 < len(romaji) and romaji[i:i + 2] in DIGRAPHS and romaji[i:i + 2] in vocab:
-                phones.append(romaji[i:i + 2])
-                i += 2
-                continue
-            if ch in vocab:
-                phones.append(ch)
-            i += 1
+            if syllable.startswith(("zi", "ci", "si", "zhi", "chi", "shi", "ri")) and syllable.endswith("i"):
+                vowels = ["i"]
+            elif syllable.endswith("ong"):
+                vowels = ["o"]
+            else:
+                vowels = [v for v in syllable.replace("ü", "u").replace("v", "u").replace("ê", "e") if v in "aiueo"]
+            if vowels:
+                orig_start, orig_end = orig_spans[idx]
+                result.append((orig_start, orig_end, (["closed"] if syllable.startswith(("b", "p", "m")) else []) + vowels))
+        return result
+
+
+def text_to_hubert_phones(text, vocab):
+    """Convert Japanese text into HuBERT CTC vocabulary phone symbols via pyopenjtalk-plus."""
+    phones = []
+    for phone in pyopenjtalk.g2p(text).split():
+        if phone in SKIP_OPENJTALK_PHONES:
+            continue
+        if phone in ("I", "U"):
+            phone = phone.lower()
+        if phone in vocab:
+            phones.append(phone)
     return phones
-
-
-def ctc_viterbi(log_probs, token_ids, vocab, blank=0):
-    """Find the maximum-likelihood monotone CTC path for token_ids."""
-    frames = log_probs.shape[0]
-    states = 2 * len(token_ids) + 1
-    ext = np.full(states, blank, dtype=np.int32)
-    ext[1::2] = token_ids
-
-    # Allow standard Japanese devoiced vowels I/U to match i/u targets cleanly.
-    scores = log_probs[:, ext].copy()
-    if "i" in vocab and "I" in vocab:
-        i_mask = ext == vocab["i"]
-        if i_mask.any():
-            scores[:, i_mask] = np.logaddexp(log_probs[:, vocab["i"]], log_probs[:, vocab["I"]])[:, None]
-    if "u" in vocab and "U" in vocab:
-        u_mask = ext == vocab["u"]
-        if u_mask.any():
-            scores[:, u_mask] = np.logaddexp(log_probs[:, vocab["u"]], log_probs[:, vocab["U"]])[:, None]
-
-    dp = np.full((frames, states), -1e9, dtype=np.float32)
-    bp = np.zeros((frames, states), dtype=np.int32)
-    dp[0, 0] = scores[0, 0]
-    if states > 1:
-        dp[0, 1] = scores[0, 1]
-
-    state_idx = np.arange(states, dtype=np.int32)
-    skip_ok = np.zeros(states, dtype=bool)
-    if states > 2:
-        skip_ok[2:] = (ext[2:] != blank) & (ext[2:] != ext[:-2])
-
-    for t in range(1, frames):
-        prev = dp[t - 1]
-        best = prev.copy()
-        src = state_idx.copy()
-
-        step1 = np.full(states, -1e9, dtype=np.float32)
-        step1[1:] = prev[:-1]
-        take1 = step1 > best
-        best = np.where(take1, step1, best)
-        src = np.where(take1, state_idx - 1, src)
-
-        if states > 2:
-            step2 = np.full(states, -1e9, dtype=np.float32)
-            step2[2:] = np.where(skip_ok[2:], prev[:-2], -1e9)
-            take2 = step2 > best
-            best = np.where(take2, step2, best)
-            src = np.where(take2, state_idx - 2, src)
-
-        dp[t] = best + scores[t]
-        bp[t] = src
-
-    end_state = states - 1 if (states == 1 or dp[frames - 1, states - 1] >= dp[frames - 1, states - 2]) else states - 2
-    path = np.zeros(frames, dtype=np.int32)
-    s = end_state
-    for t in range(frames - 1, -1, -1):
-        path[t] = s
-        s = bp[t, s]
-    return path
 
 
 class JapanesePhoneTeacher:
@@ -162,7 +223,6 @@ class JapanesePhoneTeacher:
         self.model = HubertForCTC.from_pretrained(directory, local_files_only=True).eval().to(self.device)
         self.vocab = json.loads((directory / "vocab.json").read_text(encoding="utf-8"))
         self.labels = {index: shape for phone, index in self.vocab.items() if (shape := viseme(phone))}
-        self.converter = kakasi()
         self.stride = int(np.prod(self.model.config.conv_stride)) / self.extract.sampling_rate
         receptive = 1
         for kernel, stride in reversed(list(zip(self.model.config.conv_kernel, self.model.config.conv_stride))):
@@ -192,33 +252,42 @@ class JapanesePhoneTeacher:
             inputs = {k: v.to(self.device) for k, v in values.items()}
         return self.model(**inputs).logits[0, :real_frames].cpu()
 
-    def align(self, audio, text):
-        """Force-align a Japanese transcript with HuBERT CTC Viterbi."""
-        phones = text_to_hubert_phones(text, self.converter, self.vocab)
+    def align(self, audio, text, strict=False):
+        """Force-align a Japanese transcript with torchaudio C++ CTC forced alignment."""
+        phones = text_to_hubert_phones(text, self.vocab)
         if len(phones) < 2:
-            return self(audio)
+            return [] if strict else self(audio)
         logits = self._logits(audio)
         if logits.shape[0] < len(phones):
-            return self(audio)
-        log_probs = logits.log_softmax(dim=-1).numpy()
-        token_ids = [self.vocab[p] for p in phones]
-        path = ctc_viterbi(log_probs, token_ids, self.vocab, blank=self.vocab.get("PAD", 0))
+            return [] if strict else self(audio)
+        log_probs = logits.log_softmax(dim=-1)
+        if "i" in self.vocab and "I" in self.vocab:
+            folded_i = torch.logaddexp(log_probs[:, self.vocab["i"]], log_probs[:, self.vocab["I"]])
+            log_probs[:, self.vocab["i"]] = folded_i
+            log_probs[:, self.vocab["I"]] = folded_i
+        if "u" in self.vocab and "U" in self.vocab:
+            folded_u = torch.logaddexp(log_probs[:, self.vocab["u"]], log_probs[:, self.vocab["U"]])
+            log_probs[:, self.vocab["u"]] = folded_u
+            log_probs[:, self.vocab["U"]] = folded_u
 
+        blank = self.vocab.get("PAD", 0)
+        targets = torch.tensor([self.vocab[p] for p in phones], dtype=torch.int32)
+        aligned, scores = torchaudio.functional.forced_align(
+            log_probs.unsqueeze(0), targets.unsqueeze(0), blank=blank
+        )
+        mean_lp = float(scores[0].mean())
+        if strict and mean_lp < -0.35:
+            return []
+
+        id_to_phone = {idx: phone for phone, idx in self.vocab.items()}
         raw = []
-        cur_state = -1
-        t0 = 0
-        for t, s in enumerate(path):
-            if s % 2 == 1:
-                if s != cur_state:
-                    if cur_state != -1:
-                        raw.append((t0, t - 1, phones[cur_state // 2]))
-                    cur_state = s
-                    t0 = t
-            elif cur_state != -1:
-                raw.append((t0, t - 1, phones[cur_state // 2]))
-                cur_state = -1
-        if cur_state != -1:
-            raw.append((t0, len(path) - 1, phones[cur_state // 2]))
+        for tok, group in groupby(enumerate(aligned[0].tolist()), key=lambda item: item[1]):
+            if tok == blank:
+                continue
+            indices = [idx for idx, _ in group]
+            phone = id_to_phone.get(tok, "")
+            if phone:
+                raw.append((indices[0], indices[-1], phone.lower() if phone in ("I", "U") else phone))
 
         duration = len(audio) / self.extract.sampling_rate
         spans = []
@@ -234,7 +303,7 @@ class JapanesePhoneTeacher:
                 te = min(duration, max(te_raw + 0.02, min(nxt, te_raw + 0.05)))
                 if te > ts:
                     spans.append((ts, te, phone))
-            elif phone in ("b", "p", "m", "by", "py", "my"):
+            elif phone in LABIAL_PHONES:
                 cs = max(0.0, ts - 0.025)
                 ce = min(duration, nxt, te_raw + 0.015)
                 if ce > cs:

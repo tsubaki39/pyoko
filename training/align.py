@@ -30,19 +30,24 @@ def main():
     if not transcript:
         parser.error("the transcript is empty")
     language = {"zh": "cmn_hans_cn", "ja": "ja_jp"}[args.lang]
+    data_dir = args.teacher.parent if args.teacher is not None else Path("training/data")
     if args.lang == "ja" and args.teacher is None:
         hubert_dir = Path("training/data/japanese-hubert-v2")
         if hubert_dir.exists():
             teacher = JapanesePhoneTeacher(hubert_dir, device=device)
             raw_spans = teacher.align(audio, transcript)
         else:
-            raw_spans = Aligner(Path("training/data/whisper-tiny"), device=device)(audio, transcript, language)
+            raw_spans = Aligner(Path("training/data/whisper-tiny"), device=device, data_dir=data_dir)(
+                audio, transcript, language
+            )
     else:
         teacher_dir = args.teacher or Path("training/data/whisper-tiny")
         if (teacher_dir / "vocab.json").exists() and args.lang == "ja":
             raw_spans = JapanesePhoneTeacher(teacher_dir, device=device).align(audio, transcript)
         else:
-            raw_spans = Aligner(teacher_dir, device=device)(audio, transcript, language)
+            raw_spans = Aligner(teacher_dir, device=device, data_dir=data_dir)(
+                audio, transcript, language
+            )
     cues = []
     end = 0.0
     for start, finish, viseme in sorted(raw_spans):

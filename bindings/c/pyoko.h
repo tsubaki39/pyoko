@@ -8,29 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-typedef enum {
-    PYOKO_JAW_OPEN, PYOKO_LIP_SEAL, PYOKO_A, PYOKO_I, PYOKO_U, PYOKO_E, PYOKO_O,
-    PYOKO_SMILE, PYOKO_BROW_RAISE, PYOKO_BROW_FURROW, PYOKO_BLINK, PYOKO_BREATH,
-    PYOKO_HEAD_PITCH, PYOKO_HEAD_YAW, PYOKO_EYE_WIDE, PYOKO_PARAMETER_COUNT
-} PyokoParameter;
-typedef enum { PYOKO_MICRO, PYOKO_DSP } PyokoFrontend;
-typedef enum { PYOKO_BALANCED, PYOKO_LIVELY, PYOKO_RESERVED } PyokoPersona;
-typedef enum {
-    PYOKO_AUTOMATIC, PYOKO_LISTEN, PYOKO_THINK, PYOKO_SPEAK, PYOKO_INTERRUPT,
-    PYOKO_PARTNER_STARTED, PYOKO_PARTNER_STOPPED
-} PyokoEvent;
-typedef enum {
-    PYOKO_LISTENING, PYOKO_THINKING, PYOKO_SPEAKING, PYOKO_RECOVERING
-} PyokoDialogue;
-typedef enum {
-    PYOKO_CLOSED, PYOKO_NEUTRAL_OPEN, PYOKO_MOUTH_A, PYOKO_MOUTH_I,
-    PYOKO_MOUTH_U, PYOKO_MOUTH_E, PYOKO_MOUTH_O
-} PyokoMouth;
-typedef enum { PYOKO_LIVE2D, PYOKO_VRM } PyokoProfileKind;
-typedef enum {
-    PYOKO_TRACK_MOUTH = 1, PYOKO_TRACK_FACE = 2, PYOKO_TRACK_BODY = 4, PYOKO_TRACK_ALL = 7
-} PyokoTrack;
 
+#define PYOKO_FEATURE_COUNT 30
+
+#define PYOKO_INPUT_COUNT 150
 
 typedef struct Pyoko Pyoko;
 
@@ -51,6 +32,15 @@ extern "C" {
 #endif // __cplusplus
 
 struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t persona);
+
+/*
+ # Safety
+ For nonzero len, weights must point to len readable bytes of a PYK2 model.
+ */
+struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
+                                        const uint8_t *weights,
+                                        size_t len,
+                                        uint32_t persona);
 
 /*
  # Safety
@@ -122,6 +112,37 @@ int32_t pyoko_profile_apply(const struct PyokoProfile *handle,
                             uint8_t bits,
                             float *output,
                             size_t len);
+
+#if !defined(__wasm__)
+/*
+ # Safety
+ `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
+ `out_features` must point to `max_rows * PYOKO_FEATURE_COUNT` writable floats without aliasing.
+ */
+ptrdiff_t pyoko_extract_features(uint32_t sample_rate,
+                                 const float *pcm,
+                                 size_t pcm_len,
+                                 float *out_features,
+                                 size_t max_rows);
+#endif
+
+#if !defined(__wasm__)
+/*
+ # Safety
+ `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_inputs`
+ to `out_len >= rows * PYOKO_INPUT_COUNT` writable floats without aliasing.
+ */
+int32_t pyoko_ema_strided(const float *features, size_t rows, float *out_inputs, size_t out_len);
+#endif
+
+#if !defined(__wasm__)
+/*
+ # Safety
+ `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_classes`
+ to `rows` writable bytes without aliasing.
+ */
+int32_t pyoko_dsp_vowels(const float *features, size_t rows, uint8_t *out_classes);
+#endif
 
 #ifdef __cplusplus
 }  // extern "C"

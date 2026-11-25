@@ -25,7 +25,7 @@ fn main() -> Result<(), SampleRateError> {
 ```
 
 - `push` 接收任意分块的 `f32` 单声道 PCM，范围为 −1 到 1，支持 8–192 kHz。音频回调可预先创建引擎，并在回调内驱动引擎及预分配的输出缓冲区。
-- 分析器使用 25 ms 的尾随窗，每 10 ms 产生一帧。默认 `Micro` 在内部对 24 维频谱做因果 EMA 均值归一化，并读取跨步历史帧 `[t-6, t-4, t-2, t-1, t]`（150 维）。使用 `Engine::with_frontend(rate, Dsp, persona)` 可切换到零权重的共振峰与瞬态估计。自定义实现可以接入 `Frontend`。
+- 分析器使用 25 ms 的尾随窗，每 10 ms 产生一帧。默认 `Micro` 在内部对 24 维频谱做因果 EMA 均值与方差归一化（CMVN），并读取跨步历史帧 `[t-6, t-4, t-2, t-1, t]`（150 维）。使用 `Engine::with_frontend(rate, Dsp, persona)` 可切换到零权重的共振峰与瞬态估计。自定义实现可以接入 `Frontend`。
 - `Frame.tick` 从 PCM 起点计时，每秒 100 tick。把包围音频播放时间的两帧交给渲染线程，通过 `FramePair::sample` 获取任意渲染频率的连续插值。实时展示可将渲染采样时间设为音频处理时钟减去一个 tick。离散口型、闭眼和对话状态在记录的 tick 切换。
 - 默认根据语音活动进入和退出说话状态。对话系统也可显式发送 `Listen`、`Think`、`Speak` 或 `Interrupt`。伙伴说话时发送 `PartnerStarted`，停止后发送 `PartnerStopped`。打断会回收口型并进入聆听，下一次 `Speak` 可接管，也可发送 `Automatic` 恢复语音驱动。PCM 输入应为角色自己的话音，伙伴状态由事件传递。需要推进静音期间的动作时，继续送入静音 PCM。
 - `Persona` 提供 `Balanced`、`Lively`、`Reserved` 三种阻尼设定。`Emotion` 提供温和、紧张和惊讶三个连续基线。
@@ -42,7 +42,7 @@ fn main() -> Result<(), SampleRateError> {
 | --- | --- |
 | Rust | `pyoko::Engine`、`Performance`、`Profile` |
 | Bevy 0.20 | `bevy_pyoko::connect(engine, capacity)` 返回音频线程的 `AudioInput` 与 ECS 资源 `PerformanceFrames`。插入资源并添加 `PyokoPlugin`，在 `PreUpdate` 后读取。队列满时 `push` 返回丢弃数。 |
-| C ABI | `cargo build -p pyoko-c --release`，包含 [pyoko.h](bindings/c/pyoko.h)。调用者管理句柄生命周期和跨线程传输。支持每 tick 回调、帧插值与 JSON Profile。 |
+| C ABI | `cargo build -p pyoko-c --release`，包含 [pyoko.h](bindings/c/pyoko.h)。调用者管理句柄生命周期和跨线程传输。支持每 tick 回调、帧插值、自定义 `PYK2` 权重加载与 JSON Profile。 |
 | WASM | 运行 `rustup target add wasm32-unknown-unknown` 和 `cargo build -p pyoko-c --release --target wasm32-unknown-unknown`，将 `target/wasm32-unknown-unknown/release/pyoko_c.wasm` 和 `bindings/web` 下的两个运行时模块部署到同源页面。 |
 
 C ABI 声明修改后，从仓库根目录重新生成头文件。加上 `--verify` 可检查仓库中的版本。
@@ -99,7 +99,7 @@ Windows 使用 `target/release/pyoko.exe`。输入为 PCM 或 IEEE float WAV，�
 uv sync --locked
 uv run --locked training/hub.py fetch
 uv sync --locked --group training
-cargo build --release --features offline --bin pyoko-features
+cargo build -p pyoko-c --release
 uv run --locked --group training training/train.py
 uv run --locked hf auth login
 uv run --locked training/hub.py publish YOUR_NAMESPACE/pyoko-acoustic training/runs/fleurs --create-private
@@ -111,6 +111,6 @@ cargo run --release --example benchmark
 
 仓库用 uv 管理 Python 3.14 和锁文件。基础环境包含 Hugging Face CLI，`training` 组提供对齐和训练依赖。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
 
-训练使用 Hugging Face CLI 下载固定修订的 FLEURS 普通话与日语语料、带音素区间的 THCHS-30、Whisper tiny 和日语 HuBERT 音素模型。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择）利用 CTC 维特比强制对齐与多语料对齐样本训练 150×96×48×8 的因果网络（`PYK2` 格式）。训练特征由 Rust 分析器生成。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
+训练使用 Hugging Face CLI 下载固定修订的 FLEURS 普通话与日语语料、带音素区间的 THCHS-30、Whisper tiny、日语 HuBERT 音素模型及中文 `g2pW` 模型。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择）利用 `torchaudio` CTC 强制对齐、`pyopenjtalk-plus` 与 `cn2an`/`pypinyin-g2pW` 音素映射训练 150×96×48×8 的因果 EMA-CMVN 网络（`PYK2` 格式）。训练特征、EMA-CMVN 与 `Dsp` 基线通过 `pyoko-c` C ABI 由同一份 Rust 代码提供。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
 
 内置模型和源码使用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。随模型保存的弱标签验证指标和数据来源见 [模型卡](assets/README.md) 与 [metrics.json](assets/metrics.json)。
