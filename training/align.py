@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 import soundfile as sf
 
+from phones import JapanesePhoneTeacher, select_device
 from train import RATE, Aligner, read_audio
 
 
@@ -16,9 +17,11 @@ def main():
     parser.add_argument("transcript", type=Path, help="UTF-8 text file")
     parser.add_argument("output", type=Path)
     parser.add_argument("--lang", choices=("zh", "ja"), required=True)
-    parser.add_argument("--teacher", type=Path, default=Path("training/data/whisper-tiny"))
+    parser.add_argument("--teacher", type=Path, default=None)
+    parser.add_argument("--device", default="auto")
     args = parser.parse_args()
     torch.set_num_threads(6)
+    device = select_device(args.device)
     duration = sf.info(args.audio).duration
     audio = read_audio({"bytes": args.audio.read_bytes()})
     if not RATE * 0.3 <= len(audio) <= RATE * 24:
@@ -27,10 +30,22 @@ def main():
     if not transcript:
         parser.error("the transcript is empty")
     language = {"zh": "cmn_hans_cn", "ja": "ja_jp"}[args.lang]
-    align = Aligner(args.teacher)
+    if args.lang == "ja" and args.teacher is None:
+        hubert_dir = Path("training/data/japanese-hubert-v2")
+        if hubert_dir.exists():
+            teacher = JapanesePhoneTeacher(hubert_dir, device=device)
+            raw_spans = teacher.align(audio, transcript)
+        else:
+            raw_spans = Aligner(Path("training/data/whisper-tiny"), device=device)(audio, transcript, language)
+    else:
+        teacher_dir = args.teacher or Path("training/data/whisper-tiny")
+        if (teacher_dir / "vocab.json").exists() and args.lang == "ja":
+            raw_spans = JapanesePhoneTeacher(teacher_dir, device=device).align(audio, transcript)
+        else:
+            raw_spans = Aligner(teacher_dir, device=device)(audio, transcript, language)
     cues = []
     end = 0.0
-    for start, finish, viseme in sorted(align(audio, transcript, language)):
+    for start, finish, viseme in sorted(raw_spans):
         start = max(start, end)
         finish = min(finish, duration)
         if finish - start >= 0.02:

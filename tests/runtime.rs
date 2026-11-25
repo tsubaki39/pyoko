@@ -148,4 +148,8 @@ fn profiles_mask_and_limit_destinations() {
     vrm.apply(frame, TrackMask::ALL, &mut output);
     assert_eq!(&output[..5], &[0.0; 5]);
     assert!(Micro::from_bytes(b"PYK1").is_err());
+    assert!(Micro::from_bytes(b"PYK2").is_err());
+    let mut bad = include_bytes!("../assets/acoustic.pyk").to_vec();
+    bad[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(Micro::from_bytes(&bad).is_err());
 }

@@ -9,11 +9,18 @@ const HOP: usize = 160;
 const FFT: usize = 512;
 const BANDS: usize = 24;
 pub const FEATURE_COUNT: usize = 30;
-const CONTEXT: usize = 3;
+const STRIDED_LAGS: [usize; 5] = [6, 4, 2, 1, 0];
+const CONTEXT: usize = STRIDED_LAGS.len();
+const MAX_LAG: usize = 6;
 const INPUTS: usize = FEATURE_COUNT * CONTEXT;
-const HIDDEN: usize = 32;
+const HIDDEN1: usize = 96;
+const HIDDEN2: usize = 48;
 const OUTPUTS: usize = 8;
-const WEIGHT_COUNT: usize = INPUTS * HIDDEN + HIDDEN + HIDDEN * OUTPUTS + OUTPUTS;
+const WEIGHT_COUNT: usize =
+    INPUTS * HIDDEN1 + HIDDEN1 + HIDDEN1 * HIDDEN2 + HIDDEN2 + HIDDEN2 * OUTPUTS + OUTPUTS;
+const EMA_ALPHA_ACTIVE: f32 = 0.015;
+const EMA_ALPHA_IDLE: f32 = 0.001;
+const LOG10_2_DIV_6: f32 = std::f32::consts::LOG10_2 / 6.0;
 /// Band boundaries as indices of a 512-point FFT at 16 kHz. Upper edges are exclusive.
 pub const SPECTRUM_BIN_EDGES: [usize; BANDS + 1] = [
     1, 4, 6, 8, 10, 12, 14, 16, 19, 22, 26, 31, 37, 44, 51, 59, 68, 78, 90, 104, 120, 140, 162,
@@ -72,6 +79,8 @@ impl<F: Frontend> Acoustic<F> {
 /// Shared with the offline training extractor so features match bit for bit.
 pub struct PcmAnalyzer {
     input_rate: u32,
+    decimate: u32,
+    decimate_left: u32,
     phase: u32,
     last: f32,
     filter: [f32; 2],
@@ -95,8 +104,15 @@ impl PcmAnalyzer {
         }
         let tau = std::f32::consts::TAU;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
+        let decimate = if sample_rate > SAMPLE_RATE && sample_rate.is_multiple_of(SAMPLE_RATE) {
+            sample_rate / SAMPLE_RATE
+        } else {
+            0
+        };
         Ok(Self {
             input_rate: sample_rate,
+            decimate,
+            decimate_left: decimate,
             phase: 0,
             last: 0.0,
             filter: [0.0; 2],
@@ -130,20 +146,34 @@ impl PcmAnalyzer {
                 self.filter[1] += self.filter_alpha * (self.filter[0] - self.filter[1]);
                 sample = self.filter[1];
             }
+            if self.decimate != 0 {
+                self.decimate_left -= 1;
+                if self.decimate_left == 0 {
+                    self.decimate_left = self.decimate;
+                    self.add(sample, &mut emit);
+                }
+                continue;
+            }
             let mut crossing = self.input_rate - self.phase;
             while crossing <= SAMPLE_RATE {
                 let fraction = crossing as f32 / SAMPLE_RATE as f32;
                 self.add(self.last + (sample - self.last) * fraction, &mut emit);
                 crossing += self.input_rate;
             }
-            self.phase = (self.phase + SAMPLE_RATE) % self.input_rate;
+            self.phase += SAMPLE_RATE;
+            while self.phase >= self.input_rate {
+                self.phase -= self.input_rate;
+            }
             self.last = sample;
         }
     }
 
     fn add(&mut self, sample: f32, emit: &mut impl FnMut(&[f32; FEATURE_COUNT])) {
         self.samples[self.head] = sample;
-        self.head = (self.head + 1) % WINDOW;
+        self.head += 1;
+        if self.head == WINDOW {
+            self.head = 0;
+        }
         self.since_tick += 1;
         if self.since_tick == HOP {
             self.since_tick = 0;
@@ -152,10 +182,14 @@ impl PcmAnalyzer {
     }
 
     fn measure(&mut self) -> [f32; FEATURE_COUNT] {
-        let signal: [f32; WINDOW] = std::array::from_fn(|i| self.samples[(self.head + i) % WINDOW]);
+        let mut signal = [0.0_f32; WINDOW];
+        let tail = WINDOW - self.head;
+        signal[..tail].copy_from_slice(&self.samples[self.head..]);
+        signal[tail..].copy_from_slice(&self.samples[..self.head]);
         let mean = signal.iter().sum::<f32>() / WINDOW as f32;
-        for ((input, &sample), &window) in self.fft_input.iter_mut().zip(&signal).zip(&self.hann) {
-            *input = (sample - mean) * window;
+        let centered: [f32; WINDOW] = std::array::from_fn(|i| signal[i] - mean);
+        for ((input, &sample), &window) in self.fft_input.iter_mut().zip(&centered).zip(&self.hann) {
+            *input = sample * window;
         }
         self.fft_input[WINDOW..].fill(0.0);
         self.fft
@@ -173,35 +207,46 @@ impl PcmAnalyzer {
         }
         let peak = band_power.iter().copied().fold(1e-9, f32::max);
         let total = band_power.iter().sum::<f32>();
-        let rms = (signal[WINDOW - HOP..]
+        let rms = (centered[WINDOW - HOP..]
             .iter()
-            .map(|&s| (s - mean).powi(2))
+            .map(|&s| s * s)
             .sum::<f32>()
             / HOP as f32)
             .sqrt();
         let level = ((20.0 * rms.max(1e-6).log10() + 68.0) / 60.0).clamp(0.0, 1.0);
-        let crosses = signal
+        let crosses = centered
             .windows(2)
-            .filter(|w| (w[0] > mean) != (w[1] > mean))
+            .filter(|w| (w[0] > 0.0) != (w[1] > 0.0))
             .count();
         let mut periodicity: f32 = 0.0;
         if level > 0.08 {
+            let a: f32 = centered[196..WINDOW]
+                .iter()
+                .step_by(4)
+                .map(|&x| x * x)
+                .sum();
+            let mut best_sq: f32 = 0.0;
             for lag in (26..=196).step_by(2) {
-                let (mut cross, mut a, mut b) = (0.0, 0.0, 0.0);
-                for i in (196..WINDOW).step_by(4) {
-                    let x = signal[i] - mean;
-                    let y = signal[i - lag] - mean;
+                let (mut cross, mut b) = (0.0_f32, 0.0_f32);
+                for (&x, &y) in centered[196..WINDOW]
+                    .iter()
+                    .step_by(4)
+                    .zip(centered[196 - lag..WINDOW - lag].iter().step_by(4))
+                {
                     cross += x * y;
-                    a += x * x;
                     b += y * y;
                 }
-                periodicity = periodicity.max(cross / ((a * b).sqrt() + 1e-8));
+                if cross > 0.0 {
+                    best_sq = best_sq.max((cross * cross) / (a * b + 1e-16));
+                }
             }
+            periodicity = best_sq.sqrt();
         }
         self.recent_level = level.max(self.recent_level * 0.96);
+        let inv_peak = 1.0 / peak;
         let mut row = [0.0; FEATURE_COUNT];
         for (i, &power) in band_power.iter().enumerate() {
-            row[i] = ((power / peak).max(1e-6).log10() / 6.0 + 1.0).clamp(0.0, 1.0);
+            row[i] = ((power * inv_peak).max(1e-6).log2() * LOG10_2_DIV_6 + 1.0).clamp(0.0, 1.0);
         }
         row[BANDS..].copy_from_slice(&[
             level,
@@ -247,14 +292,16 @@ impl Frontend for Dsp {
     }
 }
 
-/// Three left-context frames, 32 ReLU units, five vowel logits and three controls.
+/// Five strided EMA-normalized frames (150 inputs), 96 -> 48 ReLU MLP, 8 logits.
 pub struct Micro {
     weights: [f32; WEIGHT_COUNT],
-    history: [[f32; FEATURE_COUNT]; CONTEXT - 1],
+    history: [[f32; FEATURE_COUNT]; MAX_LAG],
+    ema: [f32; BANDS],
+    ema_initialized: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid PYK1 acoustic weights")]
+#[error("invalid PYK2 acoustic weights")]
 pub struct WeightError;
 
 impl Default for Micro {
@@ -264,11 +311,16 @@ impl Default for Micro {
 }
 
 impl Micro {
-    /// Reads a PYK1 export with little-endian f32 row-major dense matrices.
+    /// Reads a PYK2 export with little-endian f32 row-major dense matrices.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
+        let mut expected_header = [0_u8; 8];
+        expected_header[0..2].copy_from_slice(&(INPUTS as u16).to_le_bytes());
+        expected_header[2..4].copy_from_slice(&(HIDDEN1 as u16).to_le_bytes());
+        expected_header[4..6].copy_from_slice(&(HIDDEN2 as u16).to_le_bytes());
+        expected_header[6..8].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
         if bytes.len() != 12 + WEIGHT_COUNT * 4
-            || &bytes[..4] != b"PYK1"
-            || bytes[4..12] != [INPUTS as u8, 0, HIDDEN as u8, 0, OUTPUTS as u8, 0, 0, 0]
+            || &bytes[..4] != b"PYK2"
+            || bytes[4..12] != expected_header
         {
             return Err(WeightError);
         }
@@ -281,37 +333,71 @@ impl Micro {
         }
         Ok(Self {
             weights,
-            history: [[0.0; FEATURE_COUNT]; CONTEXT - 1],
+            history: [[0.0; FEATURE_COUNT]; MAX_LAG],
+            ema: [0.0; BANDS],
+            ema_initialized: false,
         })
     }
 }
 
 impl Frontend for Micro {
     fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        let contexts = [&self.history[0], &self.history[1], f];
-        let (first, tail) = self.weights.split_at(HIDDEN * INPUTS);
-        let (first_bias, tail) = tail.split_at(HIDDEN);
-        let (second, second_bias) = tail.split_at(OUTPUTS * HIDDEN);
-        let mut hidden = [0.0; HIDDEN];
-        for (i, row) in first.as_chunks::<INPUTS>().0.iter().enumerate() {
-            let sum = contexts
-                .iter()
-                .zip(row.as_chunks::<FEATURE_COUNT>().0)
-                .fold(first_bias[i], |sum, (input, weights)| {
-                    sum + input.iter().zip(weights).map(|(&x, &w)| x * w).sum::<f32>()
-                });
-            hidden[i] = sum.max(0.0);
+        if !self.ema_initialized {
+            self.ema.copy_from_slice(&f[..BANDS]);
+            self.ema_initialized = true;
+        } else {
+            let alpha = if f[BANDS] > 0.25 {
+                EMA_ALPHA_ACTIVE
+            } else {
+                EMA_ALPHA_IDLE
+            };
+            for (ema, &band) in self.ema.iter_mut().zip(&f[..BANDS]) {
+                *ema += alpha * (band - *ema);
+            }
         }
+        let mut current = [0.0; FEATURE_COUNT];
+        for ((dst, &band), &ema) in current[..BANDS].iter_mut().zip(&f[..BANDS]).zip(&self.ema) {
+            *dst = band - ema;
+        }
+        current[BANDS..].copy_from_slice(&f[BANDS..]);
+
+        let mut input = [0.0_f32; INPUTS];
+        input[..FEATURE_COUNT].copy_from_slice(&self.history[0]);
+        input[FEATURE_COUNT..2 * FEATURE_COUNT].copy_from_slice(&self.history[2]);
+        input[2 * FEATURE_COUNT..3 * FEATURE_COUNT].copy_from_slice(&self.history[4]);
+        input[3 * FEATURE_COUNT..4 * FEATURE_COUNT].copy_from_slice(&self.history[5]);
+        input[4 * FEATURE_COUNT..].copy_from_slice(&current);
+
+        let (w1, tail) = self.weights.split_at(HIDDEN1 * INPUTS);
+        let (b1, tail) = tail.split_at(HIDDEN1);
+        let (w2, tail) = tail.split_at(HIDDEN2 * HIDDEN1);
+        let (b2, tail) = tail.split_at(HIDDEN2);
+        let (w3, b3) = tail.split_at(OUTPUTS * HIDDEN2);
+
+        let mut h1 = [0.0_f32; HIDDEN1];
+        for (i, row) in w1.as_chunks::<INPUTS>().0.iter().enumerate() {
+            let sum = b1[i] + input.iter().zip(row).map(|(&x, &w)| x * w).sum::<f32>();
+            h1[i] = sum.max(0.0);
+        }
+
+        let mut h2 = [0.0_f32; HIDDEN2];
+        for (i, row) in w2.as_chunks::<HIDDEN1>().0.iter().enumerate() {
+            let sum = b2[i] + h1.iter().zip(row).map(|(&x, &w)| x * w).sum::<f32>();
+            h2[i] = sum.max(0.0);
+        }
+
         let logits: [f32; OUTPUTS] = std::array::from_fn(|i| {
-            second_bias[i]
-                + second[i * HIDDEN..(i + 1) * HIDDEN]
+            b3[i]
+                + w3[i * HIDDEN2..(i + 1) * HIDDEN2]
                     .iter()
-                    .zip(hidden)
+                    .zip(h2)
                     .map(|(&weight, value)| weight * value)
                     .sum::<f32>()
         });
+
         self.history.copy_within(1.., 0);
-        self.history[CONTEXT - 2] = *f;
+        self.history[MAX_LAG - 1] = current;
+
         let peak = logits[..5]
             .iter()
             .copied()

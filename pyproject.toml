@@ -7,6 +7,7 @@ dependencies = ["huggingface-hub==2.4.0"]
 [dependency-groups]
 training = [
     "torch==2.15.0",
+    "triton-xpu>=3.9.0; sys_platform == 'win32'",
     "numpy==2.5.5",
     "scipy==1.18.1",
     "soundfile==0.14.0",
@@ -25,7 +26,18 @@ environments = [
 ]
 
 [tool.uv.sources]
-torch = { index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }
+torch = [
+    { index = "pytorch-xpu", marker = "sys_platform == 'win32'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+triton-xpu = { index = "pytorch-xpu" }
+intel-cmplr-lib-rt = { index = "pytorch-xpu" }
+intel-sycl-rt = { index = "pytorch-xpu" }
+
+[[tool.uv.index]]
+name = "pytorch-xpu"
+url = "https://download.pytorch.org/whl/xpu"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

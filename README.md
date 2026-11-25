@@ -25,7 +25,7 @@ fn main() -> Result<(), SampleRateError> {
 ```
 
 - `push` 接收任意分块的 `f32` 单声道 PCM，范围为 −1 到 1，支持 8–192 kHz。音频回调可预先创建引擎，并在回调内驱动引擎及预分配的输出缓冲区。
-- 分析器使用 25 ms 的尾随窗，每 10 ms 产生一帧。默认 `Micro` 读取当前和前两帧特征。使用 `Engine::with_frontend(rate, Dsp, persona)` 可切换到零权重的共振峰与瞬态估计。自定义实现可以接入 `Frontend`。
+- 分析器使用 25 ms 的尾随窗，每 10 ms 产生一帧。默认 `Micro` 在内部对 24 维频谱做因果 EMA 均值归一化，并读取跨步历史帧 `[t-6, t-4, t-2, t-1, t]`（150 维）。使用 `Engine::with_frontend(rate, Dsp, persona)` 可切换到零权重的共振峰与瞬态估计。自定义实现可以接入 `Frontend`。
 - `Frame.tick` 从 PCM 起点计时，每秒 100 tick。把包围音频播放时间的两帧交给渲染线程，通过 `FramePair::sample` 获取任意渲染频率的连续插值。实时展示可将渲染采样时间设为音频处理时钟减去一个 tick。离散口型、闭眼和对话状态在记录的 tick 切换。
 - 默认根据语音活动进入和退出说话状态。对话系统也可显式发送 `Listen`、`Think`、`Speak` 或 `Interrupt`。伙伴说话时发送 `PartnerStarted`，停止后发送 `PartnerStopped`。打断会回收口型并进入聆听，下一次 `Speak` 可接管，也可发送 `Automatic` 恢复语音驱动。PCM 输入应为角色自己的话音，伙伴状态由事件传递。需要推进静音期间的动作时，继续送入静音 PCM。
 - `Persona` 提供 `Balanced`、`Lively`、`Reserved` 三种阻尼设定。`Emotion` 提供温和、紧张和惊讶三个连续基线。
@@ -111,6 +111,6 @@ cargo run --release --example benchmark
 
 仓库用 uv 管理 Python 3.14 和锁文件。基础环境包含 Hugging Face CLI，`training` 组提供对齐和训练依赖。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
 
-训练使用 Hugging Face CLI 下载固定修订的 FLEURS 普通话与日语语料、带音素区间的 THCHS-30、Whisper tiny 和日语 HuBERT 音素模型。PyTorch 用对齐样本训练 90×32×8 的因果网络。训练特征由 Rust 分析器生成。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
+训练使用 Hugging Face CLI 下载固定修订的 FLEURS 普通话与日语语料、带音素区间的 THCHS-30、Whisper tiny 和日语 HuBERT 音素模型。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择）利用 CTC 维特比强制对齐与多语料对齐样本训练 150×96×48×8 的因果网络（`PYK2` 格式）。训练特征由 Rust 分析器生成。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
 
 内置模型和源码使用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。随模型保存的弱标签验证指标和数据来源见 [模型卡](assets/README.md) 与 [metrics.json](assets/metrics.json)。

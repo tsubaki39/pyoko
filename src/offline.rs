@@ -192,13 +192,24 @@ pub fn compile<F: Frontend>(
     for (i, &current) in measured.iter().enumerate() {
         let mut value = current;
         let lookahead = usize::from(options.lookahead_ticks);
-        if lookahead != 0 && current.voice > 0.06 {
+        if lookahead != 0 {
             let end = (i + 1 + lookahead).min(measured.len());
-            for (j, future) in measured[i + 1..end].iter().enumerate() {
-                let weight = 0.30 * (1.0 - j as f32 / lookahead as f32);
-                value.closure = value.closure.max(weight * future.closure);
-                for k in 0..5 {
-                    value.vowels[k] = value.vowels[k].max(weight * future.vowels[k]);
+            let upcoming = current.voice > 0.06
+                || measured[i + 1..end]
+                    .iter()
+                    .any(|future| future.voice > 0.18 || future.closure > 0.45);
+            if upcoming {
+                for (j, future) in measured[i + 1..end].iter().enumerate() {
+                    let weight = 0.30 * (1.0 - j as f32 / lookahead as f32);
+                    value.closure = value.closure.max(weight * future.closure);
+                    let vowel_weight = if current.voice > 0.06 {
+                        weight
+                    } else {
+                        0.5 * weight
+                    };
+                    for k in 0..5 {
+                        value.vowels[k] = value.vowels[k].max(vowel_weight * future.vowels[k]);
+                    }
                 }
             }
         }
@@ -222,16 +233,56 @@ pub fn compile<F: Frontend>(
     })
 }
 
-fn apply_cue(value: &mut AcousticFrame, cue: &Cue, time: f64) {
-    let shape = cue.viseme.or_else(|| match cue.text.trim() {
-        "a" | "あ" | "ア" => Some(Viseme::A),
-        "i" | "い" | "イ" => Some(Viseme::I),
-        "u" | "う" | "ウ" => Some(Viseme::U),
-        "e" | "え" | "エ" => Some(Viseme::E),
-        "o" | "お" | "オ" => Some(Viseme::O),
-        "b" | "p" | "m" => Some(Viseme::Closed),
+fn text_viseme(text: &str) -> Option<Viseme> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("a") {
+        return Some(Viseme::A);
+    }
+    if trimmed.eq_ignore_ascii_case("i") {
+        return Some(Viseme::I);
+    }
+    if trimmed.eq_ignore_ascii_case("u") {
+        return Some(Viseme::U);
+    }
+    if trimmed.eq_ignore_ascii_case("e") {
+        return Some(Viseme::E);
+    }
+    if trimmed.eq_ignore_ascii_case("o") {
+        return Some(Viseme::O);
+    }
+    if trimmed.eq_ignore_ascii_case("b")
+        || trimmed.eq_ignore_ascii_case("p")
+        || trimmed.eq_ignore_ascii_case("m")
+    {
+        return Some(Viseme::Closed);
+    }
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let hira = match ch {
+        '\u{30A1}'..='\u{30F6}' => char::from_u32(ch as u32 - 0x60)?,
+        _ => ch,
+    };
+    match hira {
+        'あ' | 'ぁ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ'
+        | 'ま' | 'や' | 'ゃ' | 'ら' | 'わ' => Some(Viseme::A),
+        'い' | 'ぃ' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ'
+        | 'み' | 'り' => Some(Viseme::I),
+        'う' | 'ぅ' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ'
+        | 'む' | 'ゆ' | 'ゅ' | 'る' | 'ゔ' => Some(Viseme::U),
+        'え' | 'ぇ' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ'
+        | 'め' | 'れ' => Some(Viseme::E),
+        'お' | 'ぉ' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ'
+        | 'も' | 'よ' | 'ょ' | 'ろ' | 'を' => Some(Viseme::O),
+        'ん' | 'っ' => Some(Viseme::Closed),
         _ => None,
-    });
+    }
+}
+
+fn apply_cue(value: &mut AcousticFrame, cue: &Cue, time: f64) {
+    let shape = cue.viseme.or_else(|| text_viseme(&cue.text));
     let ramp = (0.015_f64).min((cue.end - cue.start) / 2.0);
     let blend =
         cue.strength * ((time - cue.start).min(cue.end - time) / ramp).clamp(0.0, 1.0) as f32;

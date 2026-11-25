@@ -93,6 +93,7 @@ pub struct Performance {
     dialogue: Dialogue,
     automatic: bool,
     partner: bool,
+    partner_pulse: u8,
     quiet_ticks: u8,
     recovery_ticks: u8,
     expression_gain: f32,
@@ -126,6 +127,7 @@ impl Performance {
             dialogue: Dialogue::Listening,
             automatic: true,
             partner: false,
+            partner_pulse: 0,
             quiet_ticks: 0,
             recovery_ticks: 0,
             expression_gain,
@@ -154,6 +156,9 @@ impl Performance {
             DialogueEvent::Speak => self.set_dialogue(Dialogue::Speaking),
             DialogueEvent::Interrupt => self.interrupt(),
             DialogueEvent::PartnerStarted => {
+                if !self.partner {
+                    self.partner_pulse = 24;
+                }
                 self.partner = true;
                 if self.dialogue == Dialogue::Speaking {
                     self.interrupt();
@@ -216,6 +221,25 @@ impl Performance {
             [0.0; 5]
         };
         let gain = self.expression_gain;
+        let nod = if self.partner_pulse != 0 {
+            let phase = std::f32::consts::PI * f32::from(self.partner_pulse) / 24.0;
+            self.partner_pulse -= 1;
+            phase.sin() * 0.14
+        } else {
+            0.0
+        };
+        let t = tick as f32 * TICK_SECONDS as f32;
+        let sway_scale = if speaking {
+            1.0
+        } else if thinking {
+            0.4
+        } else {
+            0.6
+        };
+        let sway_yaw =
+            sway_scale * (0.028 * (t * 0.85).sin() + 0.014 * (t * 2.13 + 0.9).sin());
+        let sway_pitch =
+            sway_scale * (0.020 * (t * 1.15 + 0.4).sin() + 0.010 * (t * 2.47).sin());
         let blink_age = tick.saturating_sub(self.blink_at);
         let blink = if tick < self.blink_at {
             0.0
@@ -228,7 +252,12 @@ impl Performance {
                         .blink_rng
                         .wrapping_mul(1_664_525)
                         .wrapping_add(1_013_904_223);
-                    self.blink_at = tick.saturating_add(240 + u64::from(self.blink_rng >> 24));
+                    let delay = if (self.blink_rng >> 16) & 7 == 0 {
+                        36 + u64::from((self.blink_rng >> 24) & 31)
+                    } else {
+                        240 + u64::from(self.blink_rng >> 24)
+                    };
+                    self.blink_at = tick.saturating_add(delay);
                     0.0
                 }
             }
@@ -270,12 +299,13 @@ impl Performance {
         set(
             &mut goals,
             Parameter::HeadPitch,
-            gain * (0.22 * accent + 0.17 * breath - if recovering { 0.16 } else { 0.0 }),
+            gain * (0.22 * accent + 0.17 * breath + sway_pitch - nod
+                - if recovering { 0.16 } else { 0.0 }),
         );
         set(
             &mut goals,
             Parameter::HeadYaw,
-            if thinking { 0.15 * gain } else { 0.0 },
+            gain * (sway_yaw + if thinking { 0.15 } else { 0.0 }),
         );
         set(
             &mut goals,

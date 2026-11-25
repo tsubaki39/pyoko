@@ -94,3 +94,39 @@ fn alignment_drives_visemes_and_keeps_discrete_transition_times() {
         2
     );
 }
+
+#[test]
+fn kana_syllable_cues_drive_vowels_and_nasal_closure() {
+    let clip = compile(
+        &[0.0; 9_600],
+        16_000,
+        Dsp,
+        CompileOptions {
+            tail_ticks: 0,
+            ..Default::default()
+        },
+        Alignment {
+            transcript: Some("かん".into()),
+            cues: vec![
+                Cue {
+                    start: 0.02,
+                    end: 0.30,
+                    text: "か".into(),
+                    viseme: None,
+                    strength: 1.0,
+                },
+                Cue {
+                    start: 0.32,
+                    end: 0.55,
+                    text: "ん".into(),
+                    viseme: None,
+                    strength: 1.0,
+                },
+            ],
+            events: vec![],
+        },
+    )
+    .unwrap();
+    assert!(clip.frames()[15..30].iter().any(|f| f.sprite.mouth == Mouth::A));
+    assert!(clip.frames().last().unwrap().get(pyoko::Parameter::LipSeal) > 0.5);
+}
