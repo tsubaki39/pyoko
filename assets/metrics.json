@@ -1,0 +1,192 @@
+{
+  "seed": 1729,
+  "epochs": 36,
+  "fleurs_revision": "168de341b3db6859a9bac1c50a2ef5e3b47647e0",
+  "whisper_revision": "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
+  "validation": {
+    "cmn_hans_cn": {
+      "training_utterances": 240,
+      "validation_utterances": 48,
+      "vowel_frames": 8644,
+      "accuracy": 0.32080055529847296,
+      "majority_class_accuracy": 0.2718648773715872,
+      "confusion_aiueo": [
+        [
+          681,
+          304,
+          343,
+          262,
+          262
+        ],
+        [
+          223,
+          840,
+          674,
+          472,
+          141
+        ],
+        [
+          179,
+          290,
+          493,
+          343,
+          307
+        ],
+        [
+          192,
+          462,
+          394,
+          416,
+          210
+        ],
+        [
+          137,
+          164,
+          373,
+          139,
+          343
+        ]
+      ]
+    },
+    "ja_jp": {
+      "training_utterances": 240,
+      "validation_utterances": 48,
+      "vowel_frames": 24958,
+      "accuracy": 0.2745011619520795,
+      "majority_class_accuracy": 0.2657264203862489,
+      "confusion_aiueo": [
+        [
+          3267,
+          773,
+          669,
+          1489,
+          434
+        ],
+        [
+          1325,
+          1050,
+          1871,
+          860,
+          107
+        ],
+        [
+          1345,
+          458,
+          1270,
+          693,
+          176
+        ],
+        [
+          998,
+          444,
+          737,
+          775,
+          50
+        ],
+        [
+          1916,
+          1012,
+          1692,
+          1058,
+          489
+        ]
+      ]
+    },
+    "thchs30": {
+      "training_utterances": 360,
+      "validation_utterances": 64,
+      "vowel_frames": 14098,
+      "accuracy": 0.7432969215491559,
+      "majority_class_accuracy": 0.3104695701517946,
+      "confusion_aiueo": [
+        [
+          3673,
+          5,
+          43,
+          356,
+          300
+        ],
+        [
+          9,
+          1902,
+          182,
+          268,
+          4
+        ],
+        [
+          59,
+          232,
+          1404,
+          155,
+          291
+        ],
+        [
+          502,
+          295,
+          271,
+          2853,
+          215
+        ],
+        [
+          147,
+          1,
+          145,
+          139,
+          647
+        ]
+      ]
+    },
+    "ja_phone_ctc": {
+      "training_utterances": 360,
+      "validation_utterances": 64,
+      "vowel_frames": 12300,
+      "accuracy": 0.33203252032520325,
+      "majority_class_accuracy": 0.2676422764227642,
+      "confusion_aiueo": [
+        [
+          1940,
+          2,
+          101,
+          1004,
+          78
+        ],
+        [
+          286,
+          116,
+          1530,
+          251,
+          11
+        ],
+        [
+          485,
+          32,
+          748,
+          414,
+          21
+        ],
+        [
+          368,
+          15,
+          692,
+          911,
+          3
+        ],
+        [
+          919,
+          51,
+          1272,
+          681,
+          369
+        ]
+      ]
+    }
+  },
+  "tool_versions": {
+    "torch": "2.15.0+cpu",
+    "numpy": "2.5.5"
+  },
+  "thchs30_revision": "c8b881592bd339e9cf0483e9d686c832d4e60361",
+  "japanese_ctc_revision": "f38383fcd1871577f8bb26d7007452916bd2db9d",
+  "japanese_vowel_delay_ticks": 4,
+  "sha256": "891415c9a7bbbf6ff90c71e796e4b00c8650eaff80085385ca5c16e3a1e23e04"
+}

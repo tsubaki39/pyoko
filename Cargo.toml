@@ -1,0 +1,38 @@
+[workspace]
+members = ["bindings/c", "bindings/bevy"]
+default-members = ["."]
+resolver = "3"
+
+[package]
+name = "pyoko"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Causal PCM-driven character performance for Mandarin and Japanese"
+include = ["/Cargo.toml", "/README.md", "/LICENSE-*", "/src/**", "/assets/**", "/examples/**", "/tests/**"]
+
+[features]
+default = []
+profiles = ["dep:serde", "dep:serde_json"]
+offline = ["dep:clap", "dep:glam", "dep:gltf", "dep:hound", "profiles"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"], optional = true }
+glam = { version = "0.34", optional = true }
+gltf = { version = "1.4", default-features = false, features = ["extensions", "names"], optional = true }
+hound = { version = "3.5", optional = true }
+realfft = "3.5"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+
+[[bin]]
+name = "pyoko"
+path = "src/bin/pyoko.rs"
+required-features = ["offline"]
+
+[[bin]]
+name = "pyoko-features"
+path = "src/bin/features.rs"
+required-features = ["offline"]

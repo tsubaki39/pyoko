@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Fetch pinned inputs or publish trained artifacts to an explicit HF repo."""
+import argparse
+import subprocess
+from pathlib import Path
+
+WHISPER = "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
+FLEURS = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
+LANGUAGES = ("cmn_hans_cn", "ja_jp")
+THCHS = "c8b881592bd339e9cf0483e9d686c832d4e60361"
+JAPANESE_TEACHER = "f38383fcd1871577f8bb26d7007452916bd2db9d"
+THCHS_TRAIN = "data/train-00000-of-00005.parquet"
+THCHS_VALIDATION = "data/val-00000-of-00001.parquet"
+WHISPER_FILES = [
+    "config.json", "generation_config.json", "model.safetensors",
+    "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
+    "special_tokens_map.json", "README.md",
+]
+
+
+def hf(*args):
+    subprocess.run(["hf", *map(str, args)], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    fetch = sub.add_parser("fetch")
+    fetch.add_argument("--data", type=Path, default=Path("training/data"))
+    fetch.add_argument("--fleurs-revision", default=FLEURS)
+    publish = sub.add_parser("publish")
+    publish.add_argument("repo", help="namespace/model")
+    publish.add_argument("directory", type=Path, help="generated model and model card directory")
+    publish.add_argument("--create-private", action="store_true")
+    args = parser.parse_args()
+    if args.command == "fetch":
+        hf("download", "google/fleurs", "--type", "dataset", "--revision", args.fleurs_revision,
+           "--local-dir", args.data / "fleurs",
+           *(f"{lang}/{split}/0000.parquet" for lang in LANGUAGES for split in ("train", "validation")))
+        hf("download", "openai/whisper-tiny", "--revision", WHISPER,
+           "--local-dir", args.data / "whisper-tiny", *WHISPER_FILES)
+        hf("download", "changelinglab/thchs30-segment", "--type", "dataset", "--revision", THCHS,
+           "--local-dir", args.data / "thchs30", THCHS_TRAIN, THCHS_VALIDATION)
+        hf("download", "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2", "--revision", JAPANESE_TEACHER,
+           "--local-dir", args.data / "japanese-hubert-v2", "config.json", "preprocessor_config.json",
+           "vocab.json", "model.safetensors", "README.md")
+    else:
+        files = ("acoustic.pyk", "metrics.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE")
+        for name in files:
+            if not (args.directory / name).is_file():
+                parser.error(f"missing {name} in {args.directory}")
+        if args.create_private:
+            hf("repos", "create", args.repo, "--type", "model", "--private", "--exist-ok")
+        hf("upload", args.repo, args.directory, ".", *(value for name in files for value in ("--include", name)))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,96 @@
+#![cfg(feature = "offline")]
+
+use pyoko::{
+    Dialogue, DialogueEvent, Dsp, Engine, Mouth, Persona,
+    offline::{Alignment, CompileOptions, Cue, TimedEvent, Viseme, compile},
+    profile::{Profile, Track, TrackMask},
+};
+
+#[test]
+fn zero_lookahead_matches_live_and_exports_three_formats() {
+    let pcm: Vec<_> = (0..22_050)
+        .map(|i| (i as f32 * 0.036).sin() * 0.35)
+        .collect();
+    let options = CompileOptions {
+        persona: Persona::Balanced,
+        lookahead_ticks: 0,
+        tail_ticks: 0,
+    };
+    let clip = compile(&pcm, 22_050, Dsp, options, Alignment::default()).unwrap();
+    let mut live = Engine::with_frontend(22_050, Dsp, Persona::Balanced).unwrap();
+    let mut streamed = vec![live.frames().current];
+    live.push(&pcm, |frame| streamed.push(frame));
+    assert_eq!(clip.frames(), streamed);
+    let ir = clip.ir(0.012).unwrap();
+    assert!(ir.keyframes.len() < clip.frames().len());
+    assert_eq!(ir.keyframes.last().unwrap().tick, 100);
+    let motion = clip
+        .motion3(&Profile::live2d(), TrackMask::ALL, 0.012)
+        .unwrap();
+    let curves = motion["Curves"].as_array().unwrap();
+    let segment_count: usize = curves
+        .iter()
+        .map(|curve| (curve["Segments"].as_array().unwrap().len() - 2) / 3)
+        .sum();
+    assert_eq!(motion["Meta"]["TotalSegmentCount"], segment_count);
+    assert_eq!(
+        motion["Meta"]["TotalPointCount"],
+        segment_count + curves.len()
+    );
+    let vrma = clip.vrma(&Profile::vrm(), TrackMask::ALL, 0.012).unwrap();
+    assert_eq!(&vrma[..4], b"glTF");
+    assert_eq!(
+        u32::from_le_bytes(vrma[8..12].try_into().unwrap()) as usize,
+        vrma.len()
+    );
+    let json_len = u32::from_le_bytes(vrma[12..16].try_into().unwrap()) as usize;
+    let json: serde_json::Value = serde_json::from_slice(&vrma[20..20 + json_len]).unwrap();
+    let extension = &json["extensions"]["VRMC_vrm_animation"];
+    assert_eq!(extension["specVersion"], "1.0");
+    assert!(extension["expressions"]["preset"]["ih"]["node"].is_number());
+    assert!(extension["humanoid"]["humanBones"]["head"]["node"].is_number());
+    assert_eq!(
+        json["animations"][0]["channels"].as_array().unwrap().len(),
+        9
+    );
+}
+
+#[test]
+fn alignment_drives_visemes_and_keeps_discrete_transition_times() {
+    let clip = compile(
+        &[0.0; 8_000],
+        16_000,
+        Dsp,
+        CompileOptions {
+            tail_ticks: 0,
+            ..Default::default()
+        },
+        Alignment {
+            transcript: Some("あ".into()),
+            cues: vec![Cue {
+                start: 0.0,
+                end: 0.30,
+                text: "あ".into(),
+                viseme: Some(Viseme::A),
+                strength: 1.0,
+            }],
+            events: vec![TimedEvent {
+                at: 0.31,
+                event: DialogueEvent::Interrupt,
+            }],
+        },
+    )
+    .unwrap();
+    assert!(clip.frames().iter().any(|f| f.sprite.mouth == Mouth::A));
+    let ir = clip.ir(1.0).unwrap();
+    assert!(
+        ir.keyframes
+            .iter()
+            .any(|f| f.tick == 31 && f.sprite.dialogue == Dialogue::Recovering)
+    );
+    let mouth_only = TrackMask::NONE.with(Track::Mouth);
+    assert_eq!(
+        clip.motion3(&Profile::live2d(), mouth_only, 0.01).unwrap()["Meta"]["CurveCount"],
+        2
+    );
+}
