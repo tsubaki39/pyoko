@@ -85,7 +85,9 @@ fn streams_at_audio_clock_without_allocating() {
     let pcm = signal(48_000);
     let mut dsp_open = false;
     ALLOCATIONS.set(Some(0));
-    dsp.push(&pcm, |frame| dsp_open |= frame.get(Parameter::JawOpen) > 0.15);
+    dsp.push(&pcm, |frame| {
+        dsp_open |= frame.get(Parameter::JawOpen) > 0.15
+    });
     let allocations = ALLOCATIONS.replace(None);
     assert_eq!(allocations, Some(0));
     assert!(dsp_open);

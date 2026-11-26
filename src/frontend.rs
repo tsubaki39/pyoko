@@ -315,7 +315,8 @@ impl PcmAnalyzer {
         signal[tail..].copy_from_slice(&self.samples[..self.head]);
         let mean = signal.iter().sum::<f32>() / WINDOW as f32;
         let centered: [f32; WINDOW] = std::array::from_fn(|i| signal[i] - mean);
-        for ((input, &sample), &window) in self.fft_input.iter_mut().zip(&centered).zip(&self.hann) {
+        for ((input, &sample), &window) in self.fft_input.iter_mut().zip(&centered).zip(&self.hann)
+        {
             *input = sample * window;
         }
         self.fft_input[WINDOW..].fill(0.0);
@@ -346,12 +347,8 @@ impl PcmAnalyzer {
         let mel_mean = mel.iter().sum::<f32>() / BANDS as f32;
         let mel_shape: [f32; BANDS] = std::array::from_fn(|i| mel[i] - mel_mean);
 
-        let rms = (centered[WINDOW - HOP..]
-            .iter()
-            .map(|&s| s * s)
-            .sum::<f32>()
-            / HOP as f32)
-            .sqrt();
+        let rms =
+            (centered[WINDOW - HOP..].iter().map(|&s| s * s).sum::<f32>() / HOP as f32).sqrt();
         let level = ((20.0 * rms.max(1e-6).log10() + 68.0) / 60.0).clamp(0.0, 1.0);
         let crosses = centered
             .windows(2)
@@ -584,8 +581,7 @@ impl Micro {
             cursor += TCN_CHANNELS;
             blocks.push(TcnBlockWeights { weight: w, bias: b });
         }
-        let blocks: [TcnBlockWeights; TCN_BLOCKS] =
-            blocks.try_into().map_err(|_| WeightError)?;
+        let blocks: [TcnBlockWeights; TCN_BLOCKS] = blocks.try_into().map_err(|_| WeightError)?;
 
         let ln_w: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
             .try_into()
@@ -679,11 +675,36 @@ impl Frontend for Micro {
             *v = silu(*v);
         }
 
-        eval_tcn_block(&mut h, &self.blocks[0], &mut self.hist_b0, &mut self.hist_pos[0]);
-        eval_tcn_block(&mut h, &self.blocks[1], &mut self.hist_b1, &mut self.hist_pos[1]);
-        eval_tcn_block(&mut h, &self.blocks[2], &mut self.hist_b2, &mut self.hist_pos[2]);
-        eval_tcn_block(&mut h, &self.blocks[3], &mut self.hist_b3, &mut self.hist_pos[3]);
-        eval_tcn_block(&mut h, &self.blocks[4], &mut self.hist_b4, &mut self.hist_pos[4]);
+        eval_tcn_block(
+            &mut h,
+            &self.blocks[0],
+            &mut self.hist_b0,
+            &mut self.hist_pos[0],
+        );
+        eval_tcn_block(
+            &mut h,
+            &self.blocks[1],
+            &mut self.hist_b1,
+            &mut self.hist_pos[1],
+        );
+        eval_tcn_block(
+            &mut h,
+            &self.blocks[2],
+            &mut self.hist_b2,
+            &mut self.hist_pos[2],
+        );
+        eval_tcn_block(
+            &mut h,
+            &self.blocks[3],
+            &mut self.hist_b3,
+            &mut self.hist_pos[3],
+        );
+        eval_tcn_block(
+            &mut h,
+            &self.blocks[4],
+            &mut self.hist_b4,
+            &mut self.hist_pos[4],
+        );
 
         let mean = h.iter().sum::<f32>() / TCN_CHANNELS as f32;
         let var = h

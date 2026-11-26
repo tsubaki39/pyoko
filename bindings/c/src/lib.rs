@@ -430,7 +430,10 @@ mod tests {
         assert!(pyoko_create(4_000, 1, 0).is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0) }.is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK4".as_ptr(), 4, 0) }.is_null());
-        assert_eq!(unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) }, -1);
+        assert_eq!(
+            unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) },
+            -1
+        );
 
         let handle = pyoko_create(16_000, 1, 0);
         assert!(!handle.is_null());
@@ -458,7 +461,10 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()), 0);
+            assert_eq!(
+                pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()),
+                0
+            );
             assert_eq!(ticks, 2);
 
             let mut sampled = PyokoFrame::default();
@@ -480,9 +486,21 @@ mod tests {
             unsafe extern "C" fn on_frame(user: *mut std::ffi::c_void, _: *const PyokoFrame) {
                 unsafe { *(user as *mut usize) += 1 };
             }
-            assert_eq!(pyoko_push(handle, pcm.as_ptr(), pcm.len(), Some(on_frame), (&raw mut ticks).cast()), 0);
+            assert_eq!(
+                pyoko_push(
+                    handle,
+                    pcm.as_ptr(),
+                    pcm.len(),
+                    Some(on_frame),
+                    (&raw mut ticks).cast()
+                ),
+                0
+            );
             assert_eq!(ticks, 1);
-            assert_eq!(pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()), 0);
+            assert_eq!(
+                pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()),
+                0
+            );
             assert_eq!(ticks, 3);
             pyoko_destroy(handle);
         }
@@ -517,9 +535,7 @@ mod tests {
 
     #[test]
     fn batch_feature_cmvn_and_dsp_c_abi_match_engine() {
-        let pcm: Vec<f32> = (0..1_600)
-            .map(|i| 0.25 * (i as f32 * 0.25).sin())
-            .collect();
+        let pcm: Vec<f32> = (0..1_600).map(|i| 0.25 * (i as f32 * 0.25).sin()).collect();
         let mut features = vec![0.0_f32; 10 * PYOKO_FEATURE_COUNT];
         let rows = unsafe {
             pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 10)
@@ -528,7 +544,9 @@ mod tests {
         assert!(features.iter().all(|v| v.is_finite()));
         assert!(features[..32].iter().all(|&v| v.abs() <= 4.0));
         assert_eq!(
-            unsafe { pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 2) },
+            unsafe {
+                pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 2)
+            },
             -1
         );
         assert_eq!(

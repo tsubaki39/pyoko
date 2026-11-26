@@ -210,10 +210,10 @@ impl Clip {
         mask: TrackMask,
         tolerance: f32,
     ) -> Result<Value, CompileError> {
-        Ok(serde_json::to_value(
-            self.motion3_document(profile, mask, tolerance)?,
+        Ok(
+            serde_json::to_value(self.motion3_document(profile, mask, tolerance)?)
+                .expect("Motion3 serialization is infallible"),
         )
-        .expect("Motion3 serialization is infallible"))
     }
 
     /// Exports GLB with VRMC_vrm_animation 1.0. `head.pitch` and `head.yaw` are
@@ -253,9 +253,7 @@ impl Clip {
                 gltf.channel(node, Property::Translation, input, output);
                 let table = match id {
                     "aa" | "ih" | "ou" | "ee" | "oh" | "happy" | "angry" | "sad" | "relaxed"
-                    | "surprised" | "blink" | "blinkLeft" | "blinkRight" | "neutral" => {
-                        &mut preset
-                    }
+                    | "surprised" | "blink" | "blinkLeft" | "blinkRight" | "neutral" => &mut preset,
                     _ => &mut custom,
                 };
                 table.insert(id, VrmaNodeRef { node });
@@ -367,8 +365,12 @@ impl Gltf {
             count: USize64(count as u64),
             component_type: Valid(GenericComponentType(ComponentType::F32)),
             type_: Valid(kind),
-            min: range.map(|[min, _]| serde_json::to_value([min]).expect("finite float array serializes")),
-            max: range.map(|[_, max]| serde_json::to_value([max]).expect("finite float array serializes")),
+            min: range.map(|[min, _]| {
+                serde_json::to_value([min]).expect("finite float array serializes")
+            }),
+            max: range.map(|[_, max]| {
+                serde_json::to_value([max]).expect("finite float array serializes")
+            }),
             normalized: false,
             sparse: None,
             name: None,

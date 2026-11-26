@@ -236,10 +236,8 @@ impl Performance {
         } else {
             0.6
         };
-        let sway_yaw =
-            sway_scale * (0.028 * (t * 0.85).sin() + 0.014 * (t * 2.13 + 0.9).sin());
-        let sway_pitch =
-            sway_scale * (0.020 * (t * 1.15 + 0.4).sin() + 0.010 * (t * 2.47).sin());
+        let sway_yaw = sway_scale * (0.028 * (t * 0.85).sin() + 0.014 * (t * 2.13 + 0.9).sin());
+        let sway_pitch = sway_scale * (0.020 * (t * 1.15 + 0.4).sin() + 0.010 * (t * 2.47).sin());
         let blink_age = tick.saturating_sub(self.blink_at);
         let blink = if tick < self.blink_at {
             0.0
@@ -299,7 +297,8 @@ impl Performance {
         set(
             &mut goals,
             Parameter::HeadPitch,
-            gain * (0.22 * accent + 0.17 * breath + sway_pitch - nod
+            gain * (0.22 * accent + 0.17 * breath + sway_pitch
+                - nod
                 - if recovering { 0.16 } else { 0.0 }),
         );
         set(

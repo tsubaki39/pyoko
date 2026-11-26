@@ -127,6 +127,10 @@ fn kana_syllable_cues_drive_vowels_and_nasal_closure() {
         },
     )
     .unwrap();
-    assert!(clip.frames()[15..30].iter().any(|f| f.sprite.mouth == Mouth::A));
+    assert!(
+        clip.frames()[15..30]
+            .iter()
+            .any(|f| f.sprite.mouth == Mouth::A)
+    );
     assert!(clip.frames().last().unwrap().get(pyoko::Parameter::LipSeal) > 0.5);
 }
