@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train the 70-D Log-Mel+Cepstral+Delta Causal SwiGLU-TCN (PYK6) student on Mandarin, Japanese, and English PCM."""
+"""Train the 70-D Log-Mel+Cepstral+Delta Causal SwiGLU-TCN (PYKO) student on Mandarin, Japanese, and English PCM."""
 import argparse
 from collections import deque
 import concurrent.futures
@@ -21,13 +21,12 @@ import soundfile as sf
 import torch
 import torchaudio
 from scipy.fft import dct
-from scipy.ndimage import maximum_filter1d, median_filter, uniform_filter1d
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from scipy.signal import butter, resample_poly, sosfiltfilt
 from scipy.special import expit
 from scipy.stats import pearsonr
 from torch import nn
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
-from transformers import AutoTokenizer, WhisperFeatureExtractor, WhisperModel
 
 from hub import (
     AITUBER_JA,
@@ -41,22 +40,17 @@ from hub import (
     ENGLISH_TEACHER,
     FLEURS,
     JAPANESE_TEACHER,
-    LANGUAGES,
     LIBRISPEECH,
     PHONE_TEACHER,
     THCHS,
     THCHS_TRAIN,
     THCHS_VALIDATION,
     VCTK,
-    WHISPER,
 )
 from phones import (
-    EnglishG2P,
     EnglishPhoneTeacher,
     JapanesePhoneTeacher,
-    MandarinG2P,
     MandarinPhoneTeacher,
-    japanese_pronunciation,
     labeled_phones,
     select_device,
 )
@@ -74,7 +68,10 @@ TCN_KERNEL = 3
 TCN_DILATIONS = (1, 2, 4, 8, 16)
 OUTPUTS = 9
 LOOKAHEAD = 3
+MODEL_FORMAT_VERSION = 1
 WEIGHT_GROUP_SIZE = 32
+PYKO_HEADER_FORMAT = "<4s2B6H"
+PYKO_HEADER_SIZE = struct.calcsize(PYKO_HEADER_FORMAT)
 VOWELS = "aiueo"
 SEED = 1729
 TIMED_DATA = (
@@ -112,7 +109,7 @@ def default_library_path():
 
 
 class RustFrontend:
-    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and PYK6 checks."""
+    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and PYKO checks."""
 
     def __init__(self, library_path):
         resolved = Path(library_path).resolve()
@@ -180,103 +177,8 @@ class RustFrontend:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
         handle = self.lib.pyoko_create_with_weights(RATE, buf, len(payload), 0)
         if not handle:
-            raise RuntimeError("pyoko_create_with_weights rejected trained PYK6 payload")
+            raise RuntimeError("pyoko_create_with_weights rejected trained PYKO payload")
         self.lib.pyoko_destroy(handle)
-
-
-def pronunciation(text, lang, mandarin, english=None):
-    """Return reference character/word spans and their sequences of mouth gestures."""
-    if lang == "cmn_hans_cn":
-        return mandarin.pronunciation(text)
-    if lang == "en_us":
-        return english.pronunciation(text)
-    return japanese_pronunciation(text)
-
-
-def token_boundaries(scores):
-    """Find a monotone maximum-attention path from first token to last."""
-    tokens, bins = scores.shape
-    if bins <= 1 or tokens <= 1:
-        return np.zeros(tokens, dtype=np.int32)
-    values = np.full((tokens + 1, bins + 1), -np.inf, dtype=np.float32)
-    moves = np.zeros((tokens + 1, bins + 1), dtype=np.uint8)
-    values[0, 0] = 0
-    rows = np.arange(1, min(tokens, bins) + 1)
-    for diagonal in range(2, tokens + bins + 1):
-        valid = np.arange(max(1, diagonal - bins), min(tokens, diagonal - 1) + 1)
-        times = diagonal - valid
-        paths = np.stack((values[valid - 1, times - 1], values[valid, times - 1], values[valid - 1, times]))
-        choice = paths.argmax(axis=0)
-        moves[valid, times] = choice
-        values[valid, times] = paths[choice, rows[:len(valid)] - 1] + scores[valid - 1, times - 1]
-    output = np.full(tokens, bins - 1, dtype=np.int32)
-    token, time = tokens, bins
-    while token and time:
-        output[token - 1] = time - 1
-        move = moves[token, time]
-        token -= move != 1
-        time -= move != 2
-    return output
-
-
-def timed_visemes(reading, offsets, times):
-    spans = []
-    for start, end, shapes in reading:
-        covering = [i for i, (a, b) in enumerate(offsets) if a < end and b > start]
-        if not covering:
-            continue
-        begin, finish = times[covering[0]], times[covering[-1] + 1]
-        covered_start = min(offsets[i][0] for i in covering)
-        covered_end = max(offsets[i][1] for i in covering)
-        width = max(1, covered_end - covered_start)
-        lower = begin + (finish - begin) * (max(start, covered_start) - covered_start) / width
-        upper = begin + (finish - begin) * (min(end, covered_end) - covered_start) / width
-        for i, shape in enumerate(shapes):
-            spans.append((lower + (upper - lower) * i / len(shapes),
-                          lower + (upper - lower) * (i + 1) / len(shapes), shape))
-    return spans
-
-
-class Aligner:
-    def __init__(self, directory, device=None, data_dir=None):
-        self.device = device if device is not None else select_device()
-        self.extract = WhisperFeatureExtractor.from_pretrained(directory, local_files_only=True)
-        self.tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, use_fast=True)
-        self.model = (
-            WhisperModel.from_pretrained(directory, local_files_only=True, attn_implementation="eager")
-            .eval()
-            .to(self.device)
-        )
-        config = json.loads((directory / "generation_config.json").read_text(encoding="utf-8"))
-        self.heads = config["alignment_heads"]
-        self.prefix = {lang: [self.model.config.decoder_start_token_id, config["lang_to_id"][f"<|{lang}|>"],
-                              config["task_to_id"]["transcribe"], config["no_timestamps_token_id"]]
-                       for lang in ("zh", "ja", "en")}
-        resolved_data = Path(data_dir) if data_dir is not None else Path(directory).parent
-        if not (resolved_data / "g2pw" / "version").is_file():
-            resolved_data = Path("training/data")
-        self.mandarin = MandarinG2P(resolved_data)
-        self.english = EnglishG2P(resolved_data) if (resolved_data / "cmudict-espeak-ipa/data/train.parquet").is_file() else None
-
-    @torch.inference_mode()
-    def __call__(self, audio, text, language):
-        encoded = self.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-        tokens, offsets = encoded.input_ids, encoded.offset_mapping
-        if not tokens or len(tokens) > 220:
-            return []
-        prompt = self.prefix[{"ja_jp": "ja", "en_us": "en"}.get(language, "zh")]
-        features = self.extract(audio, sampling_rate=RATE, return_tensors="pt").input_features.to(self.device)
-        decoder_ids = torch.tensor([prompt + tokens], device=self.device)
-        out = self.model(input_features=features, decoder_input_ids=decoder_ids,
-                         output_attentions=True, use_cache=False)
-        frames = min(features.shape[-1] // 2, math.ceil(len(audio) / 320))
-        weights = torch.stack([out.cross_attentions[layer][0, head, len(prompt) - 1:, :frames].cpu()
-                               for layer, head in self.heads])
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        weights = (weights - weights.mean(dim=-2, keepdim=True)) / weights.std(dim=-2, keepdim=True).clamp_min(1e-6)
-        smooth = median_filter(weights.numpy(), size=(1, 1, 5)).mean(axis=0)
-        times = token_boundaries(smooth) * 0.02
-        return timed_visemes(pronunciation(text, language, self.mandarin, self.english), offsets, times)
 
 
 def labels(features, aligned):
@@ -472,35 +374,6 @@ def extract_media_examples(entries, extract, align, limit, rng, status, augment_
     if rows is None:
         raise RuntimeError(f"only suitable media samples fewer than requested {limit} in {status}")
     return rows
-
-
-def prepare(args, device, rust, validation_only=False):
-    cache_dir = args.cache_dir or args.output
-    splits = (("validation", args.validation_count),) if validation_only else (
-        ("train", args.train_count), ("validation", args.validation_count)
-    )
-    files = [cache_dir / f"{language}-{split}.npz" for language in LANGUAGES for split, _ in splits]
-    limits = [limit for _ in LANGUAGES for _, limit in splits]
-    if all(cache_matches(path, count) for path, count in zip(files, limits)):
-        print("Using the prepared Whisper features", flush=True)
-        return
-    rng = np.random.default_rng(SEED)
-    align = Aligner(args.data / "whisper-tiny", device=device, data_dir=args.data)
-    for language in LANGUAGES:
-        for split, limit in splits:
-            cache = cache_dir / f"{language}-{split}.npz"
-            if cache_matches(cache, limit):
-                print(f"Using {cache}", flush=True)
-                continue
-            source = args.data / f"fleurs/{language}/{split}/0000.parquet"
-
-            def align_reference(row, audio):
-                text = row["transcription"]
-                return align(audio, text, language) if text else []
-
-            rows = extract_examples([source], ["audio", "transcription"], rust.extract_features,
-                                    align_reference, limit, rng, f"{language} {split}")
-            save_features(cache, rows)
 
 
 def save_features(cache, rows):
@@ -762,7 +635,7 @@ class TcnBlock(nn.Module):
 
 
 class CausalTcn(nn.Module):
-    """70-D spectral/cepstral+delta causal dilated SwiGLU-TCN with LayerNorm matching Rust PYK6."""
+    """70-D spectral/cepstral+delta causal dilated SwiGLU-TCN with LayerNorm matching Rust PYKO."""
 
     def __init__(self, in_features=FEATURES, channels=TCN_CHANNELS, kernel=TCN_KERNEL, outputs=OUTPUTS, dropout=0.10):
         super().__init__()
@@ -987,10 +860,22 @@ def _unpack_group_matrix(raw, cursor, shape):
     return (quants * scales).reshape(shape), quants_end
 
 
-def pack_pyk6(net):
-    """Serialize CausalTcn to PYK6 (group-32 int8 matrices + f32 vectors) and apply dequantized weights in-place."""
+def pack_pyk(net):
+    """Serialize CausalTcn to PYKO (versioned header + group-32 int8 matrices + f32 vectors)."""
     cpu_net = net.cpu()
-    chunks = [struct.pack("<4s6H", b"PYK6", FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD)]
+    header = struct.pack(
+        PYKO_HEADER_FORMAT,
+        b"PYKO",
+        MODEL_FORMAT_VERSION,
+        WEIGHT_GROUP_SIZE,
+        FEATURES,
+        TCN_CHANNELS,
+        TCN_BLOCKS,
+        TCN_KERNEL,
+        OUTPUTS,
+        LOOKAHEAD,
+    )
+    chunks = [header]
     with torch.no_grad():
         def pack_mat(param, to_export, from_export):
             blob, deq = quantize_group_matrix(to_export(param.detach()).numpy())
@@ -1009,15 +894,17 @@ def pack_pyk6(net):
     return b"".join(chunks)
 
 
-def load_pyk6(path, device="cpu"):
-    """Load a PYK6 weight file back into CausalTcn for validation or export checks."""
+def load_pyk(path, device="cpu"):
+    """Load a PYKO weight file back into CausalTcn for validation or export checks."""
     raw = Path(path).read_bytes()
-    magic, feats, ch, blocks, k, out_d, la = struct.unpack("<4s6H", raw[:16])
-    expected = (FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD)
-    if magic != b"PYK6" or (feats, ch, blocks, k, out_d, la) != expected:
-        raise ValueError(f"unexpected PYK6 header {(magic, feats, ch, blocks, k, out_d, la)}")
+    magic, version, group_size, feats, ch, blocks, k, out_d, la = struct.unpack(
+        PYKO_HEADER_FORMAT, raw[:PYKO_HEADER_SIZE]
+    )
+    expected = (MODEL_FORMAT_VERSION, WEIGHT_GROUP_SIZE, FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD)
+    if magic != b"PYKO" or (version, group_size, feats, ch, blocks, k, out_d, la) != expected:
+        raise ValueError(f"unexpected PYKO header {(magic, version, group_size, feats, ch, blocks, k, out_d, la)}")
     net = CausalTcn().eval()
-    cursor = 16
+    cursor = PYKO_HEADER_SIZE
     with torch.no_grad():
         w, cursor = _unpack_group_matrix(raw, cursor, (feats, ch))
         net.proj.weight.copy_(torch.from_numpy(w.T))
@@ -1037,15 +924,15 @@ def load_pyk6(path, device="cpu"):
         net.head.bias.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + out_d * 4], dtype="<f4").copy()))
         cursor += out_d * 4
     if cursor != len(raw):
-        raise ValueError(f"trailing PYK6 bytes: {len(raw) - cursor}")
+        raise ValueError(f"trailing PYKO bytes: {len(raw) - cursor}")
     return net.to(device)
 
 
 def train(args, device, rust):
     torch.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
-    train_corpora = LANGUAGES if args.weak_only else TIMED_DATA
-    eval_corpora = LANGUAGES if args.weak_only else TIMED_DATA + HELD_OUT_DATA + LANGUAGES
+    train_corpora = TIMED_DATA
+    eval_corpora = TIMED_DATA + HELD_OUT_DATA
 
     corpus_weights = {
         "thchs30": 0.90,
@@ -1078,8 +965,8 @@ def train(args, device, rust):
                 with np.load(p) as data:
                     train_meta[name] = {"utterances": int(data["utterances"])}
         pyk_path = args.output / "acoustic.pyk"
-        network = load_pyk6(pyk_path, device="cpu")
-        payload = pack_pyk6(network)
+        network = load_pyk(pyk_path, device="cpu")
+        payload = pack_pyk(network)
         rust.verify_weights(payload)
         network = network.to(device)
     else:
@@ -1223,14 +1110,15 @@ def train(args, device, rust):
 
         if ema_model is not None:
             network.load_state_dict(ema_model.module.state_dict())
-        payload = pack_pyk6(network)
+        payload = pack_pyk(network)
         rust.verify_weights(payload)
         network = network.to(device)
     network.eval()
     metrics = {
         "seed": SEED,
         "epochs": args.epochs,
-        "format": "PYK6",
+        "format": "PYKO",
+        "format_version": MODEL_FORMAT_VERSION,
         "quantization": f"int8_group{WEIGHT_GROUP_SIZE}_f16_scale",
         "architecture": {
             "features": FEATURES,
@@ -1245,7 +1133,6 @@ def train(args, device, rust):
             "weight_group_size": WEIGHT_GROUP_SIZE,
         },
         "fleurs_revision": args.fleurs_revision,
-        "whisper_revision": WHISPER,
         "device": str(device),
         "validation": {},
         "tool_versions": {
@@ -1253,25 +1140,24 @@ def train(args, device, rust):
             "torchaudio": torchaudio.__version__,
             "numpy": np.__version__,
         },
+        "thchs30_revision": THCHS,
+        "csemotions_revision": CSEMOTIONS_ZH,
+        "cv17_zh_revision": CV17_ZH,
+        "cv8_ja_revision": CV8_JA,
+        "cv17_ja_revision": CV17_JA,
+        "aituber_ja_revision": AITUBER_JA,
+        "librispeech_revision": LIBRISPEECH,
+        "cv1_en_revision": CV1_EN,
+        "vctk_revision": VCTK,
+        "character_voices_revision": EN_CHARACTER_VOICES,
+        "cmudict_revision": CMUDICT_IPA,
+        "japanese_ctc_revision": JAPANESE_TEACHER,
+        "mandarin_ctc_revision": PHONE_TEACHER,
+        "english_ctc_revision": ENGLISH_TEACHER,
+        "alignment": "trilingual_ctc_with_teacher_distillation",
+        "normalization": "speech_gated_logmel32_cmvn_dct16_delta16",
+        "weight_layout": "channel_last_causal_swiglu_tcn",
     }
-    if not args.weak_only:
-        metrics["thchs30_revision"] = THCHS
-        metrics["csemotions_revision"] = CSEMOTIONS_ZH
-        metrics["cv17_zh_revision"] = CV17_ZH
-        metrics["cv8_ja_revision"] = CV8_JA
-        metrics["cv17_ja_revision"] = CV17_JA
-        metrics["aituber_ja_revision"] = AITUBER_JA
-        metrics["librispeech_revision"] = LIBRISPEECH
-        metrics["cv1_en_revision"] = CV1_EN
-        metrics["vctk_revision"] = VCTK
-        metrics["character_voices_revision"] = EN_CHARACTER_VOICES
-        metrics["cmudict_revision"] = CMUDICT_IPA
-        metrics["japanese_ctc_revision"] = JAPANESE_TEACHER
-        metrics["mandarin_ctc_revision"] = PHONE_TEACHER
-        metrics["english_ctc_revision"] = ENGLISH_TEACHER
-        metrics["alignment"] = "trilingual_ctc_with_teacher_distillation"
-    metrics["normalization"] = "speech_gated_logmel32_cmvn_dct16_delta16"
-    metrics["weight_layout"] = "channel_last_causal_swiglu_tcn"
 
     with torch.inference_mode():
         for name in eval_corpora:
@@ -1363,12 +1249,10 @@ def train(args, device, rust):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("training/data"))
-    parser.add_argument("--output", type=Path, default=Path("training/runs/fleurs"))
+    parser.add_argument("--output", type=Path, default=Path("training/runs/acoustic"))
     parser.add_argument("--cache-dir", type=Path, default=None, help="optional directory containing prepared .npz caches")
     parser.add_argument("--lib", type=Path, default=default_library_path(),
                         help="path to built pyoko_c shared library")
-    parser.add_argument("--train-count", type=int, default=600, help="utterances per Whisper language (--weak-only)")
-    parser.add_argument("--validation-count", type=int, default=128, help="validation utterances per FLEURS language")
     parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
     parser.add_argument("--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS")
     parser.add_argument("--cv17-count", type=int, default=11000, help="training utterances for Common Voice 17.0 ZH")
@@ -1384,7 +1268,6 @@ def main():
     parser.add_argument("--cv1-en-validation-count", type=int, default=800, help="validation utterances for Common Voice 1.0 EN unseen speakers")
     parser.add_argument("--character-en-validation-count", type=int, default=250, help="validation utterances for LAION Character Voices EN unseen archetypes")
     parser.add_argument("--aituber-validation-count", type=int, default=800, help="validation utterances for AItuber JA unseen personas")
-    parser.add_argument("--weak-only", action="store_true", help="use only Whisper-aligned FLEURS")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=None, help="override mini-batch size (default 96 GPU/XPU, 32 CPU)")
     parser.add_argument("--no-bf16", action="store_true", help="disable bfloat16 autocast on GPU/XPU")
@@ -1393,10 +1276,10 @@ def main():
     parser.add_argument("--fleurs-revision", default=FLEURS)
     parser.add_argument("--train-only", action="store_true", help="reuse the prepared .npz files")
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--eval-only", action="store_true", help="evaluate an existing PYK6 acoustic.pyk without training")
+    parser.add_argument("--eval-only", action="store_true", help="evaluate an existing PYKO acoustic.pyk without training")
     args = parser.parse_args()
     if min(
-        args.train_count, args.validation_count, args.thchs_count,
+        args.thchs_count,
         args.csemotions_count, args.cv17_count, args.cv8_count, args.cv17_ja_count,
         args.aituber_count, args.librispeech_count, args.cv1_en_count,
         args.vctk_count, args.character_en_count,
@@ -1416,9 +1299,7 @@ def main():
     if args.cache_dir is not None:
         args.cache_dir.mkdir(parents=True, exist_ok=True)
     if not args.train_only and not args.eval_only:
-        prepare(args, device, rust, validation_only=not args.weak_only)
-        if not args.weak_only:
-            prepare_timed(args, device, rust)
+        prepare_timed(args, device, rust)
     if not args.prepare_only:
         train(args, device, rust)
 

@@ -3,6 +3,7 @@ use crate::rig::{
     Dialogue, Frame, FramePair, Mouth, PARAMETER_COUNT, Parameter, Sprite, TICK_SECONDS,
 };
 
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "offline", derive(clap::ValueEnum))]
 #[cfg_attr(feature = "offline", derive(serde::Serialize, serde::Deserialize))]
@@ -12,6 +13,19 @@ pub enum Persona {
     Balanced,
     Lively,
     Reserved,
+}
+
+impl TryFrom<u32> for Persona {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Balanced),
+            1 => Ok(Self::Lively),
+            2 => Ok(Self::Reserved),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Continuous expression baseline. Inputs are normalized to [0, 1].
@@ -34,6 +48,23 @@ pub enum DialogueEvent {
     Interrupt,
     PartnerStarted,
     PartnerStopped,
+}
+
+impl TryFrom<u32> for DialogueEvent {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Automatic),
+            1 => Ok(Self::Listen),
+            2 => Ok(Self::Think),
+            3 => Ok(Self::Speak),
+            4 => Ok(Self::Interrupt),
+            5 => Ok(Self::PartnerStarted),
+            6 => Ok(Self::PartnerStopped),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

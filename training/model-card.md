@@ -16,15 +16,15 @@ datasets:
 tags: [rust, viseme, audio, vrm, live2d]
 ---
 
-# Pyoko acoustic frontend (`PYK6`)
+# Pyoko acoustic frontend (`PYKO`)
 
 A 70-D spectral/cepstral+velocity causal dilated SwiGLU-TCN with final LayerNorm
-(`PYK6`: `70 → 160`, 5 dilated causal SwiGLU residual blocks `[d = 1, 2, 4, 8, 16]`,
+(`PYKO` v1: `70 → 160`, 5 dilated causal SwiGLU residual blocks `[d = 1, 2, 4, 8, 16]`,
 `kernel = 3`, `630 ms` receptive field, `9` logits, 3-tick / `30 ms` lookahead) for
-the Pyoko Rust engine. Its little-endian `acoustic.pyk` (`PYK6`) file embeds ~783k
-weights stored with symmetric group-32 `int8` quantization (`f16` scales, `838,032`
+the Pyoko Rust engine. Its little-endian `acoustic.pyk` (`PYKO` v1) file embeds ~783k
+weights stored with symmetric group-32 `int8` quantization (`f16` scales, `838,034`
 bytes / `818.4 KB`) with zero runtime ML framework, zero per-tick heap allocations,
-and native WebAssembly support.
+and native WebAssembly (`pyoko.wasm`) support.
 
 The shared `PcmAnalyzer` computes 32-band speech-gated EMA-CMVN Log-Mel shapes
 (`60–7600 Hz`, 1024-pt zero-padded FFT), 16 orthonormal DCT-II vocal-tract cepstral

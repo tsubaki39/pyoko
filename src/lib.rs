@@ -18,6 +18,7 @@ pub struct Engine<F = Micro> {
     performance: Performance,
 }
 
+#[cfg(feature = "bundled-weights")]
 impl Engine<Micro> {
     pub fn new(sample_rate: u32) -> Result<Self, SampleRateError> {
         Self::with_frontend(sample_rate, Micro::default(), Persona::Balanced)

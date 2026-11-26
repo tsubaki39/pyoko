@@ -7,9 +7,8 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
-WHISPER = "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
 FLEURS = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
-LANGUAGES = ("cmn_hans_cn", "ja_jp", "en_us")
+LANGUAGES = ("ja_jp", "en_us")
 THCHS = "c8b881592bd339e9cf0483e9d686c832d4e60361"
 JAPANESE_TEACHER = "f38383fcd1871577f8bb26d7007452916bd2db9d"
 PHONE_TEACHER = "ae45363bf3413b374fecd9dc8bc1df0e24c3b7f4"
@@ -37,11 +36,6 @@ LIBRISPEECH_CLEAN_SHARDS = 6
 LIBRISPEECH_OTHER_SHARDS = 6
 CV1_EN_SHARDS = tuple(sorted({*range(0, 150, 6), *range(3, 162, 6), *range(1, 162, 12)}))
 VCTK_SHARDS = 12
-WHISPER_FILES = [
-    "config.json", "generation_config.json", "model.safetensors",
-    "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
-    "special_tokens_map.json", "README.md",
-]
 
 
 def hf(*args):
@@ -91,9 +85,7 @@ def main():
     if args.command == "fetch":
         hf("download", "google/fleurs", "--type", "dataset", "--revision", args.fleurs_revision,
            "--local-dir", args.data / "fleurs",
-           *(f"{lang}/{split}/0000.parquet" for lang in LANGUAGES for split in ("train", "validation")))
-        hf("download", "openai/whisper-tiny", "--revision", WHISPER,
-           "--local-dir", args.data / "whisper-tiny", *WHISPER_FILES)
+           *(f"{lang}/validation/0000.parquet" for lang in LANGUAGES))
         hf("download", "changelinglab/thchs30-segment", "--type", "dataset", "--revision", THCHS,
            "--local-dir", args.data / "thchs30", THCHS_TRAIN, THCHS_VALIDATION)
         hf("download", "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2", "--revision", JAPANESE_TEACHER,

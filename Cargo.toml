@@ -1,5 +1,6 @@
 [workspace]
 members = ["bindings/c", "bindings/bevy"]
+exclude = ["bindings/wasm"]
 default-members = ["."]
 resolver = "3"
 
@@ -13,7 +14,8 @@ description = "Pure-Rust causal PCM-driven lip-sync and character performance en
 include = ["/Cargo.toml", "/README.md", "/LICENSE-*", "/src/**", "/assets/**", "/examples/**", "/tests/**"]
 
 [features]
-default = []
+default = ["bundled-weights"]
+bundled-weights = []
 profiles = ["dep:serde", "dep:serde_json"]
 offline = ["dep:clap", "dep:glam", "dep:gltf", "dep:hound", "profiles"]
 
@@ -35,5 +37,7 @@ path = "src/bin/pyoko.rs"
 required-features = ["offline"]
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
+strip = "debuginfo"

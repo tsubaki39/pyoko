@@ -1,11 +1,9 @@
 [project]
-name = "pyoko-tooling"
+name = "pyoko"
 version = "0.1.0"
 requires-python = ">=3.14,<3.15"
-dependencies = ["huggingface-hub==2.4.0"]
-
-[dependency-groups]
-training = [
+dependencies = [
+    "huggingface-hub==2.4.0",
     "torch==2.15.0",
     "torchaudio==2.11.1",
     "triton-xpu>=3.9.0; sys_platform == 'win32'",

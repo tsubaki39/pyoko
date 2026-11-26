@@ -1,13 +1,7 @@
-//! C ABI shared by native hosts and the AudioWorklet adapter.
-
-#[cfg(target_arch = "wasm32")]
-/// cbindgen:ignore
-mod wasm;
-#[cfg(target_arch = "wasm32")]
-pub use wasm::*;
+//! Native C ABI for the pyoko engine and character retargeting profiles.
 
 use pyoko::{
-    DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Persona,
+    DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, PcmAnalyzer, Persona,
     frontend::FEATURE_COUNT,
     profile::{Profile, TrackMask},
 };
@@ -41,20 +35,8 @@ impl From<Frame> for PyokoFrame {
     }
 }
 
-/// cbindgen:ignore
-#[repr(C)]
-#[derive(Default)]
-pub struct PyokoFrames {
-    pub previous: PyokoFrame,
-    pub current: PyokoFrame,
-}
-
 pub struct Pyoko {
     engine: Engine<Box<dyn Frontend + Send + Sync>>,
-    #[cfg(target_arch = "wasm32")]
-    pcm: [f32; WORKLET_CAPACITY],
-    #[cfg(target_arch = "wasm32")]
-    frames: PyokoFrames,
 }
 
 fn create_with(
@@ -62,27 +44,27 @@ fn create_with(
     frontend: Box<dyn Frontend + Send + Sync>,
     persona: u32,
 ) -> *mut Pyoko {
-    let persona = match persona {
-        0 => Persona::Balanced,
-        1 => Persona::Lively,
-        2 => Persona::Reserved,
-        _ => return std::ptr::null_mut(),
+    let Ok(persona) = Persona::try_from(persona) else {
+        return std::ptr::null_mut();
     };
     Engine::with_frontend(sample_rate, frontend, persona).map_or(std::ptr::null_mut(), |engine| {
-        Box::into_raw(Box::new(Pyoko {
-            engine,
-            #[cfg(target_arch = "wasm32")]
-            pcm: [0.0; WORKLET_CAPACITY],
-            #[cfg(target_arch = "wasm32")]
-            frames: PyokoFrames::default(),
-        }))
+        Box::into_raw(Box::new(Pyoko { engine }))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) -> *mut Pyoko {
     let frontend: Box<dyn Frontend + Send + Sync> = match frontend {
-        0 => Box::new(Micro::default()),
+        0 => {
+            #[cfg(feature = "bundled-weights")]
+            {
+                Box::new(Micro::default())
+            }
+            #[cfg(not(feature = "bundled-weights"))]
+            {
+                return std::ptr::null_mut();
+            }
+        }
         1 => Box::new(Dsp),
         _ => return std::ptr::null_mut(),
     };
@@ -90,7 +72,7 @@ pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) ->
 }
 
 /// # Safety
-/// For nonzero len, weights must point to len readable bytes of a PYK6 model.
+/// For nonzero len, weights must point to len readable bytes of a PYKO model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_create_with_weights(
     sample_rate: u32,
@@ -176,15 +158,8 @@ pub unsafe extern "C" fn pyoko_event(handle: *mut Pyoko, event: u32) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    let event = match event {
-        0 => DialogueEvent::Automatic,
-        1 => DialogueEvent::Listen,
-        2 => DialogueEvent::Think,
-        3 => DialogueEvent::Speak,
-        4 => DialogueEvent::Interrupt,
-        5 => DialogueEvent::PartnerStarted,
-        6 => DialogueEvent::PartnerStopped,
-        _ => return -1,
+    let Ok(event) = DialogueEvent::try_from(event) else {
+        return -1;
     };
     handle.engine.performance_mut().event(event);
     0
@@ -231,21 +206,11 @@ pub unsafe extern "C" fn pyoko_sample(
 
 pub struct PyokoProfile {
     profile: Profile,
-    #[cfg(target_arch = "wasm32")]
-    canonical: [f32; PYOKO_PARAMETER_COUNT],
-    #[cfg(target_arch = "wasm32")]
-    result: Vec<f32>,
 }
 
 impl PyokoProfile {
     fn new(profile: Profile) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            #[cfg(target_arch = "wasm32")]
-            result: vec![0.0; profile.mappings().len()],
-            #[cfg(target_arch = "wasm32")]
-            canonical: [0.0; PYOKO_PARAMETER_COUNT],
-            profile,
-        }))
+        Box::into_raw(Box::new(Self { profile }))
     }
 }
 
@@ -339,13 +304,9 @@ pub unsafe extern "C" fn pyoko_profile_apply(
     0
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-use pyoko::PcmAnalyzer;
-
 /// # Safety
 /// `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
 /// `out_features` must point to `max_rows * PYOKO_FEATURE_COUNT` writable floats without aliasing.
-#[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_extract_features(
     sample_rate: u32,
@@ -394,7 +355,6 @@ pub unsafe extern "C" fn pyoko_extract_features(
 /// # Safety
 /// `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_classes`
 /// to `rows` writable bytes without aliasing.
-#[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_dsp_vowels(
     features: *const f32,
@@ -432,6 +392,7 @@ mod tests {
         assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK4".as_ptr(), 4, 0) }.is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK5".as_ptr(), 4, 0) }.is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK6".as_ptr(), 4, 0) }.is_null());
+        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYKO".as_ptr(), 4, 0) }.is_null());
         assert_eq!(
             unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) },
             -1

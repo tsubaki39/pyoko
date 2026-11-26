@@ -92,92 +92,6 @@ def labeled_phones(row):
             if (shape := viseme(phone))]
 
 
-def _pron_to_visemes(pron, prev_vowel=None):
-    gestures = []
-    while pron.startswith("ー"):
-        if prev_vowel is not None:
-            gestures.append(prev_vowel)
-        pron = pron[1:]
-    if pron:
-        for phone in pyopenjtalk.g2p(pron).split():
-            if phone in LABIAL_PHONES:
-                gestures.append("closed")
-            elif phone.lower() in "aiueo":
-                gestures.append(phone.lower())
-    return gestures
-
-
-def _is_expandable_char(ch):
-    return ch.isascii() or "０" <= ch <= "９" or "Ａ" <= ch <= "ｚ" or ch.isspace() or unicodedata.category(ch).startswith("P")
-
-
-def _match_surface_near(norm_text, surf, cursor):
-    """Locate surface text without jumping across unrelated non-expandable kana/kanji."""
-    if not surf:
-        return -1
-    if norm_text.startswith(surf, cursor):
-        return cursor
-    scan = cursor
-    while scan < len(norm_text) and _is_expandable_char(norm_text[scan]):
-        if norm_text.startswith(surf, scan):
-            return scan
-        scan += 1
-    return scan if norm_text.startswith(surf, scan) else -1
-
-
-def japanese_pronunciation(text):
-    """Convert Japanese text into character-aligned [(start, end, visemes)] using pyopenjtalk-plus."""
-    if not text:
-        return []
-    norm_text = unicodedata.normalize("NFKC", text)
-    pos_map = []
-    for orig_idx, ch in enumerate(text):
-        n = unicodedata.normalize("NFKC", ch)
-        for _ in n:
-            pos_map.append(orig_idx)
-    pos_map.append(len(text))
-
-    result = []
-    prev_vowel = None
-    cursor = 0
-    pending_prons = []
-    pending_start = 0
-
-    def append_gestures(start, end, pron):
-        nonlocal prev_vowel
-        gestures = _pron_to_visemes(pron, prev_vowel)
-        if gestures:
-            for g in reversed(gestures):
-                if g in "aiueo":
-                    prev_vowel = g
-                    break
-            result.append((start, end, gestures))
-
-    for entry in pyopenjtalk.run_frontend(text):
-        surf = unicodedata.normalize("NFKC", entry.get("string", ""))
-        pron = entry.get("pron", "").replace("’", "")
-        idx = _match_surface_near(norm_text, surf, cursor)
-        if idx == -1:
-            if not pending_prons:
-                pending_start = cursor
-            pending_prons.append(pron)
-            continue
-
-        if pending_prons:
-            joined = "".join(pending_prons)
-            if joined and idx > pending_start:
-                append_gestures(pos_map[pending_start], pos_map[idx], joined)
-            pending_prons.clear()
-
-        if pron and surf and not unicodedata.category(surf[0]).startswith("P"):
-            append_gestures(pos_map[idx], pos_map[idx + len(surf)], pron)
-        cursor = idx + len(surf)
-
-    if pending_prons and cursor < len(norm_text):
-        append_gestures(pos_map[pending_start], len(text), "".join(pending_prons))
-    return result
-
-
 class MandarinG2P:
     """Mandarin pronunciation using cn2an numeral expansion and ONNX g2pW disambiguation."""
 
@@ -226,26 +140,6 @@ class MandarinG2P:
             # Preserve exact alignment with orig_spans if custom text produces combined non-Han tokens.
             return "", [], []
         return expanded, orig_spans, syllables
-
-    def pronunciation(self, text):
-        expanded, orig_spans, syllables = self.expand_and_pinyin(text)
-        if not expanded:
-            return []
-
-        result = []
-        for idx, syllable in enumerate(syllables):
-            if not HANZI_RE.match(expanded[idx]):
-                continue
-            if syllable.startswith(("zi", "ci", "si", "zhi", "chi", "shi", "ri")) and syllable.endswith("i"):
-                vowels = ["i"]
-            elif syllable.endswith("ong"):
-                vowels = ["o"]
-            else:
-                vowels = [v for v in syllable.replace("ü", "u").replace("v", "u").replace("ê", "e") if v in "aiueo"]
-            if vowels:
-                orig_start, orig_end = orig_spans[idx]
-                result.append((orig_start, orig_end, (["closed"] if syllable.startswith(("b", "p", "m")) else []) + vowels))
-        return result
 
 
 def text_to_hubert_phones(text, vocab):
@@ -643,29 +537,6 @@ ENGLISH_ARPABET_VISEMES = {
     "AO": "o", "OW": "o", "OY": "o",
 }
 ENGLISH_LABIAL_ARPABET = frozenset({"P", "B", "M"})
-ENGLISH_CONSONANT_MAP = {
-    "P": ("p",), "B": ("b",), "M": ("m",),
-    "T": ("t",), "D": ("d",), "K": ("k",), "G": ("ɡ",),
-    "CH": ("tʃ",), "JH": ("dʒ",),
-    "F": ("f",), "V": ("v",), "TH": ("θ",), "DH": ("ð",),
-    "S": ("s",), "Z": ("z",), "SH": ("ʃ",), "ZH": ("ʒ",),
-    "HH": ("h",), "L": ("l",), "R": ("ɹ",), "W": ("w",), "Y": ("j",),
-    "N": ("n",), "NG": ("ŋ",),
-}
-ENGLISH_VOWEL_BASE = {
-    "AA": "ɑː", "AE": "æ", "AO": "ɔː", "AW": "aʊ", "AY": "aɪ",
-    "EH": "ɛ", "ER": "ɜː", "EY": "eɪ",
-    "IH": "ɪ", "IY": "iː",
-    "OW": "oʊ", "OY": "ɔɪ",
-    "UH": "ʊ", "UW": "uː",
-}
-ENGLISH_VOWEL_TOKENS = {
-    "ɑː": "a", "ɑ": "a", "ɑːɹ": "a", "æ": "a", "æː": "a", "aʊ": "a", "aɪ": "a", "aɪə": "a", "aɪɚ": "a", "ʌ": "a", "ɐ": "a", "a": "a", "aː": "a",
-    "iː": "i", "iːː": "i", "ɪ": "i", "ɪɹ": "i", "ᵻ": "i", "i": "i",
-    "uː": "u", "ʊ": "u", "ʊə": "u", "ʊɹ": "u", "y": "u", "ʉ": "u", "u": "u",
-    "ɛ": "e", "ɛː": "e", "ɛɹ": "e", "e": "e", "eː": "e", "eɪ": "e", "ə": "e", "əl": "e", "əɹ": "e", "ɜː": "e", "ɜ": "e", "ɚ": "e", "ɝ": "e", "eə": "e", "ɛə": "e",
-    "ɔː": "o", "ɔːɹ": "o", "ɔ": "o", "ɒ": "o", "oʊ": "o", "əʊ": "o", "oː": "o", "oːɹ": "o", "ɔɪ": "o", "oɪ": "o", "o": "o",
-}
 _EN_WORD_RE = re.compile(r"'?[A-Za-z]+(?:'[A-Za-z]+)?|\d+(?:\.\d+)?")
 _EN_DIGRAPHS = (
     ("tion", ("SH", "AH0", "N")), ("sion", ("ZH", "AH0", "N")),
@@ -760,39 +631,6 @@ class EnglishG2P:
                 if f"{stem}e" in self.lexicon:
                     return [*self.lexicon[f"{stem}e"], *tail]
         return _rule_g2p_en(key)
-
-    def _arpabet_visemes(self, arpa):
-        gestures = []
-        for sym in arpa:
-            if sym in ("P", "B", "M"):
-                gestures.append("closed")
-                continue
-            if sym == "AH0":
-                gestures.append("e")
-                continue
-            if sym in ("AH1", "AH2"):
-                gestures.append("a")
-                continue
-            base = sym.rstrip("012")
-            tok = ENGLISH_VOWEL_BASE.get(base)
-            if tok and (shape := ENGLISH_VOWEL_TOKENS.get(tok)):
-                gestures.append(shape)
-        return gestures
-
-    def pronunciation(self, text):
-        if not text:
-            return []
-        result = []
-        for match in _EN_WORD_RE.finditer(text):
-            raw = match.group(0)
-            start, end = match.span()
-            words = _number_token_to_words(raw).split() if raw[0].isdigit() else [raw]
-            gestures = []
-            for w in words:
-                gestures.extend(self._arpabet_visemes(self.word_arpabet(w)))
-            if gestures:
-                result.append((start, end, gestures))
-        return result
 
 
 class EnglishPhoneTeacher(_CtcPhoneTeacher):

@@ -525,9 +525,10 @@ pub struct Micro {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid PYK6 acoustic weights")]
+#[error("invalid PYKO acoustic weights")]
 pub struct WeightError;
 
+#[cfg(feature = "bundled-weights")]
 impl Default for Micro {
     fn default() -> Self {
         Self::from_bytes(include_bytes!("../assets/acoustic.pyk")).expect("valid bundled model")
@@ -540,8 +541,9 @@ const BLOCK_TAP_STRIDE: usize = TCN_CHANNELS * BLOCK_GATE_CHANNELS;
 const BLOCK_W_LEN: usize = TCN_KERNEL * BLOCK_TAP_STRIDE;
 const LN_LEN: usize = 2 * TCN_CHANNELS;
 const HEAD_LEN: usize = TCN_CHANNELS * OUTPUTS;
+const MODEL_FORMAT_VERSION: u8 = 1;
 const WEIGHT_GROUP_SIZE: usize = 32;
-const PYK6_HEADER_BYTES: usize = 16;
+const MODEL_HEADER_BYTES: usize = 18;
 
 const fn quantized_matrix_bytes(rows: usize, cols: usize) -> usize {
     let group = if cols < WEIGHT_GROUP_SIZE {
@@ -553,7 +555,7 @@ const fn quantized_matrix_bytes(rows: usize, cols: usize) -> usize {
     (total / group) * 2 + total
 }
 
-const PYK6_PAYLOAD_BYTES: usize = quantized_matrix_bytes(FEATURE_COUNT, TCN_CHANNELS)
+const MODEL_PAYLOAD_BYTES: usize = quantized_matrix_bytes(FEATURE_COUNT, TCN_CHANNELS)
     + TCN_CHANNELS * 4
     + TCN_BLOCKS
         * (quantized_matrix_bytes(TCN_KERNEL * TCN_CHANNELS, BLOCK_GATE_CHANNELS)
@@ -610,7 +612,7 @@ fn take_i8_group_matrix<const LEN: usize>(
 }
 
 impl Micro {
-    /// Reads a `PYK6` causal SwiGLU-TCN export with group-32 `int8` matrices and `f32` vectors.
+    /// Reads a `PYKO` causal SwiGLU-TCN export with versioned header, group-32 `int8` matrices, and `f32` vectors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
         let mut expected = [0_u8; 10];
         expected[0..2].copy_from_slice(&(FEATURE_COUNT as u16).to_le_bytes());
@@ -619,18 +621,20 @@ impl Micro {
         expected[6..8].copy_from_slice(&(TCN_KERNEL as u16).to_le_bytes());
         expected[8..10].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
 
-        if bytes.len() != PYK6_HEADER_BYTES + PYK6_PAYLOAD_BYTES
-            || &bytes[..4] != b"PYK6"
-            || bytes[4..14] != expected
+        if bytes.len() != MODEL_HEADER_BYTES + MODEL_PAYLOAD_BYTES
+            || &bytes[..4] != b"PYKO"
+            || bytes[4] != MODEL_FORMAT_VERSION
+            || bytes[5] != WEIGHT_GROUP_SIZE as u8
+            || bytes[6..16] != expected
         {
             return Err(WeightError);
         }
-        let lookahead = usize::from(u16::from_le_bytes(bytes[14..16].try_into().unwrap()));
+        let lookahead = usize::from(u16::from_le_bytes(bytes[16..18].try_into().unwrap()));
         if lookahead > MAX_LOOKAHEAD {
             return Err(WeightError);
         }
 
-        let mut cursor = PYK6_HEADER_BYTES;
+        let mut cursor = MODEL_HEADER_BYTES;
         let proj_w: Box<[f32; PROJ_LEN]> = take_i8_group_matrix(bytes, &mut cursor, TCN_CHANNELS)?;
         let proj_b: [f32; TCN_CHANNELS] = take_f32_array(bytes, &mut cursor)?;
 

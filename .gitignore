@@ -1,5 +1,6 @@
-/target/
+target/
 /.venv/
 /training/data/
 /training/runs/
+/bindings/web/pyoko.wasm
 __pycache__/

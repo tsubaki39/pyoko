@@ -1,0 +1,22 @@
+{
+  "name": "pyoko",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "types": "./pyoko.d.ts",
+  "exports": {
+    ".": {
+      "types": "./pyoko.d.ts",
+      "default": "./pyoko.mjs"
+    },
+    "./worklet": "./pyoko-worklet.mjs",
+    "./pyoko.wasm": "./pyoko.wasm"
+  },
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path ../wasm/Cargo.toml --target wasm32-unknown-unknown --release && node -e \"require('node:fs').copyFileSync('../wasm/target/wasm32-unknown-unknown/release/pyoko.wasm', './pyoko.wasm')\"",
+    "build:wasm:slim": "cargo build --manifest-path ../wasm/Cargo.toml --target wasm32-unknown-unknown --release --no-default-features && node -e \"require('node:fs').copyFileSync('../wasm/target/wasm32-unknown-unknown/release/pyoko.wasm', './pyoko.wasm')\"",
+    "test": "node --test profile.test.mjs"
+  }
+}

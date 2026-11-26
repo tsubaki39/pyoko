@@ -162,7 +162,15 @@ fn profiles_mask_and_limit_destinations() {
     assert!(Micro::from_bytes(b"PYK4").is_err());
     assert!(Micro::from_bytes(b"PYK5").is_err());
     assert!(Micro::from_bytes(b"PYK6").is_err());
-    let mut bad = include_bytes!("../assets/acoustic.pyk").to_vec();
-    bad[16..18].copy_from_slice(&0x7e00_u16.to_le_bytes());
-    assert!(Micro::from_bytes(&bad).is_err());
+    assert!(Micro::from_bytes(b"PYKO").is_err());
+    let valid = include_bytes!("../assets/acoustic.pyk");
+    let mut bad_ver = valid.to_vec();
+    bad_ver[4] = 2;
+    assert!(Micro::from_bytes(&bad_ver).is_err());
+    let mut bad_grp = valid.to_vec();
+    bad_grp[5] = 16;
+    assert!(Micro::from_bytes(&bad_grp).is_err());
+    let mut bad_scale = valid.to_vec();
+    bad_scale[18..20].copy_from_slice(&0x7e00_u16.to_le_bytes());
+    assert!(Micro::from_bytes(&bad_scale).is_err());
 }

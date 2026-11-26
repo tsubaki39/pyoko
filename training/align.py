@@ -8,7 +8,7 @@ import torch
 import soundfile as sf
 
 from phones import EnglishPhoneTeacher, JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
-from train import RATE, Aligner, read_audio
+from train import RATE, read_audio
 
 
 def main():
@@ -29,22 +29,16 @@ def main():
     transcript = args.transcript.read_text(encoding="utf-8-sig").strip()
     if not transcript:
         parser.error("the transcript is empty")
-    language = {"zh": "cmn_hans_cn", "ja": "ja_jp", "en": "en_us"}[args.lang]
     default_dir, teacher_cls = {
         "ja": ("japanese-hubert-v2", JapanesePhoneTeacher),
         "zh": ("phone-teacher", MandarinPhoneTeacher),
         "en": ("hubert-en", EnglishPhoneTeacher),
     }[args.lang]
     data_dir = args.teacher.parent if args.teacher is not None else Path("training/data")
-    teacher_dir = args.teacher or (
-        data_dir / default_dir if (data_dir / default_dir).exists() else data_dir / "whisper-tiny"
-    )
-    if (teacher_dir / "vocab.json").exists():
-        raw_spans = teacher_cls(teacher_dir, device=device).align(audio, transcript)
-    else:
-        raw_spans = Aligner(teacher_dir, device=device, data_dir=data_dir)(
-            audio, transcript, language
-        )
+    teacher_dir = args.teacher or (data_dir / default_dir)
+    if not (teacher_dir / "vocab.json").is_file():
+        parser.error(f"missing CTC teacher {teacher_dir}; run `uv run training/hub.py fetch` first")
+    raw_spans = teacher_cls(teacher_dir, device=device).align(audio, transcript)
     cues = []
     end = 0.0
     for start, finish, viseme in sorted(raw_spans):

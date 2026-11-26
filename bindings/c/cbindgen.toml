@@ -31,6 +31,3 @@ typedef enum {
     PYOKO_TRACK_MOUTH = 1, PYOKO_TRACK_FACE = 2, PYOKO_TRACK_BODY = 4, PYOKO_TRACK_ALL = 7
 } PyokoTrack;
 """
-
-[defines]
-"target_arch = wasm32" = "__wasm__"

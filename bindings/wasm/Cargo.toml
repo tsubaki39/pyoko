@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "pyoko-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Standalone WebAssembly AudioWorklet and PCM analysis runtime for pyoko"
+
+[features]
+default = ["bundled-weights"]
+bundled-weights = ["pyoko_core/bundled-weights"]
+
+[lib]
+name = "pyoko"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyoko_core = { package = "pyoko", path = "../..", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -56,7 +56,7 @@ struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t per
 
 /*
  # Safety
- For nonzero len, weights must point to len readable bytes of a PYK6 model.
+ For nonzero len, weights must point to len readable bytes of a PYKO model.
  */
 struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
                                         const uint8_t *weights,
@@ -140,7 +140,6 @@ int32_t pyoko_profile_apply(const struct PyokoProfile *handle,
                             float *output,
                             size_t len);
 
-#if !defined(__wasm__)
 /*
  # Safety
  `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
@@ -151,16 +150,13 @@ ptrdiff_t pyoko_extract_features(uint32_t sample_rate,
                                  size_t pcm_len,
                                  float *out_features,
                                  size_t max_rows);
-#endif
 
-#if !defined(__wasm__)
 /*
  # Safety
  `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_classes`
  to `rows` writable bytes without aliasing.
  */
 int32_t pyoko_dsp_vowels(const float *features, size_t rows, uint8_t *out_classes);
-#endif
 
 #ifdef __cplusplus
 }  // extern "C"

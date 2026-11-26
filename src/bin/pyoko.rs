@@ -140,7 +140,19 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
     let frontend: Box<dyn Frontend + Send + Sync> = match weights {
         Some(path) => Box::new(Micro::from_bytes(&fs::read(path)?)?),
         None if dsp => Box::new(Dsp),
-        None => Box::new(Micro::default()),
+        None => {
+            #[cfg(feature = "bundled-weights")]
+            {
+                Box::new(Micro::default())
+            }
+            #[cfg(not(feature = "bundled-weights"))]
+            {
+                return Err(pyoko::offline::CompileError(
+                    "bundled weights are disabled; pass --weights or --dsp",
+                )
+                .into());
+            }
+        }
     };
     let (pcm, rate) = read_wav(input)?;
     let clip = compile(
