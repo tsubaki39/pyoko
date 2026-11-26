@@ -32,9 +32,7 @@ typedef enum {
 } PyokoTrack;
 
 
-#define PYOKO_FEATURE_COUNT 30
-
-#define PYOKO_INPUT_COUNT 150
+#define PYOKO_FEATURE_COUNT 42
 
 typedef struct Pyoko Pyoko;
 
@@ -58,7 +56,7 @@ struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t per
 
 /*
  # Safety
- For nonzero len, weights must point to len readable bytes of a PYK2 model.
+ For nonzero len, weights must point to len readable bytes of a PYK3 model.
  */
 struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
                                         const uint8_t *weights,
@@ -78,6 +76,12 @@ void pyoko_destroy(struct Pyoko *handle);
  readable for len floats and disjoint from the handle. It may be null if len is zero.
  */
 int32_t pyoko_push(struct Pyoko *handle, const float *data, size_t len, PyokoEmit emit, void *user);
+
+/*
+ # Safety
+ The handle must be valid and exclusively accessible. Callback safety follows `pyoko_push`.
+ */
+int32_t pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
 
 /*
  # Safety
@@ -147,15 +151,6 @@ ptrdiff_t pyoko_extract_features(uint32_t sample_rate,
                                  size_t pcm_len,
                                  float *out_features,
                                  size_t max_rows);
-#endif
-
-#if !defined(__wasm__)
-/*
- # Safety
- `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_inputs`
- to `out_len >= rows * PYOKO_INPUT_COUNT` writable floats without aliasing.
- */
-int32_t pyoko_ema_strided(const float *features, size_t rows, float *out_inputs, size_t out_len);
 #endif
 
 #if !defined(__wasm__)

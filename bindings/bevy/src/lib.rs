@@ -25,6 +25,18 @@ impl<F: Frontend> AudioInput<F> {
         });
         dropped
     }
+
+    /// Flushes any pending lookahead frames at the end of a stream.
+    pub fn flush(&mut self) -> usize {
+        let outgoing = &mut self.outgoing;
+        let mut previous = self.engine.frames().current;
+        let mut dropped = 0;
+        self.engine.flush(|current| {
+            dropped += usize::from(outgoing.push(FramePair { previous, current }).is_err());
+            previous = current;
+        });
+        dropped
+    }
 }
 
 #[derive(Resource)]
@@ -95,7 +107,7 @@ mod tests {
         let (mut audio, frames) = connect(Engine::new(16_000).unwrap(), 2);
         let mut app = App::new();
         app.insert_resource(frames).add_plugins(PyokoPlugin);
-        assert_eq!(audio.push(&[0.0; 640]), 2);
+        assert_eq!(audio.push(&[0.0; 960]), 2);
         app.update();
         assert_eq!(
             app.world()

@@ -1,20 +1,16 @@
 {
   "seed": 1729,
-  "epochs": 52,
-  "format": "PYK2",
-  "architecture": [
-    150,
-    96,
-    48,
-    8
-  ],
-  "strided_lags": [
-    6,
-    4,
-    2,
-    1,
-    0
-  ],
+  "epochs": 45,
+  "format": "PYK3",
+  "architecture": {
+    "features": 42,
+    "channels": 96,
+    "blocks": 4,
+    "kernel": 3,
+    "dilations": [1, 2, 4, 8],
+    "outputs": 9,
+    "lookahead_ticks": 2
+  },
   "fleurs_revision": "168de341b3db6859a9bac1c50a2ef5e3b47647e0",
   "whisper_revision": "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
   "device": "xpu",
@@ -22,352 +18,170 @@
     "thchs30": {
       "training_utterances": 1800,
       "validation_utterances": 160,
-      "vowel_frames": 34530,
-      "accuracy": 0.7911381407471764,
-      "dsp_baseline_accuracy": 0.4533738777874312,
-      "majority_class_accuracy": 0.3079351288734434,
+      "vowel_frames": 34955,
+      "accuracy": 0.8507795737376627,
+      "dsp_baseline_accuracy": 0.5267915891860964,
+      "majority_class_accuracy": 0.3085681590616507,
       "confusion_aiueo": [
-        [
-          9608,
-          57,
-          59,
-          408,
-          501
-        ],
-        [
-          37,
-          4809,
-          190,
-          396,
-          13
-        ],
-        [
-          59,
-          579,
-          3953,
-          323,
-          773
-        ],
-        [
-          1358,
-          693,
-          427,
-          6692,
-          448
-        ],
-        [
-          466,
-          5,
-          235,
-          185,
-          2256
-        ]
+        [10013, 48, 33, 329, 363],
+        [35, 5103, 89, 292, 4],
+        [35, 512, 4362, 224, 620],
+        [929, 527, 316, 7623, 306],
+        [227, 8, 178, 141, 2638]
       ],
-      "closure_precision": 0.28256302521008403,
-      "closure_recall": 0.5656353259237008,
-      "closure_f1": 0.3768638046632643,
-      "accent_corr": 0.863904595375061,
-      "breath_corr": 0.9776523113250732
+      "closure_precision": 0.38311988890603305,
+      "closure_recall": 0.7458696305196756,
+      "closure_f1": 0.5062181447502548,
+      "voice_accuracy": 0.9487055949513113,
+      "accent_corr": 0.9004283547401428,
+      "breath_corr": 0.9784091711044312
     },
     "csemotions_zh": {
       "training_utterances": 2800,
       "validation_utterances": 450,
-      "vowel_frames": 98997,
-      "accuracy": 0.635988969362708,
-      "dsp_baseline_accuracy": 0.35865733305049646,
-      "majority_class_accuracy": 0.27440225461377615,
+      "vowel_frames": 101138,
+      "accuracy": 0.7282821491427555,
+      "dsp_baseline_accuracy": 0.4288002531195001,
+      "majority_class_accuracy": 0.2734086100179952,
       "confusion_aiueo": [
-        [
-          19900,
-          689,
-          304,
-          1794,
-          2837
-        ],
-        [
-          338,
-          15418,
-          2116,
-          2184,
-          262
-        ],
-        [
-          777,
-          1231,
-          8560,
-          533,
-          3330
-        ],
-        [
-          4175,
-          4858,
-          3686,
-          11837,
-          2609
-        ],
-        [
-          718,
-          204,
-          2920,
-          471,
-          7246
-        ]
+        [21185, 648, 244, 1532, 2572],
+        [140, 17799, 1380, 1391, 202],
+        [408, 745, 10606, 454, 2476],
+        [3292, 3895, 2631, 15846, 1988],
+        [629, 191, 2300, 363, 8221]
       ],
-      "closure_precision": 0.16817507063161424,
-      "closure_recall": 0.6054128598517498,
-      "closure_f1": 0.2632289012142108,
-      "accent_corr": 0.8468440771102905,
-      "breath_corr": 0.9706863760948181
+      "closure_precision": 0.3073367619295619,
+      "closure_recall": 0.8138252025512842,
+      "closure_f1": 0.4461771099139968,
+      "voice_accuracy": 0.9542922713997961,
+      "accent_corr": 0.8902209997177124,
+      "breath_corr": 0.9777766466140747
+    },
+    "cv17_zh": {
+      "training_utterances": 4500,
+      "validation_utterances": 450,
+      "vowel_frames": 47262,
+      "accuracy": 0.7329778680546739,
+      "dsp_baseline_accuracy": 0.4348736828741907,
+      "majority_class_accuracy": 0.29958529050823074,
+      "confusion_aiueo": [
+        [10299, 177, 122, 708, 529],
+        [192, 7967, 620, 1019, 196],
+        [262, 575, 4660, 437, 1514],
+        [2217, 1309, 779, 8893, 961],
+        [289, 65, 462, 187, 2823]
+      ],
+      "closure_precision": 0.2968190436064883,
+      "closure_recall": 0.6366922729326706,
+      "closure_f1": 0.40488505747126435,
+      "voice_accuracy": 0.958395102837672,
+      "accent_corr": 0.8888204097747803,
+      "breath_corr": 0.9838687777519226
     },
     "cv8_ja": {
       "training_utterances": 3400,
       "validation_utterances": 450,
-      "vowel_frames": 49533,
-      "accuracy": 0.7723335957846285,
-      "dsp_baseline_accuracy": 0.42432317848706924,
-      "majority_class_accuracy": 0.27759271596713303,
+      "vowel_frames": 50800,
+      "accuracy": 0.8085433070866141,
+      "dsp_baseline_accuracy": 0.5371062992125984,
+      "majority_class_accuracy": 0.28255905511811025,
       "confusion_aiueo": [
-        [
-          11972,
-          134,
-          157,
-          528,
-          959
-        ],
-        [
-          334,
-          7774,
-          459,
-          1023,
-          226
-        ],
-        [
-          302,
-          787,
-          2902,
-          878,
-          696
-        ],
-        [
-          524,
-          993,
-          419,
-          5998,
-          198
-        ],
-        [
-          1326,
-          208,
-          698,
-          428,
-          9610
-        ]
+        [12618, 105, 159, 713, 759],
+        [311, 8850, 419, 834, 165],
+        [196, 701, 3758, 678, 516],
+        [336, 822, 315, 5806, 106],
+        [1034, 184, 909, 464, 10042]
       ],
-      "closure_precision": 0.2406929598230741,
-      "closure_recall": 0.5515202702702703,
-      "closure_f1": 0.3351295868616885,
-      "accent_corr": 0.846578061580658,
-      "breath_corr": 0.9834080934524536
+      "closure_precision": 0.3789813591662997,
+      "closure_recall": 0.7269144144144144,
+      "closure_f1": 0.4982151471297636,
+      "voice_accuracy": 0.966396383719703,
+      "accent_corr": 0.8934118151664734,
+      "breath_corr": 0.9856296181678772
     },
     "aituber_ja": {
-      "training_utterances": 2600,
-      "validation_utterances": 450,
-      "vowel_frames": 72962,
-      "accuracy": 0.7779940242866149,
-      "dsp_baseline_accuracy": 0.28235245744360077,
-      "majority_class_accuracy": 0.31076450755187635,
+      "training_utterances": 6500,
+      "validation_utterances": 800,
+      "vowel_frames": 132500,
+      "accuracy": 0.8681660377358491,
+      "dsp_baseline_accuracy": 0.4490037735849057,
+      "majority_class_accuracy": 0.3047471698113208,
       "confusion_aiueo": [
-        [
-          15038,
-          158,
-          429,
-          684,
-          3052
-        ],
-        [
-          367,
-          9090,
-          542,
-          773,
-          177
-        ],
-        [
-          593,
-          860,
-          6927,
-          1091,
-          1291
-        ],
-        [
-          425,
-          780,
-          1188,
-          6660,
-          163
-        ],
-        [
-          1610,
-          224,
-          1507,
-          284,
-          19049
-        ]
+        [30873, 260, 428, 542, 3598],
+        [353, 20236, 732, 865, 319],
+        [859, 845, 12988, 905, 1765],
+        [588, 1026, 945, 13795, 199],
+        [1771, 330, 971, 167, 37140]
       ],
-      "closure_precision": 0.26415852189048067,
-      "closure_recall": 0.7301998519615099,
-      "closure_f1": 0.38796578507521384,
-      "accent_corr": 0.8444466590881348,
-      "breath_corr": 0.9912129044532776
+      "closure_precision": 0.49168568633844145,
+      "closure_recall": 0.8495774647887324,
+      "closure_f1": 0.6228831061544816,
+      "voice_accuracy": 0.9751446283892891,
+      "accent_corr": 0.8971903920173645,
+      "breath_corr": 0.9940475821495056
     },
     "ja_phone_ctc": {
       "training_utterances": 0,
       "validation_utterances": 160,
-      "vowel_frames": 39630,
-      "accuracy": 0.6585919757759273,
-      "dsp_baseline_accuracy": 0.4357557406005551,
-      "majority_class_accuracy": 0.2640171587181428,
+      "vowel_frames": 40547,
+      "accuracy": 0.7255037364046661,
+      "dsp_baseline_accuracy": 0.5277332478358449,
+      "majority_class_accuracy": 0.2662095839396256,
       "confusion_aiueo": [
-        [
-          7020,
-          211,
-          237,
-          2194,
-          360
-        ],
-        [
-          394,
-          5659,
-          375,
-          1395,
-          143
-        ],
-        [
-          457,
-          660,
-          2468,
-          1132,
-          548
-        ],
-        [
-          272,
-          862,
-          222,
-          4489,
-          69
-        ],
-        [
-          1352,
-          447,
-          846,
-          1354,
-          6464
-        ]
+        [8277, 141, 109, 1506, 265],
+        [426, 6157, 325, 800, 192],
+        [514, 775, 3135, 898, 461],
+        [278, 732, 131, 4565, 66],
+        [1413, 269, 750, 1079, 7283]
       ],
-      "closure_precision": 0.20522749273959343,
-      "closure_recall": 0.3393085787451985,
-      "closure_f1": 0.2557606466401255,
-      "accent_corr": 0.8038415312767029,
-      "breath_corr": 0.9635738134384155
+      "closure_precision": 0.4156873462694725,
+      "closure_recall": 0.49080348499515974,
+      "closure_f1": 0.4501331754957088,
+      "voice_accuracy": 0.8990779927448609,
+      "accent_corr": 0.8531636595726013,
+      "breath_corr": 0.9477089047431946
     },
     "cmn_hans_cn": {
       "training_utterances": 0,
       "validation_utterances": 128,
-      "vowel_frames": 22417,
-      "accuracy": 0.32925904447517507,
-      "dsp_baseline_accuracy": 0.25132711781237455,
-      "majority_class_accuracy": 0.3101663915778204,
+      "vowel_frames": 25514,
+      "accuracy": 0.38696401975386063,
+      "dsp_baseline_accuracy": 0.27573097123148077,
+      "majority_class_accuracy": 0.30849729560241435,
       "confusion_aiueo": [
-        [
-          1899,
-          946,
-          665,
-          494,
-          574
-        ],
-        [
-          1164,
-          2466,
-          1224,
-          1401,
-          698
-        ],
-        [
-          764,
-          567,
-          1031,
-          777,
-          1063
-        ],
-        [
-          772,
-          1062,
-          722,
-          1014,
-          565
-        ],
-        [
-          323,
-          301,
-          725,
-          229,
-          971
-        ]
+        [2609, 940, 685, 655, 361],
+        [1452, 3349, 881, 1451, 738],
+        [880, 637, 1307, 815, 1138],
+        [887, 995, 782, 1546, 497],
+        [355, 367, 914, 211, 1062]
       ],
-      "closure_precision": 0.02938475665748393,
-      "closure_recall": 0.03867069486404834,
-      "closure_f1": 0.033394208192016696,
-      "accent_corr": 0.8696632385253906,
-      "breath_corr": 0.9613904356956482
+      "closure_precision": 0.027647610121836926,
+      "closure_recall": 0.03564954682779456,
+      "closure_f1": 0.031142781736605965,
+      "voice_accuracy": 0.9204706410310348,
+      "accent_corr": 0.9129459261894226,
+      "breath_corr": 0.9702537655830383
     },
     "ja_jp": {
       "training_utterances": 0,
       "validation_utterances": 128,
-      "vowel_frames": 64983,
-      "accuracy": 0.37568287090469815,
-      "dsp_baseline_accuracy": 0.2852284443623717,
-      "majority_class_accuracy": 0.2668390194358525,
+      "vowel_frames": 69725,
+      "accuracy": 0.40933667981355326,
+      "dsp_baseline_accuracy": 0.31181068483327357,
+      "majority_class_accuracy": 0.2641233416995339,
       "confusion_aiueo": [
-        [
-          7640,
-          2078,
-          2194,
-          3219,
-          1898
-        ],
-        [
-          2977,
-          4430,
-          1686,
-          2036,
-          1562
-        ],
-        [
-          2188,
-          1355,
-          2611,
-          1850,
-          1258
-        ],
-        [
-          1726,
-          1382,
-          1033,
-          3567,
-          953
-        ],
-        [
-          4231,
-          2105,
-          2464,
-          2375,
-          6165
-        ]
+        [9889, 1938, 1774, 3115, 1700],
+        [3837, 5127, 1173, 1853, 1540],
+        [2772, 1542, 2674, 1767, 1272],
+        [2272, 1363, 704, 4169, 937],
+        [5005, 1802, 1974, 2844, 6682]
       ],
-      "closure_precision": 0.10795168595873175,
-      "closure_recall": 0.053759398496240604,
-      "closure_f1": 0.07177513802911159,
-      "accent_corr": 0.8048088550567627,
-      "breath_corr": 0.9635465145111084
+      "closure_precision": 0.19577800476676882,
+      "closure_recall": 0.07143744564542179,
+      "closure_f1": 0.10467868195885673,
+      "voice_accuracy": 0.8780226221207926,
+      "accent_corr": 0.851157009601593,
+      "breath_corr": 0.954805850982666
     }
   },
   "tool_versions": {
@@ -377,12 +191,13 @@
   },
   "thchs30_revision": "c8b881592bd339e9cf0483e9d686c832d4e60361",
   "csemotions_revision": "19498e62e6745cf9ec9b69a44b826caa467eac31",
+  "cv17_zh_revision": "61f9e8718b832db5fb1aecf80650f84fa90f8b2c",
   "cv8_ja_revision": "bf8819e8d9a5feb51b0c718686bd20ea67a3c729",
   "aituber_ja_revision": "f2221e7044df45647f279bc4d5bbc54370547372",
   "japanese_ctc_revision": "f38383fcd1871577f8bb26d7007452916bd2db9d",
   "mandarin_ctc_revision": "ae45363bf3413b374fecd9dc8bc1df0e24c3b7f4",
-  "alignment": "symmetric_torchaudio_forced_align",
-  "normalization": "ema_cmvn",
-  "weight_layout": "col_broadcast",
-  "sha256": "e049df7013f79b5d49dc5280b605cbc0cf62d1f5201266705a11a601914cb2bd"
+  "alignment": "symmetric_ctc_with_teacher_distillation",
+  "normalization": "speech_gated_logmel_cmvn_dct12",
+  "weight_layout": "channel_last_causal_tcn",
+  "sha256": "5b99a05e5f9d6396efc73d1dfd10099b691d85f87ed94372ab612cbbac9d3326"
 }

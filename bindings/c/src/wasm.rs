@@ -31,6 +31,16 @@ pub unsafe extern "C" fn pyoko_worklet_push(handle: &mut Pyoko, len: usize) -> i
 }
 
 /// # Safety
+/// The worklet owns a valid, exclusive handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_worklet_flush(handle: &mut Pyoko) {
+    handle.engine.flush(|_| {});
+    let frames = handle.engine.frames();
+    handle.frames.previous = frames.previous.into();
+    handle.frames.current = frames.current.into();
+}
+
+/// # Safety
 /// Handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_profile_wasm_input(handle: &mut PyokoProfile) -> *mut f32 {

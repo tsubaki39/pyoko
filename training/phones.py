@@ -316,6 +316,14 @@ class _CtcPhoneTeacher:
         self.offset = receptive / (2 * self.extract.sampling_rate)
         self.labels = {}
 
+    def _vowel_projection(self):
+        vowels = "aiueo"
+        proj = torch.zeros((len(self.vocab), 5), dtype=torch.float32)
+        for tok_id, shape in self.labels.items():
+            if shape in vowels:
+                proj[tok_id, vowels.index(shape)] = 1.0
+        return proj
+
     @torch.no_grad()
     def _logits(self, audio):
         rate = self.extract.sampling_rate
@@ -341,13 +349,15 @@ class _CtcPhoneTeacher:
 
     def _align_tokens(
         self, audio, phones, fold_groups, vowel_map, labial_phones,
-        pause_phones=(), normalize_phone=lambda p: p, strict=False, min_lp=-0.35,
+        pause_phones=(), normalize_phone=lambda p: p, strict=False, min_lp=-0.35, return_soft=False,
     ):
         if len(phones) < 2:
-            return [] if strict else self(audio)
+            spans = [] if strict else self(audio)
+            return (spans, None) if return_soft else spans
         logits = self._logits(audio)
         if logits.shape[0] < len(phones):
-            return [] if strict else self(audio)
+            spans = [] if strict else self(audio)
+            return (spans, None) if return_soft else spans
         log_probs = logits.log_softmax(dim=-1)
         for group_idxs in fold_groups:
             merged = torch.logsumexp(log_probs[:, group_idxs], dim=-1)
@@ -359,7 +369,7 @@ class _CtcPhoneTeacher:
             log_probs.unsqueeze(0), targets.unsqueeze(0), blank=self.blank
         )
         if strict and float(scores[0].mean()) < min_lp:
-            return []
+            return ([], None) if return_soft else []
 
         raw = []
         for tok, group in groupby(enumerate(aligned[0].tolist()), key=lambda item: item[1]):
@@ -371,9 +381,19 @@ class _CtcPhoneTeacher:
                 raw.append((indices[0], indices[-1], normalize_phone(phone)))
 
         duration = len(audio) / self.extract.sampling_rate
-        return _spans_from_ctc_peaks(
+        spans = _spans_from_ctc_peaks(
             raw, duration, self.stride, self.offset, vowel_map, labial_phones, pause_phones=pause_phones
         )
+        if not return_soft:
+            return spans
+        if not hasattr(self, "_vproj"):
+            self._vproj = self._vowel_projection()
+        probs = logits.softmax(dim=-1)
+        v_raw = (probs @ self._vproj).numpy()
+        v_mass = v_raw.sum(axis=-1, keepdims=True)
+        v_soft = v_raw / np.maximum(v_mass, 1e-6)
+        times = np.arange(len(v_raw), dtype=np.float32) * self.stride + self.offset - 1.0
+        return spans, (times, v_soft.astype(np.float32), v_mass[:, 0].astype(np.float32))
 
     @torch.no_grad()
     def __call__(self, audio):
@@ -416,6 +436,16 @@ class JapanesePhoneTeacher(_CtcPhoneTeacher):
             pause_phones=PAUSE_PHONES,
             normalize_phone=lambda p: p.lower() if p in ("I", "U") else p,
             strict=strict, min_lp=-0.35,
+        )
+
+    def align_with_posteriors(self, audio, text, strict=False):
+        """Return (spans, soft_posteriors) for frame-level teacher knowledge distillation."""
+        phones = text_to_hubert_phones(text, self.vocab)
+        return self._align_tokens(
+            audio, phones, self.fold_groups, self.vowel_map, LABIAL_PHONES,
+            pause_phones=PAUSE_PHONES,
+            normalize_phone=lambda p: p.lower() if p in ("I", "U") else p,
+            strict=strict, min_lp=-0.35, return_soft=True,
         )
 
 
@@ -506,4 +536,12 @@ class MandarinPhoneTeacher(_CtcPhoneTeacher):
         return self._align_tokens(
             audio, phones, self.tone_groups, MANDARIN_VOWEL_TOKENS, MANDARIN_LABIAL_PHONES,
             strict=strict, min_lp=-0.40,
+        )
+
+    def align_with_posteriors(self, audio, text, strict=False):
+        """Return (spans, soft_posteriors) for frame-level Mandarin teacher distillation."""
+        phones = self.text_to_phones(text)
+        return self._align_tokens(
+            audio, phones, self.tone_groups, MANDARIN_VOWEL_TOKENS, MANDARIN_LABIAL_PHONES,
+            strict=strict, min_lp=-0.40, return_soft=True,
         )

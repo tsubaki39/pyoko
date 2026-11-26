@@ -15,12 +15,15 @@ PHONE_TEACHER = "ae45363bf3413b374fecd9dc8bc1df0e24c3b7f4"
 CV8_JA = "bf8819e8d9a5feb51b0c718686bd20ea67a3c729"
 AITUBER_JA = "f2221e7044df45647f279bc4d5bbc54370547372"
 CSEMOTIONS_ZH = "19498e62e6745cf9ec9b69a44b826caa467eac31"
+CV17_ZH = "61f9e8718b832db5fb1aecf80650f84fa90f8b2c"
 G2PW = "fb4784f7dce8466a53dd4f3552f5a4c5b657b90c"
 BERT_CHINESE = "8f23c25b06e129b6c986331a13d8d025a92cf0ea"
 THCHS_TRAIN = "data/train-00000-of-00005.parquet"
 THCHS_VALIDATION = "data/val-00000-of-00001.parquet"
-AITUBER_SHARDS = (0, 5, 10, 15, 20)
+AITUBER_SHARDS = (0, 2, 3, 5, 7, 9, 10, 12, 14, 15, 17, 19, 20, 22, 24)
 CSEMOTIONS_SHARDS = 8
+CV17_TRAIN_SHARDS = 12
+CV17_VAL_SHARDS = 2
 WHISPER_FILES = [
     "config.json", "generation_config.json", "model.safetensors",
     "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
@@ -87,6 +90,10 @@ def main():
         hf("download", "ATH-MaaS/CSEMOTIONS", "--type", "dataset", "--revision", CSEMOTIONS_ZH,
            "--local-dir", args.data / "csemotions",
            *(f"data/train-{shard:05d}-of-00008.parquet" for shard in range(CSEMOTIONS_SHARDS)))
+        hf("download", "masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped", "--type", "dataset",
+           "--revision", CV17_ZH, "--local-dir", args.data / "cv17_zh",
+           *(f"train_{i}.parquet" for i in range(CV17_TRAIN_SHARDS)),
+           *(f"validation_{i}.parquet" for i in range(CV17_VAL_SHARDS)))
         g2pw_archive = args.data / "g2pw-archive"
         hf("download", "YC-Chen/g2pW", "--revision", G2PW,
            "--local-dir", g2pw_archive, "G2PWModel-v2-onnx.zip")

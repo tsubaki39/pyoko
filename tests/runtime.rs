@@ -58,6 +58,7 @@ fn streams_at_audio_clock_without_allocating() {
         let mut whole = Engine::new(rate).unwrap();
         let mut expected = Vec::with_capacity(100);
         whole.push(&pcm, |frame| expected.push(frame));
+        whole.flush(|frame| expected.push(frame));
         assert_eq!(expected.len(), 100);
         let mut chunked = Engine::new(rate).unwrap();
         let profile = Profile::vrm();
@@ -70,6 +71,10 @@ fn streams_at_audio_clock_without_allocating() {
                 actual.push(frame);
             });
         }
+        chunked.flush(|frame| {
+            profile.apply(frame, TrackMask::ALL, &mut output);
+            actual.push(frame);
+        });
         let allocations = ALLOCATIONS.replace(None);
         assert_eq!(allocations, Some(0));
         assert_eq!(actual, expected);
@@ -78,10 +83,12 @@ fn streams_at_audio_clock_without_allocating() {
     }
     let mut dsp = Engine::with_frontend(48_000, Dsp, Persona::Lively).unwrap();
     let pcm = signal(48_000);
+    let mut dsp_open = false;
     ALLOCATIONS.set(Some(0));
-    dsp.push(&pcm, |_| {});
+    dsp.push(&pcm, |frame| dsp_open |= frame.get(Parameter::JawOpen) > 0.15);
     let allocations = ALLOCATIONS.replace(None);
     assert_eq!(allocations, Some(0));
+    assert!(dsp_open);
     assert!(Engine::new(7_999).is_err());
 }
 
@@ -149,7 +156,8 @@ fn profiles_mask_and_limit_destinations() {
     assert_eq!(&output[..5], &[0.0; 5]);
     assert!(Micro::from_bytes(b"PYK1").is_err());
     assert!(Micro::from_bytes(b"PYK2").is_err());
+    assert!(Micro::from_bytes(b"PYK3").is_err());
     let mut bad = include_bytes!("../assets/acoustic.pyk").to_vec();
-    bad[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+    bad[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Micro::from_bytes(&bad).is_err());
 }

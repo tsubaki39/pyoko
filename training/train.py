@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train the 150×96×48×8 causal EMA-CMN student on aligned Mandarin and Japanese PCM."""
+"""Train the 42-D Log-Mel+Cepstral Causal TCN (PYK3) student on Mandarin and Japanese PCM."""
 import argparse
 import ctypes
 import hashlib
@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 import soundfile as sf
 import torch
 import torchaudio
-from scipy.ndimage import median_filter, uniform_filter1d
+from scipy.ndimage import maximum_filter1d, median_filter, uniform_filter1d
 from scipy.signal import resample_poly
 from torch import nn
 from transformers import AutoTokenizer, WhisperFeatureExtractor, WhisperModel
@@ -26,6 +26,7 @@ from hub import (
     AITUBER_JA,
     CSEMOTIONS_ZH,
     CV8_JA,
+    CV17_ZH,
     FLEURS,
     JAPANESE_TEACHER,
     LANGUAGES,
@@ -45,20 +46,30 @@ from phones import (
 )
 
 RATE = 16_000
-FEATURES = 30
-STRIDED_LAGS = (6, 4, 2, 1, 0)
-INPUTS = FEATURES * len(STRIDED_LAGS)
-HIDDEN1 = 96
-HIDDEN2 = 48
-OUTPUTS = 8
+BANDS = 24
+CEPSTRAL = 12
+SCALARS = 6
+FEATURES = BANDS + CEPSTRAL + SCALARS
+TCN_CHANNELS = 96
+TCN_BLOCKS = 4
+TCN_KERNEL = 3
+TCN_DILATIONS = (1, 2, 4, 8)
+OUTPUTS = 9
+LOOKAHEAD = 2
 VOWELS = "aiueo"
 SEED = 1729
-TIMED_DATA = ("thchs30", "csemotions_zh", "cv8_ja", "aituber_ja")
+TIMED_DATA = ("thchs30", "csemotions_zh", "cv17_zh", "cv8_ja", "aituber_ja")
 HELD_OUT_DATA = ("ja_phone_ctc",)
 CSEMOTIONS_VAL_SPEAKERS = frozenset({"female005", "male004"})
 CV8_VAL_RESERVE = 600
-FEATURE_ARRAYS = ("x", "vowel", "confidence", "controls", "closure_mask")
-CACHE_VERSION = 5
+FEATURE_ARRAYS = ("x", "vowel", "soft", "confidence", "controls", "closure_mask")
+CACHE_VERSION = 6
+
+
+def _dct_matrix():
+    k = np.arange(1, CEPSTRAL + 1)[:, None]
+    n = np.arange(BANDS)[None, :]
+    return (np.sqrt(2.0 / BANDS) * np.cos(np.pi * k * (n + 0.5) / BANDS)).astype(np.float32)
 
 
 def default_library_path():
@@ -72,7 +83,7 @@ def default_library_path():
 
 
 class RustFrontend:
-    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and EMA-CMVN."""
+    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and PYK3 checks."""
 
     def __init__(self, library_path):
         resolved = Path(library_path).resolve()
@@ -89,13 +100,6 @@ class RustFrontend:
             ctypes.c_size_t,
         ]
         self.lib.pyoko_extract_features.restype = ctypes.c_ssize_t
-        self.lib.pyoko_ema_strided.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_size_t,
-        ]
-        self.lib.pyoko_ema_strided.restype = ctypes.c_int32
         self.lib.pyoko_dsp_vowels.argtypes = [
             ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
@@ -129,27 +133,6 @@ class RustFrontend:
             raise RuntimeError("pyoko_extract_features failed")
         return out[:written]
 
-    def ema_strided(self, raw_x, lengths):
-        total = len(raw_x)
-        out = np.empty((total, INPUTS), dtype=np.float32)
-        cursor = 0
-        for length in lengths:
-            n = int(length)
-            if n == 0:
-                continue
-            seg = np.ascontiguousarray(raw_x[cursor:cursor + n], dtype=np.float32)
-            dst = out[cursor:cursor + n]
-            rc = self.lib.pyoko_ema_strided(
-                seg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                n,
-                dst.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                dst.size,
-            )
-            if rc != 0:
-                raise RuntimeError("pyoko_ema_strided failed")
-            cursor += n
-        return out
-
     def dsp_vowels(self, raw_x):
         if len(raw_x) == 0:
             return np.empty((0,), dtype=np.uint8)
@@ -168,7 +151,7 @@ class RustFrontend:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
         handle = self.lib.pyoko_create_with_weights(RATE, buf, len(payload), 0)
         if not handle:
-            raise RuntimeError("pyoko_create_with_weights rejected trained PYK2 payload")
+            raise RuntimeError("pyoko_create_with_weights rejected trained PYK3 payload")
         self.lib.pyoko_destroy(handle)
 
 
@@ -264,9 +247,14 @@ class Aligner:
         return timed_visemes(pronunciation(text, language, self.mandarin), offsets, times)
 
 
-def labels(features, spans):
-    level, crossings, periodic, delta, high, drop = features[:, 24:].T
-    activity = np.clip((level - 0.16) * 2.3, 0, 1)
+def labels(features, aligned):
+    if isinstance(aligned, tuple) and len(aligned) == 2:
+        spans, posteriors = aligned
+    else:
+        spans, posteriors = aligned, None
+
+    level, crossings, periodic, delta, high, drop = features[:, BANDS + CEPSTRAL:].T
+    activity = np.clip((level - 0.14) * 2.4, 0, 1)
     local = uniform_filter1d(level, size=31, mode="nearest")
     closure = np.zeros(len(features), dtype=np.float32)
     closure_mask = np.where((activity > 0.15) | (drop > 0.20), 1.0, 0.25).astype(np.float32)
@@ -275,12 +263,16 @@ def labels(features, spans):
     breath = np.clip((noise - 0.05) * 3, 0, 1) * np.clip(1.5 - activity * 1.75, 0, 1)
     target = np.full(len(features), -1, dtype=np.int64)
     confidence = np.zeros(len(features), dtype=np.float32)
+    soft = np.full((len(features), 5), 0.20, dtype=np.float32)
+    in_speech = np.zeros(len(features), dtype=bool)
     # A trailing Hann spectrum centers 12.5 ms behind the tick endpoint.
     seconds = (np.arange(len(features)) + 1) * 0.01 - 0.0125
+
     for start, end, shape in spans:
         duration = end - start
         if duration < 0.025:
             continue
+        in_speech |= (seconds >= start - 0.015) & (seconds <= end + 0.015)
         center = (start + end) / 2
         distance = np.abs(seconds - center) / duration
         if shape == "closed":
@@ -288,13 +280,35 @@ def labels(features, spans):
             closure[closed_hit] = 1.0
             closure_mask[closed_hit] = 1.0
         else:
-            valid = (distance < 0.38) & (activity > 0.26) & (periodic > 0.42)
-            score = (1.0 - np.minimum(1.0, distance * 2)) * periodic
+            valid = (distance < 0.38) & (activity > 0.22) & (periodic > 0.36)
+            score = (1.0 - np.minimum(1.0, distance * 2)) * np.maximum(periodic, 0.36)
             take = valid & (score > confidence)
-            target[take] = VOWELS.index(shape)
+            v_idx = VOWELS.index(shape)
+            target[take] = v_idx
             confidence[take] = score[take]
-    control = np.stack((closure, accent, breath), axis=1).astype(np.float32)
-    return features.astype(np.float32, copy=False), target, confidence, control, closure_mask
+            soft[take] = 0.02
+            soft[take, v_idx] = 0.92
+
+    if posteriors is not None and len(posteriors[0]) >= 2:
+        ctc_times, ctc_probs, ctc_mass = posteriors
+        interp_mass = np.interp(seconds, ctc_times, ctc_mass, left=0.0, right=0.0)
+        interp_probs = np.stack(
+            [np.interp(seconds, ctc_times, ctc_probs[:, c], left=0.2, right=0.2) for c in range(5)],
+            axis=1,
+        ).astype(np.float32)
+        interp_probs /= np.maximum(interp_probs.sum(axis=1, keepdims=True), 1e-6)
+        has_vowel = target >= 0
+        blend = np.clip((interp_mass - 0.12) * 0.65, 0.0, 0.45)[:, None].astype(np.float32)
+        soft = np.where(has_vowel[:, None], (1.0 - blend) * soft + blend * interp_probs, soft)
+
+    near_speech = maximum_filter1d(in_speech.astype(np.float32), size=7) > 0.5
+    voice = np.where(
+        (near_speech & (level > 0.15)) | ((activity > 0.28) & (periodic > 0.42)),
+        1.0,
+        0.0,
+    ).astype(np.float32)
+    control = np.stack((closure, voice, accent, breath), axis=1).astype(np.float32)
+    return features.astype(np.float32, copy=False), target, soft, confidence, control, closure_mask
 
 
 def read_audio(raw):
@@ -325,14 +339,23 @@ def extract_examples(sources, columns, extract, align, limit, rng, status, keep=
             row = {name: batch[name][local_idx].as_py() for name in columns}
             if keep is not None and not keep(row):
                 continue
-            audio = read_audio(row["audio"])
+            raw_audio = row["audio"]
+            if not raw_audio or not raw_audio.get("bytes"):
+                continue
+            try:
+                audio = read_audio(raw_audio)
+            except sf.LibsndfileError:
+                continue
             if not RATE * 0.3 <= len(audio) <= RATE * 24:
                 continue
-            item = labels(extract(audio), align(row, audio))
+            feats = extract(audio)
+            if len(feats) < 12:
+                continue
+            item = labels(feats, align(row, audio))
             if (item[1] >= 0).sum() < 10:
                 continue
             rows.append(item)
-            if len(rows) % 50 == 0:
+            if len(rows) % 100 == 0:
                 print(f"{status}: {len(rows)}/{limit}", flush=True)
             if len(rows) == limit:
                 return rows
@@ -410,8 +433,9 @@ def prepare_timed(args, device, rust):
     specs = (
         ("thchs30", (("train", args.thchs_count), ("validation", args.phone_validation_count))),
         ("csemotions_zh", (("train", args.csemotions_count), ("validation", args.rich_validation_count))),
+        ("cv17_zh", (("train", args.cv17_count), ("validation", args.rich_validation_count))),
         ("cv8_ja", (("train", args.cv8_count), ("validation", args.rich_validation_count))),
-        ("aituber_ja", (("train", args.aituber_count), ("validation", args.rich_validation_count))),
+        ("aituber_ja", (("train", args.aituber_count), ("validation", args.aituber_validation_count))),
         ("ja_phone_ctc", (("validation", args.phone_validation_count),)),
     )
     for data_index, (corpus, split_limits) in enumerate(specs):
@@ -437,8 +461,20 @@ def prepare_timed(args, device, rust):
                     mandarin = MandarinPhoneTeacher(
                         args.data / "phone-teacher", data_dir=args.data, device=device
                     )
-                align = lambda row, audio, strict=(split == "train"): mandarin.align(
+                align = lambda row, audio, strict=(split == "train"): mandarin.align_with_posteriors(
                     audio, row["text"], strict=strict
+                )
+            elif corpus == "cv17_zh":
+                prefix = "train_" if split == "train" else "validation_"
+                sources = sorted((args.data / "cv17_zh").glob(f"{prefix}*.parquet"))
+                columns = ["audio", "sentence", "down_votes"]
+                keep = lambda row: bool(row["sentence"]) and int(row["down_votes"] or 0) <= 1
+                if mandarin is None:
+                    mandarin = MandarinPhoneTeacher(
+                        args.data / "phone-teacher", data_dir=args.data, device=device
+                    )
+                align = lambda row, audio, strict=(split == "train"): mandarin.align_with_posteriors(
+                    audio, row["sentence"], strict=strict
                 )
             elif corpus == "cv8_ja":
                 if cv8_rows is None:
@@ -449,7 +485,7 @@ def prepare_timed(args, device, rust):
                 keep = lambda row: bool(row["transcription"])
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
-                align = lambda row, audio, strict=(split == "train"): japanese.align(
+                align = lambda row, audio, strict=(split == "train"): japanese.align_with_posteriors(
                     audio, row["transcription"], strict=strict
                 )
             elif corpus == "aituber_ja":
@@ -463,7 +499,7 @@ def prepare_timed(args, device, rust):
                 )
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
-                align = lambda row, audio, strict=(split == "train"): japanese.align(
+                align = lambda row, audio, strict=(split == "train"): japanese.align_with_posteriors(
                     audio, row["utterance_text"], strict=strict
                 )
             else:
@@ -484,12 +520,112 @@ def prepare_timed(args, device, rust):
             save_features(cache, rows)
 
 
-def training_arrays(data, name, rust):
-    raw_x, y, confidence, controls, closure_mask = [data[key] for key in FEATURE_ARRAYS]
-    x = rust.ema_strided(raw_x, data["lengths"])
-    if name in LANGUAGES:
-        closure_mask = closure_mask * 0.15
-    return x, y, confidence, controls, closure_mask
+class TcnBlock(nn.Module):
+    def __init__(self, channels=TCN_CHANNELS, kernel=TCN_KERNEL, dilation=1, dropout=0.06):
+        super().__init__()
+        self.pad = (kernel - 1) * dilation
+        self.conv = nn.Conv1d(channels, channels, kernel, dilation=dilation)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        h = self.conv(nn.functional.pad(x, (self.pad, 0)))
+        return x + self.drop(nn.functional.silu(h))
+
+
+class CausalTcn(nn.Module):
+    """42-D spectral/cepstral causal dilated residual conv network matching Rust PYK3."""
+
+    def __init__(self, in_features=FEATURES, channels=TCN_CHANNELS, kernel=TCN_KERNEL, outputs=OUTPUTS, dropout=0.06):
+        super().__init__()
+        self.proj = nn.Linear(in_features, channels)
+        self.blocks = nn.ModuleList([
+            TcnBlock(channels, kernel, dilation=d, dropout=dropout) for d in TCN_DILATIONS
+        ])
+        self.head = nn.Linear(channels, outputs)
+
+    def forward(self, x):
+        h = nn.functional.silu(self.proj(x)).transpose(1, 2)
+        for block in self.blocks:
+            h = block(h)
+        return self.head(h.transpose(1, 2))
+
+
+def unpack_utterances(data, corpus_weight=1.0, e_scale=1.0):
+    """Split flattened cached corpus arrays into per-utterance sequences with weights applied."""
+    x = data["x"]
+    y = data["vowel"]
+    soft = data["soft"]
+    conf = data["confidence"].copy() * corpus_weight
+    if e_scale != 1.0:
+        conf[y == 3] *= e_scale
+    ctrl = data["controls"]
+    cmask = data["closure_mask"]
+    lengths = data["lengths"]
+    utterances = []
+    cursor = 0
+    for n in lengths:
+        n = int(n)
+        sl = slice(cursor, cursor + n)
+        utterances.append((
+            x[sl], y[sl], soft[sl], conf[sl], ctrl[sl], cmask[sl],
+        ))
+        cursor += n
+    return utterances
+
+
+BUCKET_LENGTHS = (256, 384, 512, 768, 1024, 1536, 2400)
+
+
+def _pack_batch(utterances, idxs, max_n, pad_batch=None):
+    b = pad_batch if pad_batch is not None else len(idxs)
+    bx = np.zeros((b, max_n + LOOKAHEAD, FEATURES), dtype=np.float32)
+    by = np.full((b, max_n), -1, dtype=np.int64)
+    bsoft = np.full((b, max_n, 5), 0.20, dtype=np.float32)
+    bconf = np.zeros((b, max_n), dtype=np.float32)
+    bctrl = np.zeros((b, max_n, 4), dtype=np.float32)
+    bcmask = np.zeros((b, max_n), dtype=np.float32)
+    bvalid = np.zeros((b, max_n), dtype=np.float32)
+    for row_i, ui in enumerate(idxs):
+        ux, uy, usoft, uconf, uctrl, ucmask = utterances[int(ui)]
+        n = len(ux)
+        bx[row_i, :n] = ux
+        if LOOKAHEAD > 0:
+            bx[row_i, n:n + LOOKAHEAD] = ux[-1]
+        by[row_i, :n] = uy
+        bsoft[row_i, :n] = usoft
+        bconf[row_i, :n] = uconf
+        bctrl[row_i, :n] = uctrl
+        bcmask[row_i, :n] = ucmask
+        bvalid[row_i, :n] = 1.0
+    return bx, by, bsoft, bconf, bctrl, bcmask, bvalid
+
+
+def build_length_buckets(utterances, batch_size=96, rng=None, fixed_buckets=False):
+    """Group utterances into minimal-padding batches (fixed XPU shapes when fixed_buckets=True)."""
+    if fixed_buckets:
+        grouped = {bucket: [] for bucket in BUCKET_LENGTHS}
+        for ui, u in enumerate(utterances):
+            n = len(u[0])
+            bucket = next((b for b in BUCKET_LENGTHS if b >= n), ((n + 127) // 128) * 128)
+            grouped.setdefault(bucket, []).append(ui)
+        batches = []
+        for bucket, indices in grouped.items():
+            if not indices:
+                continue
+            perm = rng.permutation(indices) if rng is not None else np.array(indices)
+            for start in range(0, len(perm), batch_size):
+                batches.append(_pack_batch(utterances, perm[start:start + batch_size], bucket, pad_batch=batch_size))
+        return batches
+
+    order = np.argsort([len(u[0]) for u in utterances])
+    return [
+        _pack_batch(
+            utterances,
+            order[start:start + batch_size],
+            max(len(utterances[i][0]) for i in order[start:start + batch_size]),
+        )
+        for start in range(0, len(order), batch_size)
+    ]
 
 
 def pearson(a, b):
@@ -499,97 +635,133 @@ def pearson(a, b):
     return float((a_c * b_c).sum() / denom) if denom > 1e-8 else 0.0
 
 
+def _augment_batch(bx, dct_t, mel_ramp):
+    """Apply speaker/microphone EQ tilt, additive spectral noise, and cold-start jitter on XPU."""
+    b = bx.shape[0]
+    out = bx.clone()
+    slope = (torch.rand((b, 1, 1), device=bx.device) - 0.5) * 0.65
+    noise = torch.randn((b, bx.shape[1], BANDS), device=bx.device) * 0.075
+    mel = torch.clamp(out[:, :, :BANDS] + slope * mel_ramp + noise, -4.0, 4.0)
+    out[:, :, :BANDS] = mel
+    out[:, :, BANDS:BANDS + CEPSTRAL] = mel @ dct_t
+    return out
+
+
 def train(args, device, rust):
     torch.manual_seed(SEED)
+    rng = np.random.default_rng(SEED)
     train_corpora = LANGUAGES if args.weak_only else TIMED_DATA
     eval_corpora = LANGUAGES if args.weak_only else TIMED_DATA + HELD_OUT_DATA + LANGUAGES
-    train_data = {name: np.load(args.output / f"{name}-train.npz") for name in train_corpora}
-    arrays = [training_arrays(data, name, rust) for name, data in train_data.items()]
-    x_np, y_np, conf_np, ctrl_np, cmask_np = map(np.concatenate, zip(*arrays))
-    del arrays
-    if not args.weak_only:
-        corpus_weights = {
-            "thchs30": 0.80,
-            "csemotions_zh": 0.98,
-            "cv8_ja": 1.45,
-            "aituber_ja": 1.65,
-        }
-        mandarin_e_scales = {
-            "thchs30": 0.74,
-            "csemotions_zh": 0.85,
-        }
-        cursor = 0
-        for name, data in train_data.items():
-            length = len(data["vowel"])
-            sl = slice(cursor, cursor + length)
-            conf_np[sl] *= corpus_weights[name]
-            if (e_scale := mandarin_e_scales.get(name)) is not None:
-                conf_np[sl][y_np[sl] == 3] *= e_scale
-            mass = float(conf_np[sl].sum())
-            valid = int((y_np[sl] >= 0).sum())
-            print(f"Corpus {name:14s}: frames={length:6d}, valid_vowels={valid:6d}, weight_mass={mass:9.1f}", flush=True)
-            cursor += length
 
-    x = torch.from_numpy(x_np).to(device)
-    y = torch.from_numpy(y_np).to(device)
-    confidence = torch.from_numpy(conf_np).to(device)
-    controls = torch.from_numpy(ctrl_np).to(device)
-    closure_mask = torch.from_numpy(cmask_np).to(device)
+    corpus_weights = {
+        "thchs30": 0.75,
+        "csemotions_zh": 1.25,
+        "cv17_zh": 0.78,
+        "cv8_ja": 1.30,
+        "aituber_ja": 1.35,
+    }
+    e_scales = {"thchs30": 0.74, "csemotions_zh": 0.88, "cv17_zh": 0.82}
 
-    pos_cl = float(((ctrl_np[:, 0] > 0.8) * cmask_np).sum())
-    neg_cl = float(((ctrl_np[:, 0] <= 0.8) * cmask_np).sum())
+    train_data = {}
+    utterances = []
+    for name in train_corpora:
+        data = np.load(args.output / f"{name}-train.npz")
+        train_data[name] = data
+        cw = corpus_weights.get(name, 1.0)
+        es = e_scales.get(name, 1.0)
+        uts = unpack_utterances(data, corpus_weight=cw, e_scale=es)
+        utterances.extend(uts)
+        mass = sum(float(u[3].sum()) for u in uts)
+        valid = int((data["vowel"] >= 0).sum())
+        print(f"Corpus {name:14s}: utts={len(uts):5d}, frames={len(data['vowel']):7d}, valid={valid:7d}, mass={mass:10.1f}", flush=True)
+
+    pos_cl = sum(float(((u[4][:, 0] > 0.8) * u[5]).sum()) for u in utterances)
+    neg_cl = sum(float(((u[4][:, 0] <= 0.8) * u[5]).sum()) for u in utterances)
     cl_pos_weight = torch.tensor([min(8.0, max(1.8, neg_cl / max(1.0, pos_cl) * 0.30))], device=device)
-    ctrl_pos_weight = torch.tensor([1.1, 1.7], device=device)
 
-    network = nn.Sequential(
-        nn.Linear(INPUTS, HIDDEN1),
-        nn.ReLU(),
-        nn.Linear(HIDDEN1, HIDDEN2),
-        nn.ReLU(),
-        nn.Linear(HIDDEN2, OUTPUTS),
-    ).to(device)
-    batch_size = 16384 if device.type != "cpu" else 2048
-    lr = 0.006 if device.type != "cpu" else 0.004
-    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=1e-4)
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.0003)
+    pos_vo = sum(float((u[4][:, 1] > 0.5).sum()) for u in utterances)
+    neg_vo = sum(float((u[4][:, 1] <= 0.5).sum()) for u in utterances)
+    voice_pos_weight = torch.tensor([min(4.0, max(0.5, neg_vo / max(1.0, pos_vo)))], device=device)
+
+    batch_size = 96 if device.type != "cpu" else 32
+    batches = build_length_buckets(utterances, batch_size=batch_size, rng=rng, fixed_buckets=(device.type == "xpu"))
+    del utterances
+
+    network = CausalTcn().to(device)
+    lr = 0.0035 if device.type != "cpu" else 0.0025
+    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=2e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00015)
+
+    dct_t = torch.from_numpy(_dct_matrix().T).to(device)
+    mel_ramp = torch.linspace(-1.0, 1.0, BANDS, device=device).view(1, 1, BANDS)
 
     for epoch in range(args.epochs):
         network.train()
-        running = 0.0
-        for index in torch.randperm(len(x), device=device).split(batch_size):
-            pred = network(x[index])
-            vowel = nn.functional.cross_entropy(
-                pred[:, :5], y[index], ignore_index=-1, reduction="none"
-            )
-            reliability = confidence[index]
-            loss = (vowel * reliability).sum() / reliability.sum().clamp_min(1.0)
+        running = torch.zeros((), device=device)
+        total_frames = torch.zeros((), device=device)
+        for b_idx in rng.permutation(len(batches)):
+            bx_np, by_np, bsoft_np, bconf_np, bctrl_np, bcmask_np, bvalid_np = batches[int(b_idx)]
+            bx = torch.from_numpy(bx_np).to(device)
+            bx = _augment_batch(bx, dct_t, mel_ramp)
+            by = torch.from_numpy(by_np).to(device)
+            bsoft = torch.from_numpy(bsoft_np).to(device)
+            bconf = torch.from_numpy(bconf_np).to(device)
+            bctrl = torch.from_numpy(bctrl_np).to(device)
+            bcmask = torch.from_numpy(bcmask_np).to(device)
+            bvalid = torch.from_numpy(bvalid_np).to(device)
+
+            pred = network(bx)[:, LOOKAHEAD:]
+            logits_v = pred[:, :, :5]
+
+            ce = nn.functional.cross_entropy(
+                logits_v.reshape(-1, 5), by.reshape(-1), ignore_index=-1, reduction="none"
+            ).view_as(bconf)
+            kl = -(bsoft * nn.functional.log_softmax(logits_v, dim=-1)).sum(dim=-1)
+            rel_sum = bconf.sum().clamp_min(1.0)
+            vowel_loss = (0.65 * (ce * bconf).sum() + 0.35 * (kl * bconf).sum()) / rel_sum
 
             cl_loss = nn.functional.binary_cross_entropy_with_logits(
-                pred[:, 5:6], controls[index, 0:1], pos_weight=cl_pos_weight, reduction="none"
-            ).squeeze(1)
-            cm = closure_mask[index]
-            loss = loss + 0.45 * (cl_loss * cm).sum() / cm.sum().clamp_min(1.0)
+                pred[:, :, 5], bctrl[:, :, 0], pos_weight=cl_pos_weight, reduction="none"
+            )
+            cm_sum = (bcmask * bvalid).sum().clamp_min(1.0)
+            closure_loss = 0.55 * (cl_loss * bcmask * bvalid).sum() / cm_sum
+
+            v_loss = nn.functional.binary_cross_entropy_with_logits(
+                pred[:, :, 6], bctrl[:, :, 1], pos_weight=voice_pos_weight, reduction="none"
+            )
+            val_sum = bvalid.sum().clamp_min(1.0)
+            voice_loss = 0.35 * (v_loss * bvalid).sum() / val_sum
 
             ab_loss = nn.functional.binary_cross_entropy_with_logits(
-                pred[:, 6:], controls[index, 1:], pos_weight=ctrl_pos_weight
+                pred[:, :, 7:], bctrl[:, :, 2:], reduction="none"
             )
-            loss = loss + 0.40 * ab_loss
+            ab_mean = 0.30 * (ab_loss * bvalid.unsqueeze(-1)).sum() / (val_sum * 2.0)
 
+            loss = vowel_loss + closure_loss + voice_loss + ab_mean
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(network.parameters(), 3.0, foreach=True)
             optimizer.step()
-            running += loss.item() * len(index)
+            running += loss.detach() * val_sum
+            total_frames += val_sum
         schedule.step()
         if epoch % 5 == 0 or epoch + 1 == args.epochs:
-            print(f"Epoch {epoch + 1}/{args.epochs}, loss {running / len(x):.4f}", flush=True)
+            print(f"Epoch {epoch + 1}/{args.epochs}, loss {float(running / total_frames.clamp_min(1.0)):.4f}", flush=True)
 
     network.eval()
     metrics = {
         "seed": SEED,
         "epochs": args.epochs,
-        "format": "PYK2",
-        "architecture": [INPUTS, HIDDEN1, HIDDEN2, OUTPUTS],
-        "strided_lags": list(STRIDED_LAGS),
+        "format": "PYK3",
+        "architecture": {
+            "features": FEATURES,
+            "channels": TCN_CHANNELS,
+            "blocks": TCN_BLOCKS,
+            "kernel": TCN_KERNEL,
+            "dilations": list(TCN_DILATIONS),
+            "outputs": OUTPUTS,
+            "lookahead_ticks": LOOKAHEAD,
+        },
         "fleurs_revision": args.fleurs_revision,
         "whisper_revision": WHISPER,
         "device": str(device),
@@ -603,29 +775,52 @@ def train(args, device, rust):
     if not args.weak_only:
         metrics["thchs30_revision"] = THCHS
         metrics["csemotions_revision"] = CSEMOTIONS_ZH
+        metrics["cv17_zh_revision"] = CV17_ZH
         metrics["cv8_ja_revision"] = CV8_JA
         metrics["aituber_ja_revision"] = AITUBER_JA
         metrics["japanese_ctc_revision"] = JAPANESE_TEACHER
         metrics["mandarin_ctc_revision"] = PHONE_TEACHER
-        metrics["alignment"] = "symmetric_torchaudio_forced_align"
-    metrics["normalization"] = "ema_cmvn"
-    metrics["weight_layout"] = "col_broadcast"
+        metrics["alignment"] = "symmetric_ctc_with_teacher_distillation"
+    metrics["normalization"] = "speech_gated_logmel_cmvn_dct12"
+    metrics["weight_layout"] = "channel_last_causal_tcn"
 
     cpu_net = network.cpu()
     with torch.inference_mode():
         for name in eval_corpora:
             data = np.load(args.output / f"{name}-validation.npz")
-            x_validation, y_validation, _, ctrl_val, _ = training_arrays(data, name, rust)
+            val_uts = unpack_utterances(data)
+            val_batches = build_length_buckets(val_uts, batch_size=64, rng=None)
+            preds_list = []
+            y_list = []
+            ctrl_list = []
+            lvl_list = []
+            raw_x_sel = []
+            for bx_np, by_np, _, _, bctrl_np, _, bvalid_np in val_batches:
+                p = cpu_net(torch.from_numpy(bx_np))[:, LOOKAHEAD:].numpy()
+                for row_i in range(len(bx_np)):
+                    n = int(bvalid_np[row_i].sum())
+                    preds_list.append(p[row_i, :n])
+                    y_list.append(by_np[row_i, :n])
+                    ctrl_list.append(bctrl_np[row_i, :n])
+                    lvl_list.append(bx_np[row_i, :n, BANDS + CEPSTRAL])
+                    sel = by_np[row_i, :n] >= 0
+                    if sel.any():
+                        raw_x_sel.append(bx_np[row_i, :n][sel])
+
+            pred = np.concatenate(preds_list)
+            y_validation = np.concatenate(y_list)
+            ctrl_val = np.concatenate(ctrl_list)
+            lvl_val = np.concatenate(lvl_list)
+
             selected = y_validation >= 0
             actual = y_validation[selected]
-            pred = cpu_net(torch.from_numpy(x_validation)).numpy()
             predicted = pred[selected, :5].argmax(axis=1)
-            dsp_pred = rust.dsp_vowels(data["x"][selected])
+            dsp_pred = rust.dsp_vowels(np.concatenate(raw_x_sel))
             matrix = np.bincount(actual * 5 + predicted, minlength=25).reshape(5, 5)
 
             cl_prob = 1.0 / (1.0 + np.exp(-pred[:, 5]))
             cl_true = ctrl_val[:, 0] > 0.8
-            cl_pred = (cl_prob > 0.5) & (data["x"][:, 24] > 0.12)
+            cl_pred = (cl_prob > 0.5) & (lvl_val > 0.12)
             tp = int((cl_true & cl_pred).sum())
             fp = int((~cl_true & cl_pred).sum())
             fn = int((cl_true & ~cl_pred).sum())
@@ -633,8 +828,11 @@ def train(args, device, rust):
             rec = tp / max(1, tp + fn)
             f1 = 2 * tp / max(1, 2 * tp + fp + fn)
 
-            acc_prob = 1.0 / (1.0 + np.exp(-pred[:, 6]))
-            br_prob = 1.0 / (1.0 + np.exp(-pred[:, 7]))
+            vo_prob = 1.0 / (1.0 + np.exp(-pred[:, 6]))
+            vo_true = ctrl_val[:, 1] > 0.5
+            vo_acc = float(((vo_prob > 0.5) == vo_true).mean())
+            acc_prob = 1.0 / (1.0 + np.exp(-pred[:, 7]))
+            br_prob = 1.0 / (1.0 + np.exp(-pred[:, 8]))
             metrics["validation"][name] = {
                 "training_utterances": int(train_data[name]["utterances"]) if name in train_data else 0,
                 "validation_utterances": int(data["utterances"]),
@@ -646,16 +844,20 @@ def train(args, device, rust):
                 "closure_precision": float(prec),
                 "closure_recall": float(rec),
                 "closure_f1": float(f1),
-                "accent_corr": pearson(acc_prob, ctrl_val[:, 1]),
-                "breath_corr": pearson(br_prob, ctrl_val[:, 2]),
+                "voice_accuracy": vo_acc,
+                "accent_corr": pearson(acc_prob, ctrl_val[:, 2]),
+                "breath_corr": pearson(br_prob, ctrl_val[:, 3]),
             }
 
-    tensors = [
-        cpu_net[0].weight.t().contiguous(), cpu_net[0].bias,
-        cpu_net[2].weight.t().contiguous(), cpu_net[2].bias,
-        cpu_net[4].weight.t().contiguous(), cpu_net[4].bias,
-    ]
-    payload = struct.pack("<4s4H", b"PYK2", INPUTS, HIDDEN1, HIDDEN2, OUTPUTS)
+    tensors = [cpu_net.proj.weight.t().contiguous(), cpu_net.proj.bias]
+    for block in cpu_net.blocks:
+        # [out_ch, in_ch, kernel] -> [kernel, in_ch, out_ch] for contiguous SIMD vector accumulation in Rust.
+        tensors.extend([block.conv.weight.permute(2, 1, 0).contiguous(), block.conv.bias])
+    tensors.extend([cpu_net.head.weight.t().contiguous(), cpu_net.head.bias])
+
+    payload = struct.pack(
+        "<4s6H", b"PYK3", FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD
+    )
     payload += b"".join(t.detach().numpy().astype("<f4", copy=False).tobytes() for t in tensors)
     rust.verify_weights(payload)
     (args.output / "acoustic.pyk").write_bytes(payload)
@@ -678,12 +880,14 @@ def main():
     parser.add_argument("--validation-count", type=int, default=128, help="validation utterances per FLEURS language")
     parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
     parser.add_argument("--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS")
+    parser.add_argument("--cv17-count", type=int, default=4500, help="training utterances for Common Voice 17.0 ZH")
     parser.add_argument("--cv8-count", type=int, default=3400, help="training utterances for Common Voice 8.0 JA")
-    parser.add_argument("--aituber-count", type=int, default=2600, help="training utterances for AItuber Persona Voices JA")
+    parser.add_argument("--aituber-count", type=int, default=6500, help="training utterances for AItuber Persona Voices JA")
     parser.add_argument("--phone-validation-count", type=int, default=160, help="validation utterances for THCHS-30 & FLEURS JA CTC")
-    parser.add_argument("--rich-validation-count", type=int, default=450, help="validation utterances for CSEMOTIONS, CV8 JA, and AItuber JA")
+    parser.add_argument("--rich-validation-count", type=int, default=450, help="validation utterances for CSEMOTIONS, CV17 ZH, and CV8 JA")
+    parser.add_argument("--aituber-validation-count", type=int, default=800, help="validation utterances for AItuber JA unseen personas")
     parser.add_argument("--weak-only", action="store_true", help="use only Whisper-aligned FLEURS")
-    parser.add_argument("--epochs", type=int, default=52)
+    parser.add_argument("--epochs", type=int, default=45)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--fleurs-revision", default=FLEURS)
@@ -692,8 +896,8 @@ def main():
     args = parser.parse_args()
     if min(
         args.train_count, args.validation_count, args.thchs_count,
-        args.csemotions_count, args.cv8_count, args.aituber_count,
-        args.phone_validation_count, args.rich_validation_count,
+        args.csemotions_count, args.cv17_count, args.cv8_count, args.aituber_count,
+        args.phone_validation_count, args.rich_validation_count, args.aituber_validation_count,
         args.epochs, args.threads,
     ) < 1:
         parser.error("sample counts, epochs and threads must be positive")

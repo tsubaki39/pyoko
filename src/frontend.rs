@@ -2,32 +2,28 @@
 
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const WINDOW: usize = 400;
 const HOP: usize = 160;
 const FFT: usize = 512;
-const BANDS: usize = 24;
-pub const FEATURE_COUNT: usize = 30;
-const STRIDED_LAGS: [usize; 5] = [6, 4, 2, 1, 0];
-const CONTEXT: usize = STRIDED_LAGS.len();
-const MAX_LAG: usize = 6;
-pub const INPUT_COUNT: usize = FEATURE_COUNT * CONTEXT;
-const INPUTS: usize = INPUT_COUNT;
-const HIDDEN1: usize = 96;
-const HIDDEN2: usize = 48;
-const OUTPUTS: usize = 8;
-const WEIGHT_COUNT: usize =
-    INPUTS * HIDDEN1 + HIDDEN1 + HIDDEN1 * HIDDEN2 + HIDDEN2 + HIDDEN2 * OUTPUTS + OUTPUTS;
-const EMA_ALPHA_ACTIVE: f32 = 0.015;
-const EMA_ALPHA_IDLE: f32 = 0.001;
-const LOG10_2_DIV_6: f32 = std::f32::consts::LOG10_2 / 6.0;
-/// Band boundaries as indices of a 512-point FFT at 16 kHz. Upper edges are exclusive.
-pub const SPECTRUM_BIN_EDGES: [usize; BANDS + 1] = [
-    1, 4, 6, 8, 10, 12, 14, 16, 19, 22, 26, 31, 37, 44, 51, 59, 68, 78, 90, 104, 120, 140, 162,
-    194, 257,
-];
+const SPECTRUM_BINS: usize = FFT / 2 + 1;
+pub const BANDS: usize = 24;
+pub const CEPSTRAL_DIMS: usize = 12;
+pub const SCALAR_COUNT: usize = 6;
+pub const FEATURE_COUNT: usize = BANDS + CEPSTRAL_DIMS + SCALAR_COUNT;
+pub const TCN_CHANNELS: usize = 96;
+pub const TCN_BLOCKS: usize = 4;
+pub const TCN_KERNEL: usize = 3;
+pub const TCN_DILATIONS: [usize; TCN_BLOCKS] = [1, 2, 4, 8];
+pub const OUTPUTS: usize = 9;
+pub const MAX_LOOKAHEAD: usize = 8;
+pub const DEFAULT_LOOKAHEAD: usize = 2;
+const HIGH_BIN_START: usize = 120;
+const EMA_ALPHA_SPEECH: f32 = 0.025;
+const MEL_MIN_HZ: f32 = 80.0;
+const MEL_MAX_HZ: f32 = 7_600.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AcousticFrame {
@@ -40,16 +36,24 @@ pub struct AcousticFrame {
 }
 
 pub trait Frontend {
-    /// Called exactly once per 10 ms, with a 25 ms trailing analysis window.
+    /// Number of future 10 ms feature frames buffered before emitting each frame.
+    fn lookahead(&self) -> usize {
+        0
+    }
+
+    /// Called once per 10 ms with a 25 ms trailing analysis window.
     ///
-    /// Features 0–23 are band powers relative to the strongest band, mapped
-    /// from -60–0 dB onto [0, 1]. The final six values are normalized RMS level,
-    /// zero crossing rate, periodicity, signed change in level since the last
-    /// tick, high-band energy share, and the drop from the recent peak level.
+    /// Features `0..24` are speech-gated EMA-CMVN centered Log-Mel bands (`80–7600 Hz`),
+    /// `24..36` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c12`),
+    /// and `36..42` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
     fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame;
 }
 
 impl Frontend for Box<dyn Frontend + Send + Sync> {
+    fn lookahead(&self) -> usize {
+        (**self).lookahead()
+    }
+
     fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame {
         (**self).infer(features)
     }
@@ -59,9 +63,86 @@ impl Frontend for Box<dyn Frontend + Send + Sync> {
 #[error("sample rate {0} Hz is outside 8,000–192,000 Hz")]
 pub struct SampleRateError(pub u32);
 
+struct SpectralBasis {
+    mel_bins: [(usize, usize); BANDS],
+    mel_weights: Vec<f32>,
+    mel_offsets: [usize; BANDS],
+    mel_centers_hz: [f32; BANDS],
+    dct: [[f32; BANDS]; CEPSTRAL_DIMS],
+}
+
+fn hz_to_mel(hz: f32) -> f32 {
+    2_595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: f32) -> f32 {
+    700.0 * (10.0_f32.powf(mel / 2_595.0) - 1.0)
+}
+
+fn spectral_basis() -> &'static SpectralBasis {
+    static BASIS: OnceLock<SpectralBasis> = OnceLock::new();
+    BASIS.get_or_init(|| {
+        let min_mel = hz_to_mel(MEL_MIN_HZ);
+        let max_mel = hz_to_mel(MEL_MAX_HZ);
+        let edges: [usize; BANDS + 2] = std::array::from_fn(|m| {
+            let mel = min_mel + (max_mel - min_mel) * m as f32 / (BANDS + 1) as f32;
+            let bin = ((FFT + 1) as f32 * mel_to_hz(mel) / SAMPLE_RATE as f32).floor() as usize;
+            bin.clamp(1, SPECTRUM_BINS - 1)
+        });
+
+        let mut mel_bins = [(0, 0); BANDS];
+        let mut mel_offsets = [0; BANDS];
+        let mut mel_weights = Vec::with_capacity(512);
+        let mut mel_centers_hz = [0.0; BANDS];
+
+        for m in 0..BANDS {
+            let f0 = edges[m];
+            let f1 = edges[m + 1].max(f0 + 1).min(SPECTRUM_BINS - 1);
+            let f2 = edges[m + 2].max(f1 + 1).min(SPECTRUM_BINS);
+            mel_bins[m] = (f0, f2);
+            mel_offsets[m] = mel_weights.len();
+            mel_centers_hz[m] = f1 as f32 * (SAMPLE_RATE as f32 / FFT as f32);
+
+            let start = mel_weights.len();
+            let mut sum = 0.0_f32;
+            for bin in f0..f2 {
+                let w = if bin < f1 {
+                    (bin - f0) as f32 / (f1 - f0) as f32
+                } else {
+                    (f2 - bin) as f32 / (f2 - f1) as f32
+                };
+                mel_weights.push(w);
+                sum += w;
+            }
+            let inv = 1.0 / sum.max(1e-9);
+            for w in &mut mel_weights[start..] {
+                *w *= inv;
+            }
+        }
+
+        let dct = std::array::from_fn(|k| {
+            let order = (k + 1) as f32;
+            let scale = (2.0 / BANDS as f32).sqrt();
+            std::array::from_fn(|n| {
+                scale * (std::f32::consts::PI * order * (n as f32 + 0.5) / BANDS as f32).cos()
+            })
+        });
+
+        SpectralBasis {
+            mel_bins,
+            mel_weights,
+            mel_offsets,
+            mel_centers_hz,
+            dct,
+        }
+    })
+}
+
 pub struct Acoustic<F> {
     analyzer: PcmAnalyzer,
     frontend: F,
+    last_features: [f32; FEATURE_COUNT],
+    pushed_frames: usize,
 }
 
 impl<F: Frontend> Acoustic<F> {
@@ -69,17 +150,47 @@ impl<F: Frontend> Acoustic<F> {
         Ok(Self {
             analyzer: PcmAnalyzer::new(sample_rate)?,
             frontend,
+            last_features: [0.0; FEATURE_COUNT],
+            pushed_frames: 0,
         })
     }
 
     pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(AcousticFrame)) {
+        let lookahead = self.frontend.lookahead();
         let frontend = &mut self.frontend;
-        self.analyzer.push(pcm, |row| emit(frontend.infer(row)));
+        let last = &mut self.last_features;
+        let pushed = &mut self.pushed_frames;
+        self.analyzer.push(pcm, |row| {
+            *last = *row;
+            let frame = frontend.infer(row);
+            *pushed += 1;
+            if *pushed > lookahead {
+                emit(frame);
+            }
+        });
+    }
+
+    /// Flushes any pending lookahead frames at the end of a stream.
+    pub fn flush(&mut self, mut emit: impl FnMut(AcousticFrame)) {
+        let lookahead = self.frontend.lookahead();
+        if self.pushed_frames == 0 || lookahead == 0 {
+            return;
+        }
+        let tail = self.last_features;
+        for _ in 0..lookahead {
+            let frame = self.frontend.infer(&tail);
+            self.pushed_frames += 1;
+            if self.pushed_frames > lookahead {
+                emit(frame);
+            }
+        }
+        self.pushed_frames = 0;
     }
 }
 
 /// Shared with the offline training extractor so features match bit for bit.
 pub struct PcmAnalyzer {
+    basis: &'static SpectralBasis,
     input_rate: u32,
     decimate: u32,
     decimate_left: u32,
@@ -96,6 +207,9 @@ pub struct PcmAnalyzer {
     fft_scratch: Vec<Complex32>,
     previous_level: f32,
     recent_level: f32,
+    ema_mel: [f32; BANDS],
+    var_mel: [f32; BANDS],
+    ema_initialized: bool,
 }
 
 impl PcmAnalyzer {
@@ -103,6 +217,7 @@ impl PcmAnalyzer {
         if !(8_000..=192_000).contains(&sample_rate) {
             return Err(SampleRateError(sample_rate));
         }
+        let basis = spectral_basis();
         let tau = std::f32::consts::TAU;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
         let decimate = if sample_rate > SAMPLE_RATE && sample_rate.is_multiple_of(SAMPLE_RATE) {
@@ -121,6 +236,7 @@ impl PcmAnalyzer {
             DirectForm2Transposed::<f32>::new(coeffs)
         });
         Ok(Self {
+            basis,
             input_rate: sample_rate,
             decimate,
             decimate_left: decimate,
@@ -137,6 +253,9 @@ impl PcmAnalyzer {
             fft,
             previous_level: 0.0,
             recent_level: 0.0,
+            ema_mel: [0.0; BANDS],
+            var_mel: [0.5; BANDS],
+            ema_initialized: false,
         })
     }
 
@@ -207,14 +326,26 @@ impl PcmAnalyzer {
                 &mut self.fft_scratch,
             )
             .expect("FFT buffers were created for this plan");
-        let mut band_power = [0.0; BANDS];
-        for (i, bins) in SPECTRUM_BIN_EDGES.windows(2).enumerate() {
-            let chunk = &self.spectrum[bins[0]..bins[1]];
-            band_power[i] =
-                chunk.iter().map(|bin| bin.norm_sqr()).sum::<f32>() / chunk.len() as f32;
+
+        let mut pwr = [0.0_f32; SPECTRUM_BINS];
+        for (dst, bin) in pwr.iter_mut().zip(&self.spectrum) {
+            *dst = bin.norm_sqr();
         }
-        let peak = band_power.iter().copied().fold(1e-9, f32::max);
-        let total = band_power.iter().sum::<f32>();
+        let total_pwr: f32 = pwr[1..].iter().sum();
+        let high_pwr: f32 = pwr[HIGH_BIN_START..].iter().sum();
+
+        let mut mel = [0.0_f32; BANDS];
+        for (m, &(start, end)) in self.basis.mel_bins.iter().enumerate() {
+            let weights = &self.basis.mel_weights[self.basis.mel_offsets[m]..];
+            let mut sum = 0.0_f32;
+            for (&p, &w) in pwr[start..end].iter().zip(weights) {
+                sum += p * w;
+            }
+            mel[m] = (sum + 1e-7).ln();
+        }
+        let mel_mean = mel.iter().sum::<f32>() / BANDS as f32;
+        let mel_shape: [f32; BANDS] = std::array::from_fn(|i| mel[i] - mel_mean);
+
         let rms = (centered[WINDOW - HOP..]
             .iter()
             .map(|&s| s * s)
@@ -226,6 +357,7 @@ impl PcmAnalyzer {
             .windows(2)
             .filter(|w| (w[0] > 0.0) != (w[1] > 0.0))
             .count();
+
         let mut periodicity: f32 = 0.0;
         if level > 0.08 {
             let a: f32 = centered[196..WINDOW]
@@ -234,8 +366,8 @@ impl PcmAnalyzer {
                 .map(|&x| x * x)
                 .sum();
             let mut best_sq: f32 = 0.0;
-            let mut best_lag: usize = 26;
-            for lag in (26..=194).step_by(4) {
+            let mut best_lag: usize = 20;
+            for lag in (20..=194).step_by(4) {
                 let sq = autocorr_sq(&centered, a, lag);
                 if sq > best_sq {
                     best_sq = sq;
@@ -243,27 +375,55 @@ impl PcmAnalyzer {
                 }
             }
             for lag in [best_lag.saturating_sub(2), best_lag + 2] {
-                if (26..=196).contains(&lag) {
+                if (20..=196).contains(&lag) {
                     best_sq = best_sq.max(autocorr_sq(&centered, a, lag));
                 }
             }
             periodicity = best_sq.sqrt();
         }
+
         self.recent_level = level.max(self.recent_level * 0.96);
-        let inv_peak = 1.0 / peak;
-        let mut row = [0.0; FEATURE_COUNT];
-        for (i, &power) in band_power.iter().enumerate() {
-            row[i] = ((power * inv_peak).max(1e-6).log2() * LOG10_2_DIV_6 + 1.0).clamp(0.0, 1.0);
+        let delta_level = level - self.previous_level;
+        let drop = self.recent_level - level;
+        self.previous_level = level;
+
+        if level > 0.22 {
+            if !self.ema_initialized {
+                self.ema_mel = mel_shape;
+                self.ema_initialized = true;
+            } else {
+                for i in 0..BANDS {
+                    let diff = mel_shape[i] - self.ema_mel[i];
+                    self.ema_mel[i] += EMA_ALPHA_SPEECH * diff;
+                    self.var_mel[i] += EMA_ALPHA_SPEECH * (diff * diff - self.var_mel[i]);
+                }
+            }
         }
-        row[BANDS..].copy_from_slice(&[
+
+        let mut row = [0.0_f32; FEATURE_COUNT];
+        for i in 0..BANDS {
+            row[i] = if self.ema_initialized {
+                ((mel_shape[i] - self.ema_mel[i]) / (self.var_mel[i] + 2e-2).sqrt())
+                    .clamp(-4.0, 4.0)
+            } else {
+                mel_shape[i].clamp(-4.0, 4.0)
+            };
+        }
+        for (k, basis_row) in self.basis.dct.iter().enumerate() {
+            let mut acc = 0.0_f32;
+            for (&x, &c) in row[..BANDS].iter().zip(basis_row) {
+                acc += x * c;
+            }
+            row[BANDS + k] = acc;
+        }
+        row[BANDS + CEPSTRAL_DIMS..].copy_from_slice(&[
             level,
             crosses as f32 / (WINDOW - 1) as f32,
             periodicity.clamp(0.0, 1.0),
-            level - self.previous_level,
-            band_power[19..].iter().sum::<f32>() / total.max(1e-9),
-            self.recent_level - level,
+            delta_level,
+            high_pwr / total_pwr.max(1e-9),
+            drop,
         ]);
-        self.previous_level = level;
         row
     }
 }
@@ -273,9 +433,9 @@ impl PcmAnalyzer {
 pub struct Dsp;
 
 impl Dsp {
-    /// Evaluates normalized 5-vowel formant softmax scores on one feature frame.
+    /// Evaluates normalized 5-vowel formant softmax scores on one 42-D feature frame.
     pub fn vowels(f: &[f32; FEATURE_COUNT]) -> [f32; 5] {
-        // Broad formant bands in Hz for Japanese and Mandarin viseme groups.
+        let centers = &spectral_basis().mel_centers_hz;
         let formants = [
             (750., 1350.),
             (310., 2450.),
@@ -285,10 +445,10 @@ impl Dsp {
         ];
         let local_peak = |hz: f32| {
             let mut best: f32 = 0.0;
-            for (i, bins) in SPECTRUM_BIN_EDGES.windows(2).enumerate().skip(3) {
-                let center = 31.25 * ((bins[0] * bins[1]) as f32).sqrt();
-                let penalty = (center / hz).log2().abs() * 0.67;
-                best = best.max(f[i] - penalty);
+            for (i, &center) in centers.iter().enumerate().skip(1) {
+                let norm = (f[i] * 0.16 + 0.5).clamp(0.0, 1.0);
+                let penalty = (center / hz).log2().abs() * 0.65;
+                best = best.max(norm - penalty);
             }
             best
         };
@@ -311,98 +471,42 @@ impl Dsp {
 
 impl Frontend for Dsp {
     fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        controls(f, Self::vowels(f), None)
+        let scalars = f[BANDS + CEPSTRAL_DIMS..].try_into().unwrap();
+        controls(&scalars, Self::vowels(f), None)
     }
 }
 
-/// Causal utterance-level EMA-CMVN state paired with strided context `[t-6, t-4, t-2, t-1, t]`.
-#[derive(Clone, Debug)]
-pub struct CausalContext {
-    history: [[f32; FEATURE_COUNT]; MAX_LAG],
-    ema: [f32; BANDS],
-    var: [f32; BANDS],
-    ema_initialized: bool,
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
 }
 
-impl Default for CausalContext {
-    fn default() -> Self {
-        Self {
-            history: [[0.0; FEATURE_COUNT]; MAX_LAG],
-            ema: [0.0; BANDS],
-            var: [0.02; BANDS],
-            ema_initialized: false,
-        }
-    }
+struct TcnBlockWeights {
+    // [TCN_KERNEL][TCN_CHANNELS][TCN_CHANNELS] flattened for SIMD inner loop across out channels.
+    weight: Box<[f32; TCN_KERNEL * TCN_CHANNELS * TCN_CHANNELS]>,
+    bias: [f32; TCN_CHANNELS],
 }
 
-impl CausalContext {
-    /// Applies causal speech-gated EMA mean and variance normalization to one frame.
-    pub fn normalize(&mut self, f: &[f32; FEATURE_COUNT]) -> [f32; FEATURE_COUNT] {
-        let mut current = [0.0_f32; FEATURE_COUNT];
-        if !self.ema_initialized {
-            self.ema.copy_from_slice(&f[..BANDS]);
-            self.ema_initialized = true;
-        } else {
-            let alpha = if f[BANDS] > 0.25 {
-                EMA_ALPHA_ACTIVE
-            } else {
-                EMA_ALPHA_IDLE
-            };
-            for i in 0..BANDS {
-                let diff = f[i] - self.ema[i];
-                self.ema[i] += alpha * diff;
-                self.var[i] += alpha * (diff * diff - self.var[i]);
-                current[i] =
-                    ((f[i] - self.ema[i]) / (self.var[i] + 2e-3).sqrt()).clamp(-4.0, 4.0);
-            }
-        }
-        current[BANDS..].copy_from_slice(&f[BANDS..]);
-        current
-    }
-
-    /// Returns the strided lags `[t-6, t-4, t-2, t-1, t]` for a normalized `current` frame.
-    pub fn window<'a>(
-        &'a self,
-        current: &'a [f32; FEATURE_COUNT],
-    ) -> [&'a [f32; FEATURE_COUNT]; CONTEXT] {
-        [
-            &self.history[0],
-            &self.history[2],
-            &self.history[4],
-            &self.history[5],
-            current,
-        ]
-    }
-
-    /// Pushes a normalized `current` frame into the trailing causal history buffer.
-    pub fn commit(&mut self, current: [f32; FEATURE_COUNT]) {
-        self.history.copy_within(1.., 0);
-        self.history[MAX_LAG - 1] = current;
-    }
-
-    /// Encodes one raw feature row into its 150-element strided EMA-CMVN vector and advances state.
-    pub fn push(&mut self, f: &[f32; FEATURE_COUNT], out: &mut [f32; INPUT_COUNT]) {
-        let current = self.normalize(f);
-        for (slot, src) in out
-            .as_chunks_mut::<FEATURE_COUNT>()
-            .0
-            .iter_mut()
-            .zip(self.window(&current))
-        {
-            slot.copy_from_slice(src);
-        }
-        self.commit(current);
-    }
-}
-
-/// Five strided EMA-CMVN frames (150 inputs), 96 -> 48 ReLU MLP, 8 logits.
+/// 42-D spectral/cepstral input, 4 dilated causal TCN residual blocks, 9 logits, 20 ms lookahead.
 pub struct Micro {
-    weights: [f32; WEIGHT_COUNT],
-    context: CausalContext,
+    proj_w: Box<[f32; FEATURE_COUNT * TCN_CHANNELS]>,
+    proj_b: [f32; TCN_CHANNELS],
+    blocks: [TcnBlockWeights; TCN_BLOCKS],
+    head_w: Box<[f32; TCN_CHANNELS * OUTPUTS]>,
+    head_b: [f32; OUTPUTS],
+    lookahead: usize,
+    // Ring history for causal dilated convolutions: dilations 1, 2, 4, 8 -> sizes 2, 4, 8, 16.
+    hist_b0: [[f32; TCN_CHANNELS]; 2],
+    hist_b1: [[f32; TCN_CHANNELS]; 4],
+    hist_b2: [[f32; TCN_CHANNELS]; 8],
+    hist_b3: [[f32; TCN_CHANNELS]; 16],
+    hist_pos: [usize; TCN_BLOCKS],
+    scalar_ring: [[f32; SCALAR_COUNT]; MAX_LOOKAHEAD],
+    scalar_pos: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid PYK2 acoustic weights")]
+#[error("invalid PYK3 acoustic weights")]
 pub struct WeightError;
 
 impl Default for Micro {
@@ -411,81 +515,178 @@ impl Default for Micro {
     }
 }
 
+const PROJ_LEN: usize = FEATURE_COUNT * TCN_CHANNELS;
+const BLOCK_W_LEN: usize = TCN_KERNEL * TCN_CHANNELS * TCN_CHANNELS;
+const BLOCK_LEN: usize = BLOCK_W_LEN + TCN_CHANNELS;
+const HEAD_LEN: usize = TCN_CHANNELS * OUTPUTS;
+const PYK3_HEADER_BYTES: usize = 16;
+const PYK3_WEIGHT_COUNT: usize =
+    PROJ_LEN + TCN_CHANNELS + TCN_BLOCKS * BLOCK_LEN + HEAD_LEN + OUTPUTS;
+
 impl Micro {
-    /// Reads a PYK2 export with little-endian f32 column-broadcast dense matrices.
+    /// Reads a `PYK3` causal TCN export with little-endian `f32` channel-last weights.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
-        let mut expected_header = [0_u8; 8];
-        expected_header[0..2].copy_from_slice(&(INPUTS as u16).to_le_bytes());
-        expected_header[2..4].copy_from_slice(&(HIDDEN1 as u16).to_le_bytes());
-        expected_header[4..6].copy_from_slice(&(HIDDEN2 as u16).to_le_bytes());
-        expected_header[6..8].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
-        if bytes.len() != 12 + WEIGHT_COUNT * 4
-            || &bytes[..4] != b"PYK2"
-            || bytes[4..12] != expected_header
+        let mut expected = [0_u8; 10];
+        expected[0..2].copy_from_slice(&(FEATURE_COUNT as u16).to_le_bytes());
+        expected[2..4].copy_from_slice(&(TCN_CHANNELS as u16).to_le_bytes());
+        expected[4..6].copy_from_slice(&(TCN_BLOCKS as u16).to_le_bytes());
+        expected[6..8].copy_from_slice(&(TCN_KERNEL as u16).to_le_bytes());
+        expected[8..10].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
+
+        if bytes.len() != PYK3_HEADER_BYTES + PYK3_WEIGHT_COUNT * 4
+            || &bytes[..4] != b"PYK3"
+            || bytes[4..14] != expected
         {
             return Err(WeightError);
         }
-        let mut weights = [0.0; WEIGHT_COUNT];
-        for (value, &raw) in weights.iter_mut().zip(bytes[12..].as_chunks::<4>().0) {
-            *value = f32::from_le_bytes(raw);
+        let lookahead = usize::from(u16::from_le_bytes(bytes[14..16].try_into().unwrap()));
+        if lookahead > MAX_LOOKAHEAD {
+            return Err(WeightError);
+        }
+
+        let mut floats = Vec::with_capacity(PYK3_WEIGHT_COUNT);
+        for &raw in bytes[PYK3_HEADER_BYTES..].as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(raw);
             if !value.is_finite() || value.abs() > 1_000.0 {
                 return Err(WeightError);
             }
+            floats.push(value);
         }
+
+        let mut cursor = 0;
+        let take_vec = |src: &[f32], pos: &mut usize, len: usize| {
+            let slice = &src[*pos..*pos + len];
+            *pos += len;
+            slice.to_vec()
+        };
+        let proj_w: Box<[f32; PROJ_LEN]> = take_vec(&floats, &mut cursor, PROJ_LEN)
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| WeightError)?;
+        let proj_b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
+            .try_into()
+            .map_err(|_| WeightError)?;
+        cursor += TCN_CHANNELS;
+
+        let mut blocks = Vec::with_capacity(TCN_BLOCKS);
+        for _ in 0..TCN_BLOCKS {
+            let w: Box<[f32; BLOCK_W_LEN]> = take_vec(&floats, &mut cursor, BLOCK_W_LEN)
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| WeightError)?;
+            let b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
+                .try_into()
+                .map_err(|_| WeightError)?;
+            cursor += TCN_CHANNELS;
+            blocks.push(TcnBlockWeights { weight: w, bias: b });
+        }
+        let blocks: [TcnBlockWeights; TCN_BLOCKS] =
+            blocks.try_into().map_err(|_| WeightError)?;
+
+        let head_w: Box<[f32; HEAD_LEN]> = take_vec(&floats, &mut cursor, HEAD_LEN)
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| WeightError)?;
+        let head_b: [f32; OUTPUTS] = floats[cursor..cursor + OUTPUTS]
+            .try_into()
+            .map_err(|_| WeightError)?;
+
         Ok(Self {
-            weights,
-            context: CausalContext::default(),
+            proj_w,
+            proj_b,
+            blocks,
+            head_w,
+            head_b,
+            lookahead,
+            hist_b0: [[0.0; TCN_CHANNELS]; 2],
+            hist_b1: [[0.0; TCN_CHANNELS]; 4],
+            hist_b2: [[0.0; TCN_CHANNELS]; 8],
+            hist_b3: [[0.0; TCN_CHANNELS]; 16],
+            hist_pos: [0; TCN_BLOCKS],
+            scalar_ring: [[0.0; SCALAR_COUNT]; MAX_LOOKAHEAD],
+            scalar_pos: 0,
         })
     }
 }
 
-impl Frontend for Micro {
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        let current = self.context.normalize(f);
+fn eval_tcn_block<const RING: usize>(
+    x: &mut [f32; TCN_CHANNELS],
+    weights: &TcnBlockWeights,
+    ring: &mut [[f32; TCN_CHANNELS]; RING],
+    pos: &mut usize,
+) {
+    let cur = *x;
+    let d = RING / 2;
+    let older = &ring[*pos];
+    let mid = &ring[(*pos + d) % RING];
 
-        let (w1, tail) = self.weights.split_at(INPUTS * HIDDEN1);
-        let (b1, tail) = tail.split_at(HIDDEN1);
-        let (w2, tail) = tail.split_at(HIDDEN1 * HIDDEN2);
-        let (b2, tail) = tail.split_at(HIDDEN2);
-        let (w3, b3) = tail.split_at(HIDDEN2 * OUTPUTS);
+    let mut out = weights.bias;
+    let tap0 = &weights.weight[..TCN_CHANNELS * TCN_CHANNELS];
+    let tap1 = &weights.weight[TCN_CHANNELS * TCN_CHANNELS..2 * TCN_CHANNELS * TCN_CHANNELS];
+    let tap2 = &weights.weight[2 * TCN_CHANNELS * TCN_CHANNELS..];
 
-        let mut h1 = [0.0_f32; HIDDEN1];
-        h1.copy_from_slice(b1);
-        for (frame_idx, frame) in self.context.window(&current).into_iter().enumerate() {
-            let block = &w1[frame_idx * FEATURE_COUNT * HIDDEN1..];
-            for (k, &x) in frame.iter().enumerate() {
-                if x != 0.0 {
-                    let row = &block[k * HIDDEN1..(k + 1) * HIDDEN1];
-                    for (acc, &w) in h1.iter_mut().zip(row) {
-                        *acc += x * w;
-                    }
-                }
-            }
-        }
-
-        let mut h2 = [0.0_f32; HIDDEN2];
-        h2.copy_from_slice(b2);
-        for (i, &val) in h1.iter().enumerate() {
-            if val > 0.0 {
-                let row = &w2[i * HIDDEN2..(i + 1) * HIDDEN2];
-                for (acc, &w) in h2.iter_mut().zip(row) {
+    for (tap_src, tap_w) in [(older, tap0), (mid, tap1), (&cur, tap2)] {
+        for (i, &val) in tap_src.iter().enumerate() {
+            if val != 0.0 {
+                let row = &tap_w[i * TCN_CHANNELS..(i + 1) * TCN_CHANNELS];
+                for (acc, &w) in out.iter_mut().zip(row) {
                     *acc += val * w;
                 }
             }
         }
+    }
 
-        let mut logits = [0.0_f32; OUTPUTS];
-        logits.copy_from_slice(b3);
-        for (i, &val) in h2.iter().enumerate() {
-            if val > 0.0 {
-                let row = &w3[i * OUTPUTS..(i + 1) * OUTPUTS];
+    ring[*pos] = cur;
+    *pos = (*pos + 1) % RING;
+
+    for (dst, &val) in x.iter_mut().zip(&out) {
+        *dst += silu(val);
+    }
+}
+
+impl Frontend for Micro {
+    fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+        let mut h = self.proj_b;
+        for (i, &val) in f.iter().enumerate() {
+            if val != 0.0 {
+                let row = &self.proj_w[i * TCN_CHANNELS..(i + 1) * TCN_CHANNELS];
+                for (acc, &w) in h.iter_mut().zip(row) {
+                    *acc += val * w;
+                }
+            }
+        }
+        for v in &mut h {
+            *v = silu(*v);
+        }
+
+        eval_tcn_block(&mut h, &self.blocks[0], &mut self.hist_b0, &mut self.hist_pos[0]);
+        eval_tcn_block(&mut h, &self.blocks[1], &mut self.hist_b1, &mut self.hist_pos[1]);
+        eval_tcn_block(&mut h, &self.blocks[2], &mut self.hist_b2, &mut self.hist_pos[2]);
+        eval_tcn_block(&mut h, &self.blocks[3], &mut self.hist_b3, &mut self.hist_pos[3]);
+
+        let mut logits = self.head_b;
+        for (i, &val) in h.iter().enumerate() {
+            if val != 0.0 {
+                let row = &self.head_w[i * OUTPUTS..(i + 1) * OUTPUTS];
                 for (acc, &w) in logits.iter_mut().zip(row) {
                     *acc += val * w;
                 }
             }
         }
 
-        self.context.commit(current);
+        let incoming: [f32; SCALAR_COUNT] = f[BANDS + CEPSTRAL_DIMS..].try_into().unwrap();
+        let aligned_scalars = if self.lookahead == 0 {
+            incoming
+        } else {
+            let old = self.scalar_ring[self.scalar_pos];
+            self.scalar_ring[self.scalar_pos] = incoming;
+            self.scalar_pos = (self.scalar_pos + 1) % self.lookahead;
+            old
+        };
 
         let peak = logits[..5]
             .iter()
@@ -494,7 +695,7 @@ impl Frontend for Micro {
         let scores: [f32; 5] = std::array::from_fn(|i| (logits[i] - peak).exp());
         let total = scores.iter().sum::<f32>();
         let learned = std::array::from_fn(|i| 1.0 / (1.0 + (-logits[i + 5]).exp()));
-        controls(f, scores.map(|v| v / total), Some(learned))
+        controls(&aligned_scalars, scores.map(|v| v / total), Some(learned))
     }
 }
 
@@ -517,26 +718,33 @@ fn autocorr_sq(centered: &[f32; WINDOW], a: f32, lag: usize) -> f32 {
 }
 
 fn controls(
-    f: &[f32; FEATURE_COUNT],
+    scalars: &[f32; SCALAR_COUNT],
     vowels: [f32; 5],
-    learned: Option<[f32; 3]>,
+    learned: Option<[f32; 4]>,
 ) -> AcousticFrame {
-    let [level, crossings, periodicity, delta, high, drop] = f[BANDS..].try_into().unwrap();
-    let activity = ((level - 0.16) * 2.3_f32).clamp(0.0, 1.0);
-    let voice = activity * (0.35 + 0.65 * periodicity);
-    let closure = (3.4_f32 * drop + 2.0 * (-delta).max(0.0) - 0.25).clamp(0.0, 1.0);
-    let accent = (activity * (0.45 * periodicity + 1.6 * delta.max(0.0))).clamp(0.0, 1.0);
-    let breath = ((crossings + high * 3.0) * (1.0 - periodicity) * 1.8).clamp(0.0, 1.0)
+    let [level, crossings, periodicity, delta, high, drop] = *scalars;
+    let activity = ((level - 0.14) * 2.4_f32).clamp(0.0, 1.0);
+    let heur_voice = activity * (0.35 + 0.65 * periodicity);
+    let heur_closure = (3.4_f32 * drop + 2.0 * (-delta).max(0.0) - 0.25).clamp(0.0, 1.0);
+    let heur_accent = (activity * (0.45 * periodicity + 1.6 * delta.max(0.0))).clamp(0.0, 1.0);
+    let heur_breath = ((crossings + high * 3.0) * (1.0 - periodicity) * 1.8).clamp(0.0, 1.0)
         * activity
         * (1.0 - 0.65 * activity);
-    let [closure, accent, breath] = learned.map_or([closure, accent, breath], |estimate| {
-        [
-            (0.55 * closure + 0.45 * estimate[0] * (activity + drop)).min(1.0),
-            0.35 * accent + 0.65 * estimate[1] * activity,
-            0.35 * breath + 0.65 * estimate[2] * activity * (1.0 - periodicity),
-        ]
-    });
-    let vowel_gain = voice * (0.25 + 0.75 * periodicity) * (1.0 - 0.8 * closure);
+
+    let (voice, closure, accent, breath) = match learned {
+        Some([est_closure, est_voice, est_accent, est_breath]) => (
+            (est_voice * (0.20 + 0.80 * activity.sqrt())).clamp(0.0, 1.0),
+            ((0.85 * est_closure + 0.15 * heur_closure) * (activity + drop).min(1.0))
+                .clamp(0.0, 1.0),
+            (0.25 * heur_accent + 0.75 * est_accent * activity).clamp(0.0, 1.0),
+            (0.25 * heur_breath + 0.75 * est_breath * activity * (1.0 - 0.6 * periodicity))
+                .clamp(0.0, 1.0),
+        ),
+        None => (heur_voice, heur_closure, heur_accent, heur_breath),
+    };
+
+    let vowel_gain =
+        (0.35 * voice + 0.65 * voice * periodicity.sqrt()).clamp(0.0, 1.0) * (1.0 - 0.8 * closure);
     AcousticFrame {
         vowels: vowels.map(|v| v * vowel_gain),
         voice,

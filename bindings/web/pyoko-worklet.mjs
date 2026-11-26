@@ -25,6 +25,7 @@ class PyokoProcessor extends AudioWorkletProcessor {
         this.api.pyoko_emotion(this.handle, data.warmth, data.tension, data.surprise);
       }
       if (data.kind === "dispose") {
+        this.api.pyoko_worklet_flush(this.handle);
         this.api.pyoko_destroy(this.handle);
         this.handle = 0;
       }

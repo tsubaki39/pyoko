@@ -20,7 +20,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             persona: Persona::Balanced,
-            lookahead_ticks: 3,
+            lookahead_ticks: 1,
             tail_ticks: 18,
         }
     }
@@ -183,6 +183,7 @@ pub fn compile<F: Frontend>(
         acoustic.push(&zeros[..take], |f| measured.push(f));
         padding -= take;
     }
+    acoustic.flush(|f| measured.push(f));
     debug_assert_eq!(measured.len(), count);
     let mut performance = Performance::new(options.persona);
     let mut frames = Vec::with_capacity(count + 1);

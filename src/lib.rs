@@ -51,4 +51,11 @@ impl<F: Frontend> Engine<F> {
         self.acoustic
             .push(pcm, |acoustic| emit(performance.step(acoustic)));
     }
+
+    /// Flushes any pending lookahead ticks at the end of an audio stream.
+    pub fn flush(&mut self, mut emit: impl FnMut(Frame)) {
+        let performance = &mut self.performance;
+        self.acoustic
+            .flush(|acoustic| emit(performance.step(acoustic)));
+    }
 }

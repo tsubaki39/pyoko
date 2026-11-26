@@ -8,17 +8,15 @@ pub use wasm::*;
 
 use pyoko::{
     DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Persona,
-    frontend::{FEATURE_COUNT, INPUT_COUNT},
+    frontend::FEATURE_COUNT,
     profile::{Profile, TrackMask},
 };
 
 pub use pyoko::rig::PARAMETER_COUNT as PYOKO_PARAMETER_COUNT;
-pub const PYOKO_FEATURE_COUNT: usize = 30;
-pub const PYOKO_INPUT_COUNT: usize = 150;
+pub const PYOKO_FEATURE_COUNT: usize = 42;
 
 const _: () = {
     assert!(PYOKO_FEATURE_COUNT == FEATURE_COUNT);
-    assert!(PYOKO_INPUT_COUNT == INPUT_COUNT);
 };
 
 #[repr(C)]
@@ -92,7 +90,7 @@ pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) ->
 }
 
 /// # Safety
-/// For nonzero len, weights must point to len readable bytes of a PYK2 model.
+/// For nonzero len, weights must point to len readable bytes of a PYK3 model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_create_with_weights(
     sample_rate: u32,
@@ -145,6 +143,25 @@ pub unsafe extern "C" fn pyoko_push(
     }
     let pcm = unsafe { std::slice::from_raw_parts(data, len) };
     handle.engine.push(pcm, |frame| {
+        if let Some(emit) = emit {
+            unsafe { emit(user, &frame.into()) };
+        }
+    });
+    0
+}
+
+/// # Safety
+/// The handle must be valid and exclusively accessible. Callback safety follows `pyoko_push`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_flush(
+    handle: *mut Pyoko,
+    emit: PyokoEmit,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    handle.engine.flush(|frame| {
         if let Some(emit) = emit {
             unsafe { emit(user, &frame.into()) };
         }
@@ -323,7 +340,7 @@ pub unsafe extern "C" fn pyoko_profile_apply(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use pyoko::{PcmAnalyzer, frontend::CausalContext};
+use pyoko::PcmAnalyzer;
 
 /// # Safety
 /// `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
@@ -375,38 +392,6 @@ pub unsafe extern "C" fn pyoko_extract_features(
 }
 
 /// # Safety
-/// `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_inputs`
-/// to `out_len >= rows * PYOKO_INPUT_COUNT` writable floats without aliasing.
-#[cfg(not(target_arch = "wasm32"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_ema_strided(
-    features: *const f32,
-    rows: usize,
-    out_inputs: *mut f32,
-    out_len: usize,
-) -> i32 {
-    if rows == 0 {
-        return 0;
-    }
-    if rows > isize::MAX as usize / (INPUT_COUNT * size_of::<f32>())
-        || out_len < rows * INPUT_COUNT
-        || features.is_null()
-        || out_inputs.is_null()
-    {
-        return -1;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(features, rows * FEATURE_COUNT) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out_inputs, rows * INPUT_COUNT) };
-    let (in_rows, _) = raw.as_chunks::<FEATURE_COUNT>();
-    let (out_rows, _) = out.as_chunks_mut::<INPUT_COUNT>();
-    let mut context = CausalContext::default();
-    for (src, dst) in in_rows.iter().zip(out_rows.iter_mut()) {
-        context.push(src, dst);
-    }
-    0
-}
-
-/// # Safety
 /// `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_classes`
 /// to `rows` writable bytes without aliasing.
 #[cfg(not(target_arch = "wasm32"))]
@@ -444,7 +429,8 @@ mod tests {
         assert!(pyoko_create(16_000, 0, 9).is_null());
         assert!(pyoko_create(4_000, 1, 0).is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK2".as_ptr(), 4, 0) }.is_null());
+        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK3".as_ptr(), 4, 0) }.is_null());
+        assert_eq!(unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) }, -1);
 
         let handle = pyoko_create(16_000, 1, 0);
         assert!(!handle.is_null());
@@ -472,6 +458,7 @@ mod tests {
                 ),
                 0
             );
+            assert_eq!(pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()), 0);
             assert_eq!(ticks, 2);
 
             let mut sampled = PyokoFrame::default();
@@ -487,7 +474,18 @@ mod tests {
         let bytes = include_bytes!("../../../assets/acoustic.pyk");
         let handle = unsafe { pyoko_create_with_weights(16_000, bytes.as_ptr(), bytes.len(), 1) };
         assert!(!handle.is_null());
-        unsafe { pyoko_destroy(handle) };
+        unsafe {
+            let pcm = [0.15_f32; 480];
+            let mut ticks = 0_usize;
+            unsafe extern "C" fn on_frame(user: *mut std::ffi::c_void, _: *const PyokoFrame) {
+                unsafe { *(user as *mut usize) += 1 };
+            }
+            assert_eq!(pyoko_push(handle, pcm.as_ptr(), pcm.len(), Some(on_frame), (&raw mut ticks).cast()), 0);
+            assert_eq!(ticks, 1);
+            assert_eq!(pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()), 0);
+            assert_eq!(ticks, 3);
+            pyoko_destroy(handle);
+        }
 
         let profile = pyoko_profile_create(1);
         assert!(!profile.is_null());
@@ -527,6 +525,8 @@ mod tests {
             pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 10)
         };
         assert_eq!(rows, 10);
+        assert!(features.iter().all(|v| v.is_finite()));
+        assert!(features[..24].iter().all(|&v| v.abs() <= 4.0));
         assert_eq!(
             unsafe { pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 2) },
             -1
@@ -535,16 +535,6 @@ mod tests {
             unsafe { pyoko_extract_features(4_000, std::ptr::null(), 0, std::ptr::null_mut(), 0) },
             -1
         );
-
-        let mut strided = vec![0.0_f32; 10 * PYOKO_INPUT_COUNT];
-        assert_eq!(
-            unsafe {
-                pyoko_ema_strided(features.as_ptr(), 10, strided.as_mut_ptr(), strided.len())
-            },
-            0
-        );
-        // Frame 0 normalized bands are all zero; latest slot matches tail features.
-        assert!(strided[..24].iter().all(|&v| v == 0.0));
 
         let mut classes = vec![0_u8; 10];
         assert_eq!(
