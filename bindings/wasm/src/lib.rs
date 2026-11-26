@@ -4,8 +4,7 @@ use std::alloc::{Layout, alloc, dealloc};
 
 use pyoko_core::{
     AcousticFrame, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Persona,
-    frontend::FEATURE_COUNT,
-    rig::PARAMETER_COUNT,
+    frontend::FEATURE_COUNT, rig::PARAMETER_COUNT,
 };
 
 pub const WORKLET_CAPACITY: usize = 4096;
@@ -209,9 +208,7 @@ pub unsafe extern "C" fn engine_push(handle: *mut WasmEngine, len: usize) -> i32
         return 0;
     }
     let mut updated = false;
-    handle
-        .engine
-        .push(&handle.pcm[..len], |_| updated = true);
+    handle.engine.push(&handle.pcm[..len], |_| updated = true);
     if updated {
         handle.sync_out();
         1
@@ -261,9 +258,14 @@ pub unsafe extern "C" fn engine_push_batch(
     }
     let pcm = &handle.pcm[..len];
     let written = unsafe {
-        collect_batch(&mut handle.engine, out_frames, max_frames, |engine, mut emit| {
-            engine.push(pcm, &mut emit);
-        })
+        collect_batch(
+            &mut handle.engine,
+            out_frames,
+            max_frames,
+            |engine, mut emit| {
+                engine.push(pcm, &mut emit);
+            },
+        )
     };
     handle.sync_out();
     written
@@ -283,9 +285,14 @@ pub unsafe extern "C" fn engine_flush_batch(
         return -1;
     };
     let written = unsafe {
-        collect_batch(&mut handle.engine, out_frames, max_frames, |engine, mut emit| {
-            engine.flush(&mut emit);
-        })
+        collect_batch(
+            &mut handle.engine,
+            out_frames,
+            max_frames,
+            |engine, mut emit| {
+                engine.flush(&mut emit);
+            },
+        )
     };
     handle.sync_out();
     written

@@ -38,17 +38,17 @@ fn main() -> Result<(), SampleRateError> {
 
 ### 绑定
 
-| 宿主 | 入口 |
-| --- | --- |
-| Rust | `pyoko::Engine`、`Performance`、`Profile` |
-| Bevy 0.20 | `bevy_pyoko::connect(engine, capacity)` 返回音频线程的 `AudioInput` 与 ECS 资源 `PerformanceFrames`。插入资源并添加 `PyokoPlugin`，在 `PreUpdate` 后读取。队列满时 `push` 返回丢弃数。 |
-| C ABI | `cargo build -p pyoko-c --release`，包含 [pyoko.h](bindings/c/pyoko.h)。调用者管理句柄生命周期和跨线程传输。支持每 tick 回调、`pyoko_flush` 尾部刷新、帧插值、自定义 `PYKO` 权重加载与 JSON Profile。 |
-| WASM | 运行 `rustup target add wasm32-unknown-unknown` 和 `npm --prefix bindings/web run build:wasm`（可选 `build:wasm:slim` 构建无内置权重瘦身版，或附加 `RUSTFLAGS="-C target-feature=+simd128"` / `wasm-opt -Oz`），将 [bindings/web](bindings/web)（含同目录生成的 `pyoko.wasm`）直接作为 `pyoko` 包部署。 |
+| 宿主      | 入口                                                                                                                                                                                                                                                |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust      | `pyoko::Engine`、`Performance`、`Profile`                                                                                                                                                                                                           |
+| Bevy 0.20 | `bevy_pyoko::connect(engine, capacity)` 返回音频线程的 `AudioInput` 与 ECS 资源 `PerformanceFrames`。插入资源并添加 `PyokoPlugin`，在 `PreUpdate` 后读取。队列满时 `push` 返回丢弃数。                                                              |
+| C ABI     | `cargo build -p pyoko-c --release`，包含 [pyoko.h](bindings/c/pyoko.h)。调用者管理句柄生命周期和跨线程传输。支持每 tick 回调、`pyoko_flush` 尾部刷新、帧插值、自定义 `PYKO` 权重加载与 JSON Profile。                                               |
+| WASM      | 运行 `just setup && just build-wasm`（可选 `just build-wasm-slim` 构建无内置权重瘦身版，或附加 `RUSTFLAGS="-C target-feature=+simd128"` / `wasm-opt -Oz`），将 [bindings/web](bindings/web)（含同目录生成的 `pyoko.wasm`）直接作为 `pyoko` 包部署。 |
 
-C ABI 声明修改后，从仓库根目录重新生成头文件。加上 `--verify` 可检查仓库中的版本。
+C ABI 声明修改后，从仓库根目录重新生成头文件（`just cbindgen`）。加上 `--verify` 可检查仓库中的版本（已包含在 `just check` 中）。
 
 ```sh
-cargo install --locked cbindgen --version 0.29.4
+cargo install cbindgen
 cbindgen --config bindings/c/cbindgen.toml --crate pyoko-c --output bindings/c/pyoko.h
 ```
 
@@ -86,8 +86,8 @@ Windows 使用 `target/release/pyoko.exe`。输入为 PCM 或 IEEE float WAV，�
 ```json
 {
   "transcript": "あ",
-  "cues": [{"start": 0.12, "end": 0.45, "text": "あ", "viseme": "a"}],
-  "events": [{"at": 0.0, "event": "speak"}, {"at": 0.48, "event": "interrupt"}]
+  "cues": [{ "start": 0.12, "end": 0.45, "text": "あ", "viseme": "a" }],
+  "events": [{ "at": 0.0, "event": "speak" }, { "at": 0.48, "event": "interrupt" }]
 }
 ```
 
@@ -95,20 +95,22 @@ Windows 使用 `target/release/pyoko.exe`。输入为 PCM 或 IEEE float WAV，�
 
 ## 训练、发布和验证
 
+仓库提供根目录 `justfile`（通过 `just --list` 查看全部分组命令）：
+
 ```sh
-uv sync --locked
-uv run --locked training/hub.py fetch
-cargo build -p pyoko-c --release
-uv run --locked training/train.py
+just setup
+just fetch
+just build-c
+just train
 uv run --locked hf auth login
-uv run --locked training/hub.py publish YOUR_NAMESPACE/pyoko-acoustic training/runs/acoustic --create-private
-cargo test --workspace --all-features
-cargo run --release --example benchmark
+just publish YOUR_NAMESPACE/pyoko-acoustic training/runs/acoustic --create-private
+just check
+just bench
 ```
 
-构建 WASM 后，可运行 `node --test bindings/web/profile.test.mjs` 验证浏览器侧 `pyoko.wasm` 接口。
+`just check` 会串联格式检查（`just fmt-check`）、静态检查（Clippy / `cbindgen --verify` / `cargo doc` / `ruff check` / `deno check`）与全量测试（Rust Workspace、独立 `bindings/wasm` 与 Deno 驱动的 Web SDK 测试）。
 
-仓库用 uv 管理 Python 3.14 和锁文件（[pyproject.toml](pyproject.toml) 默认涵盖训练、对齐与 Hugging Face CLI 全部依赖）。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
+仓库用 uv 管理 Python 3.14 和锁文件（[pyproject.toml](pyproject.toml) 默认涵盖训练、对齐、Hugging Face CLI 与 Ruff 开发工具）。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
 
 训练使用 Hugging Face CLI 下载固定修订的多说话人与角色配音语料：普通话金标区间语料 [THCHS-30](https://www.openslr.org/18)（`Apache-2.0`）、角色情感配音语料 [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS)（`Apache-2.0`）与 30 分片大规模多说话人普通话语料 [Common Voice 17.0 ZH](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped)（`CC0-1.0`），日语多说话人朗读语料 [Common Voice 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0)（`CC0-1.0`）、24 分片说话人隔离 [Common Voice 17.0 JA](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-ja-client_id-grouped)（`CC0-1.0`）与 15 分片二次元角色语料 [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA)（`CC-BY-4.0`），英语多口音朗读、众包及角色配音语料 [LibriSpeech ASR](https://huggingface.co/datasets/openslr/librispeech_asr)（`CC-BY-4.0`）、66 分片说话人隔离 [Common Voice 1.0 EN](https://huggingface.co/datasets/masuidrive/cv-corpus-1.0-en-client_id-grouped)（`CC0-1.0`）、109 说话人 [VCTK 16kHz](https://huggingface.co/datasets/saeedzou/vctk-16khz)（`CC-BY-4.0`）与二次元/奇幻角色配音 [LAION Character Voices](https://huggingface.co/datasets/laion/character-voices)（`CC-BY-4.0`），以及仅用于零训练 CTC 跨域保留盲测的 [FLEURS](https://huggingface.co/datasets/google/fleurs) validation 分片（`CC-BY-4.0`，含 `ja_jp` / `en_us`），配套 `Apache-2.0` 对齐模型（[日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2)、[英语 HuBERT ARPAbet 音素模型](https://huggingface.co/Peacockery/hubert-base-phoneme-en)、[eSpeak IPA 音素模型](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft)）、[cmudict-espeak-ipa](https://huggingface.co/datasets/acojaco/cmudict-espeak-ipa)（`BSD-2-Clause`）与中文 `g2pW`。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择，默认启用 `bfloat16` 混合精度与异步双缓冲预取）结合 `torchaudio` 音素强制对齐与境界校正、教师帧级软概率蒸馏、闭唇校准加权 BCE 损失、尾段 20 轮 Model EMA、零相训练期高通/带通鲁棒增强以及在线 VTLP（±5.5% 梅尔频弯）/ SpecAugment 时频遮蔽 / 麦端低频衰减 / 频响噪声增强训练 70 维对数梅尔+倒谱+差分因果 SwiGLU-TCN，并按固定 `PYKO` 格式（v1 版本化头部 + 对称分组 `int8`，`group = 32`, `f16` 缩放因子，`160` 通道 5 层 + LayerNorm，`9` 维输出含耳语感知 `voice` 与 `30 ms` 声学前瞻）导出。训练特征提取与 `Dsp` 基线通过 `pyoko-c` C ABI 由同一份 Rust 代码提供。`training/runs/acoustic` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) · [Common Voice 17.0 ZH](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped) · [Common Voice 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0) · [Common Voice 17.0 JA](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-ja-client_id-grouped) · [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA) · [LibriSpeech ASR](https://huggingface.co/datasets/openslr/librispeech_asr) · [Common Voice 1.0 EN](https://huggingface.co/datasets/masuidrive/cv-corpus-1.0-en-client_id-grouped) · [VCTK 16kHz](https://huggingface.co/datasets/saeedzou/vctk-16khz) · [LAION Character Voices](https://huggingface.co/datasets/laion/character-voices) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [英语 HuBERT ARPAbet 音素模型](https://huggingface.co/Peacockery/hubert-base-phoneme-en) · [eSpeak IPA 音素模型](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft) · [cmudict-espeak-ipa](https://huggingface.co/datasets/acojaco/cmudict-espeak-ipa)
 

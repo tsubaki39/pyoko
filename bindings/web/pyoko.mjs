@@ -1,4 +1,6 @@
 import {
+  clampUnit,
+  createFrameView,
   Dialogue,
   DialogueEvent,
   DialogueNames,
@@ -7,23 +9,17 @@ import {
   MouthNames,
   Parameters,
   Persona,
-  Tracks,
-  WORKLET_LAYOUT,
-  clampUnit,
-  createFrameView,
   resolveEnum,
   resolveTracks,
+  Tracks,
+  WORKLET_LAYOUT,
   writeFrameWordSlice,
   writePairToFrame,
 } from "./protocol.mjs";
-import {
-  LIVE2D_PROFILE,
-  ProfileRetargeter,
-  VRM_PROFILE,
-  createRetargeter,
-} from "./retargeter.mjs";
+import { createRetargeter, LIVE2D_PROFILE, ProfileRetargeter, VRM_PROFILE } from "./retargeter.mjs";
 
 export {
+  createRetargeter,
   Dialogue,
   DialogueEvent,
   DialogueNames,
@@ -36,7 +32,6 @@ export {
   ProfileRetargeter,
   Tracks,
   VRM_PROFILE,
-  createRetargeter,
 };
 
 const {
@@ -129,10 +124,11 @@ function awaitWorkletReady(node) {
       () => finish(reject, new Error("Timed out waiting for Pyoko AudioWorklet initialization")),
       2000,
     );
-    node.onprocessorerror = (ev) => finish(
-      reject,
-      new Error(ev?.message ?? "Pyoko AudioWorklet processor initialization failed"),
-    );
+    node.onprocessorerror = (ev) =>
+      finish(
+        reject,
+        new Error(ev?.message ?? "Pyoko AudioWorklet processor initialization failed"),
+      );
     node.port.onmessage = ({ data }) => {
       if (data?.kind === "ready") finish(resolve);
       else if (data?.kind === "error") {
@@ -186,7 +182,8 @@ export class PyokoEngine extends EventTarget {
         this.#portOriginHigh = data.words[PAIR_WORDS + 1];
         this.#portStarted = true;
       } else if (data.kind === "state") {
-        const { tick, mouth, eyesClosed, dialogue, mouthChanged, eyesChanged, dialogueChanged } = data;
+        const { tick, mouth, eyesClosed, dialogue, mouthChanged, eyesChanged, dialogueChanged } =
+          data;
         if (mouthChanged) {
           this.dispatchEvent(new CustomEvent("mouthchange", {
             detail: { tick, mouth, mouthName: MouthNames[mouth] ?? "closed" },
@@ -525,8 +522,13 @@ export class OfflineAnalyzer {
   analyze(pcmOrAudioBuffer) {
     this.#ensureActive();
     let mono;
-    if (pcmOrAudioBuffer instanceof Float32Array || Array.isArray(pcmOrAudioBuffer) || ArrayBuffer.isView(pcmOrAudioBuffer)) {
-      mono = pcmOrAudioBuffer instanceof Float32Array ? pcmOrAudioBuffer : new Float32Array(pcmOrAudioBuffer);
+    if (
+      pcmOrAudioBuffer instanceof Float32Array || Array.isArray(pcmOrAudioBuffer)
+      || ArrayBuffer.isView(pcmOrAudioBuffer)
+    ) {
+      mono = pcmOrAudioBuffer instanceof Float32Array
+        ? pcmOrAudioBuffer
+        : new Float32Array(pcmOrAudioBuffer);
     } else if (
       pcmOrAudioBuffer
       && typeof pcmOrAudioBuffer.numberOfChannels === "number"

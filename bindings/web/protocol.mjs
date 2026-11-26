@@ -1,6 +1,19 @@
 export const Parameters = Object.freeze([
-  "jaw_open", "lip_seal", "a", "i", "u", "e", "o", "smile", "brow_raise", "brow_furrow",
-  "blink", "breath", "head_pitch", "head_yaw", "eye_wide",
+  "jaw_open",
+  "lip_seal",
+  "a",
+  "i",
+  "u",
+  "e",
+  "o",
+  "smile",
+  "brow_raise",
+  "brow_furrow",
+  "blink",
+  "breath",
+  "head_pitch",
+  "head_yaw",
+  "eye_wide",
 ]);
 
 export const PARAMETER_INDEX = Object.freeze(
@@ -25,17 +38,35 @@ export const DialogueEvent = Object.freeze({
 });
 
 export const MouthNames = Object.freeze([
-  "closed", "neutralOpen", "a", "i", "u", "e", "o",
+  "closed",
+  "neutralOpen",
+  "a",
+  "i",
+  "u",
+  "e",
+  "o",
 ]);
 export const Mouth = Object.freeze({
-  closed: 0, neutralOpen: 1, a: 2, i: 3, u: 4, e: 5, o: 6,
+  closed: 0,
+  neutralOpen: 1,
+  a: 2,
+  i: 3,
+  u: 4,
+  e: 5,
+  o: 6,
 });
 
 export const DialogueNames = Object.freeze([
-  "listening", "thinking", "speaking", "recovering",
+  "listening",
+  "thinking",
+  "speaking",
+  "recovering",
 ]);
 export const Dialogue = Object.freeze({
-  listening: 0, thinking: 1, speaking: 2, recovering: 3,
+  listening: 0,
+  thinking: 1,
+  speaking: 2,
+  recovering: 3,
 });
 
 export const Tracks = Object.freeze({ mouth: 1, face: 2, body: 4, all: 7 });
@@ -60,7 +91,9 @@ export const WORKLET_LAYOUT = Object.freeze({
 });
 
 export function resolveEnum(value, table, label) {
-  if (typeof value === "number" && Number.isInteger(value) && Object.values(table).includes(value)) {
+  if (
+    typeof value === "number" && Number.isInteger(value) && Object.values(table).includes(value)
+  ) {
     return value;
   }
   if (typeof value === "string" && value in table) {
@@ -133,10 +166,13 @@ export function writePairToFrame(pair, valuesView, audioRelativeSeconds, frame) 
   const time = audioRelativeSeconds * 100;
   const mix = first === last || audioRelativeSeconds >= last * 0.01
     ? 1
-    : Number.isFinite(time) ? Math.max(0, Math.min(1, (time - first) / (last - first))) : 0;
+    : Number.isFinite(time)
+    ? Math.max(0, Math.min(1, (time - first) / (last - first)))
+    : 0;
   for (let i = 0; i < Parameters.length; i++) {
     const index = VALUES_WORD + i;
-    frame.values[i] = valuesView[index] + (valuesView[FRAME_WORDS + index] - valuesView[index]) * mix;
+    frame.values[i] = valuesView[index]
+      + (valuesView[FRAME_WORDS + index] - valuesView[index]) * mix;
   }
   const offset = mix === 1 ? FRAME_WORDS : 0;
   frame.tick = offset ? last : first;

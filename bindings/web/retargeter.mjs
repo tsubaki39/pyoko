@@ -1,10 +1,4 @@
-import {
-  PARAMETER_INDEX,
-  PARAMETER_MINS,
-  Parameters,
-  Tracks,
-  resolveTracks,
-} from "./protocol.mjs";
+import { PARAMETER_INDEX, PARAMETER_MINS, Parameters, resolveTracks, Tracks } from "./protocol.mjs";
 
 const MAPPING_KEYS = new Set(["id", "track", "terms", "offset", "min", "max"]);
 const TERM_KEYS = new Set(["source", "scale"]);
@@ -14,7 +8,14 @@ const SPEC_KEYS = new Set(["mappings", "couplings", "sum_limits"]);
 
 export const LIVE2D_PROFILE = Object.freeze({
   mappings: [
-    { id: "ParamMouthOpenY", track: "mouth", terms: [{ source: "jaw_open", scale: 1 }], offset: 0, min: 0, max: 1 },
+    {
+      id: "ParamMouthOpenY",
+      track: "mouth",
+      terms: [{ source: "jaw_open", scale: 1 }],
+      offset: 0,
+      min: 0,
+      max: 1,
+    },
     {
       id: "ParamMouthForm",
       track: "mouth",
@@ -29,13 +30,62 @@ export const LIVE2D_PROFILE = Object.freeze({
       min: -1,
       max: 1,
     },
-    { id: "ParamEyeLOpen", track: "face", terms: [{ source: "blink", scale: -1 }, { source: "eye_wide", scale: 0.12 }], offset: 1, min: 0, max: 1 },
-    { id: "ParamEyeROpen", track: "face", terms: [{ source: "blink", scale: -1 }, { source: "eye_wide", scale: 0.12 }], offset: 1, min: 0, max: 1 },
-    { id: "ParamBrowLY", track: "face", terms: [{ source: "brow_raise", scale: 1 }, { source: "brow_furrow", scale: -0.65 }], offset: 0, min: -1, max: 1 },
-    { id: "ParamBrowRY", track: "face", terms: [{ source: "brow_raise", scale: 1 }, { source: "brow_furrow", scale: -0.65 }], offset: 0, min: -1, max: 1 },
-    { id: "ParamAngleY", track: "body", terms: [{ source: "head_pitch", scale: 30 }], offset: 0, min: -30, max: 30 },
-    { id: "ParamAngleX", track: "body", terms: [{ source: "head_yaw", scale: 30 }], offset: 0, min: -30, max: 30 },
-    { id: "ParamBreath", track: "body", terms: [{ source: "breath", scale: 1 }], offset: 0, min: 0, max: 1 },
+    {
+      id: "ParamEyeLOpen",
+      track: "face",
+      terms: [{ source: "blink", scale: -1 }, { source: "eye_wide", scale: 0.12 }],
+      offset: 1,
+      min: 0,
+      max: 1,
+    },
+    {
+      id: "ParamEyeROpen",
+      track: "face",
+      terms: [{ source: "blink", scale: -1 }, { source: "eye_wide", scale: 0.12 }],
+      offset: 1,
+      min: 0,
+      max: 1,
+    },
+    {
+      id: "ParamBrowLY",
+      track: "face",
+      terms: [{ source: "brow_raise", scale: 1 }, { source: "brow_furrow", scale: -0.65 }],
+      offset: 0,
+      min: -1,
+      max: 1,
+    },
+    {
+      id: "ParamBrowRY",
+      track: "face",
+      terms: [{ source: "brow_raise", scale: 1 }, { source: "brow_furrow", scale: -0.65 }],
+      offset: 0,
+      min: -1,
+      max: 1,
+    },
+    {
+      id: "ParamAngleY",
+      track: "body",
+      terms: [{ source: "head_pitch", scale: 30 }],
+      offset: 0,
+      min: -30,
+      max: 30,
+    },
+    {
+      id: "ParamAngleX",
+      track: "body",
+      terms: [{ source: "head_yaw", scale: 30 }],
+      offset: 0,
+      min: -30,
+      max: 30,
+    },
+    {
+      id: "ParamBreath",
+      track: "body",
+      terms: [{ source: "breath", scale: 1 }],
+      offset: 0,
+      min: 0,
+      max: 1,
+    },
   ],
   couplings: [{ target: "ParamMouthOpenY", driver: "lip_seal", strength: 1 }],
   sum_limits: [],
@@ -54,11 +104,46 @@ export const VRM_PROFILE = Object.freeze({
       min: 0,
       max: 1,
     })),
-    { id: "blink", track: "face", terms: [{ source: "blink", scale: 1 }], offset: 0, min: 0, max: 1 },
-    { id: "happy", track: "face", terms: [{ source: "smile", scale: 1 }], offset: 0, min: 0, max: 1 },
-    { id: "surprised", track: "face", terms: [{ source: "eye_wide", scale: 0.8 }, { source: "brow_raise", scale: 0.2 }], offset: 0, min: 0, max: 1 },
-    { id: "head.pitch", track: "body", terms: [{ source: "head_pitch", scale: 22.5 }], offset: 0, min: -45, max: 45 },
-    { id: "head.yaw", track: "body", terms: [{ source: "head_yaw", scale: 22.5 }], offset: 0, min: -45, max: 45 },
+    {
+      id: "blink",
+      track: "face",
+      terms: [{ source: "blink", scale: 1 }],
+      offset: 0,
+      min: 0,
+      max: 1,
+    },
+    {
+      id: "happy",
+      track: "face",
+      terms: [{ source: "smile", scale: 1 }],
+      offset: 0,
+      min: 0,
+      max: 1,
+    },
+    {
+      id: "surprised",
+      track: "face",
+      terms: [{ source: "eye_wide", scale: 0.8 }, { source: "brow_raise", scale: 0.2 }],
+      offset: 0,
+      min: 0,
+      max: 1,
+    },
+    {
+      id: "head.pitch",
+      track: "body",
+      terms: [{ source: "head_pitch", scale: 22.5 }],
+      offset: 0,
+      min: -45,
+      max: 45,
+    },
+    {
+      id: "head.yaw",
+      track: "body",
+      terms: [{ source: "head_yaw", scale: 22.5 }],
+      offset: 0,
+      min: -45,
+      max: 45,
+    },
   ],
   couplings: VRM_VOWELS.map((id) => ({ target: id, driver: "lip_seal", strength: 1 })),
   sum_limits: [{ targets: [...VRM_VOWELS], limit: 1 }],
@@ -90,12 +175,17 @@ function compileProfile(spec) {
     assertKnownKeys(raw, MAPPING_KEYS, "mapping");
     const { id, track, terms, offset, min, max } = raw;
     if (typeof id !== "string" || id.length === 0 || indexById.has(id)) {
-      throw new RangeError(`Invalid Pyoko profile: invalid or duplicate destination '${String(id)}'`);
+      throw new RangeError(
+        `Invalid Pyoko profile: invalid or duplicate destination '${String(id)}'`,
+      );
     }
     if (track !== "mouth" && track !== "face" && track !== "body") {
       throw new RangeError(`Invalid Pyoko profile: unknown track '${String(track)}'`);
     }
-    if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(offset) || min > max || !Number.isFinite(max - min)) {
+    if (
+      !Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(offset) || min > max
+      || !Number.isFinite(max - min)
+    ) {
       throw new RangeError(`Invalid Pyoko profile: invalid range for destination '${id}'`);
     }
     if (!Array.isArray(terms)) {
@@ -104,7 +194,9 @@ function compileProfile(spec) {
     const compiledTerms = terms.map((term) => {
       assertKnownKeys(term, TERM_KEYS, "term");
       if (typeof term.source !== "string" || !(term.source in PARAMETER_INDEX)) {
-        throw new RangeError(`Invalid Pyoko profile: unknown source parameter '${String(term.source)}'`);
+        throw new RangeError(
+          `Invalid Pyoko profile: unknown source parameter '${String(term.source)}'`,
+        );
       }
       if (!Number.isFinite(term.scale)) {
         throw new RangeError(`Invalid Pyoko profile: non-finite scale on '${id}'`);
@@ -125,7 +217,9 @@ function compileProfile(spec) {
   const couplings = (spec.couplings ?? []).map((c) => {
     assertKnownKeys(c, COUPLING_KEYS, "coupling");
     if (typeof c.target !== "string" || !indexById.has(c.target)) {
-      throw new RangeError(`Invalid Pyoko profile: unknown coupling destination '${String(c.target)}'`);
+      throw new RangeError(
+        `Invalid Pyoko profile: unknown coupling destination '${String(c.target)}'`,
+      );
     }
     if (typeof c.driver !== "string" || !(c.driver in PARAMETER_INDEX)) {
       throw new RangeError(`Invalid Pyoko profile: unknown coupling driver '${String(c.driver)}'`);
@@ -142,13 +236,18 @@ function compileProfile(spec) {
 
   const sumLimits = (spec.sum_limits ?? []).map((g) => {
     assertKnownKeys(g, SUM_LIMIT_KEYS, "sum_limit");
-    if (!Number.isFinite(g.limit) || g.limit < 0 || !Array.isArray(g.targets) || g.targets.length === 0) {
+    if (
+      !Number.isFinite(g.limit) || g.limit < 0 || !Array.isArray(g.targets)
+      || g.targets.length === 0
+    ) {
       throw new RangeError("Invalid Pyoko profile: invalid destination sum limit");
     }
     const seen = new Set();
     const indices = g.targets.map((id) => {
       if (typeof id !== "string" || !indexById.has(id)) {
-        throw new RangeError(`Invalid Pyoko profile: unknown sum-limit destination '${String(id)}'`);
+        throw new RangeError(
+          `Invalid Pyoko profile: unknown sum-limit destination '${String(id)}'`,
+        );
       }
       const idx = indexById.get(id);
       if (mappings[idx].min > 0 || seen.has(idx)) {

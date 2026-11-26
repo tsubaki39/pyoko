@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fetch pinned inputs or publish trained artifacts to an explicit HF repo."""
+
 import argparse
 import shutil
 import subprocess
@@ -83,61 +84,219 @@ def main():
     publish.add_argument("--create-private", action="store_true")
     args = parser.parse_args()
     if args.command == "fetch":
-        hf("download", "google/fleurs", "--type", "dataset", "--revision", args.fleurs_revision,
-           "--local-dir", args.data / "fleurs",
-           *(f"{lang}/validation/0000.parquet" for lang in LANGUAGES))
-        hf("download", "changelinglab/thchs30-segment", "--type", "dataset", "--revision", THCHS,
-           "--local-dir", args.data / "thchs30", THCHS_TRAIN, THCHS_VALIDATION)
-        hf("download", "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2", "--revision", JAPANESE_TEACHER,
-           "--local-dir", args.data / "japanese-hubert-v2", "config.json", "preprocessor_config.json",
-           "vocab.json", "model.safetensors", "README.md")
+        hf(
+            "download",
+            "google/fleurs",
+            "--type",
+            "dataset",
+            "--revision",
+            args.fleurs_revision,
+            "--local-dir",
+            args.data / "fleurs",
+            *(f"{lang}/validation/0000.parquet" for lang in LANGUAGES),
+        )
+        hf(
+            "download",
+            "changelinglab/thchs30-segment",
+            "--type",
+            "dataset",
+            "--revision",
+            THCHS,
+            "--local-dir",
+            args.data / "thchs30",
+            THCHS_TRAIN,
+            THCHS_VALIDATION,
+        )
+        hf(
+            "download",
+            "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2",
+            "--revision",
+            JAPANESE_TEACHER,
+            "--local-dir",
+            args.data / "japanese-hubert-v2",
+            "config.json",
+            "preprocessor_config.json",
+            "vocab.json",
+            "model.safetensors",
+            "README.md",
+        )
         if not (args.data / "phone-teacher" / "pytorch_model.bin").is_file():
-            hf("download", "facebook/wav2vec2-lv-60-espeak-cv-ft", "--revision", PHONE_TEACHER,
-               "--local-dir", args.data / "phone-teacher", "config.json", "preprocessor_config.json",
-               "vocab.json", "pytorch_model.bin", "README.md")
-        hf("download", "Peacockery/hubert-base-phoneme-en", "--revision", ENGLISH_TEACHER,
-           "--local-dir", args.data / "hubert-en", "config.json", "preprocessor_config.json",
-           "processor_config.json", "vocab.json", "model.safetensors", "tokenizer_config.json",
-           "added_tokens.json", "README.md")
-        hf("download", "japanese-asr/ja_asr.common_voice_8_0", "--type", "dataset", "--revision", CV8_JA,
-           "--local-dir", args.data / "cv8_ja", "data/test-00000-of-00001.parquet")
-        hf("download", "masuidrive/cv-corpus-17.0-ja-client_id-grouped", "--type", "dataset",
-           "--revision", CV17_JA, "--local-dir", args.data / "cv17_ja",
-           *(f"train_{i}.parquet" for i in range(CV17_JA_SHARDS)))
-        hf("download", "kizuna-intelligence/AItuber-Persona-Voices-JA", "--type", "dataset", "--revision", AITUBER_JA,
-           "--local-dir", args.data / "aituber_ja",
-           *(f"data/train-{shard:05d}-of-00025.parquet" for shard in AITUBER_SHARDS))
-        hf("download", "ATH-MaaS/CSEMOTIONS", "--type", "dataset", "--revision", CSEMOTIONS_ZH,
-           "--local-dir", args.data / "csemotions",
-           *(f"data/train-{shard:05d}-of-00008.parquet" for shard in range(CSEMOTIONS_SHARDS)))
-        hf("download", "masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped", "--type", "dataset",
-           "--revision", CV17_ZH, "--local-dir", args.data / "cv17_zh",
-           *(f"train_{i}.parquet" for i in range(CV17_TRAIN_SHARDS)),
-           *(f"validation_{i}.parquet" for i in range(CV17_VAL_SHARDS)))
-        hf("download", "openslr/librispeech_asr", "--type", "dataset", "--revision", LIBRISPEECH,
-           "--local-dir", args.data / "librispeech",
-           *(f"all/train.clean.100/{i:04d}.parquet" for i in range(LIBRISPEECH_CLEAN_SHARDS)),
-           *(f"all/train.other.500/{i:04d}.parquet" for i in range(LIBRISPEECH_OTHER_SHARDS)),
-           "all/validation.clean/0000.parquet",
-           "all/validation.other/0000.parquet")
-        hf("download", "masuidrive/cv-corpus-1.0-en-client_id-grouped", "--type", "dataset",
-           "--revision", CV1_EN, "--local-dir", args.data / "cv1_en",
-           *(f"train_{shard}.parquet" for shard in CV1_EN_SHARDS))
-        hf("download", "saeedzou/vctk-16khz", "--type", "dataset",
-           "--revision", VCTK, "--local-dir", args.data / "vctk",
-           *(f"data/train-{shard:05d}-of-{VCTK_SHARDS:05d}.parquet" for shard in range(VCTK_SHARDS)))
-        hf("download", "laion/character-voices", "--type", "dataset",
-           "--revision", EN_CHARACTER_VOICES, "--local-dir", args.data / "character_voices",
-           "--max-workers", "2", "--include", "*.mp3", "--include", "*.json", "--exclude", "code/*")
-        hf("download", "acojaco/cmudict-espeak-ipa", "--type", "dataset", "--revision", CMUDICT_IPA,
-           "--local-dir", args.data / "cmudict-espeak-ipa", "data/train.parquet")
+            hf(
+                "download",
+                "facebook/wav2vec2-lv-60-espeak-cv-ft",
+                "--revision",
+                PHONE_TEACHER,
+                "--local-dir",
+                args.data / "phone-teacher",
+                "config.json",
+                "preprocessor_config.json",
+                "vocab.json",
+                "pytorch_model.bin",
+                "README.md",
+            )
+        hf(
+            "download",
+            "Peacockery/hubert-base-phoneme-en",
+            "--revision",
+            ENGLISH_TEACHER,
+            "--local-dir",
+            args.data / "hubert-en",
+            "config.json",
+            "preprocessor_config.json",
+            "processor_config.json",
+            "vocab.json",
+            "model.safetensors",
+            "tokenizer_config.json",
+            "added_tokens.json",
+            "README.md",
+        )
+        hf(
+            "download",
+            "japanese-asr/ja_asr.common_voice_8_0",
+            "--type",
+            "dataset",
+            "--revision",
+            CV8_JA,
+            "--local-dir",
+            args.data / "cv8_ja",
+            "data/test-00000-of-00001.parquet",
+        )
+        hf(
+            "download",
+            "masuidrive/cv-corpus-17.0-ja-client_id-grouped",
+            "--type",
+            "dataset",
+            "--revision",
+            CV17_JA,
+            "--local-dir",
+            args.data / "cv17_ja",
+            *(f"train_{i}.parquet" for i in range(CV17_JA_SHARDS)),
+        )
+        hf(
+            "download",
+            "kizuna-intelligence/AItuber-Persona-Voices-JA",
+            "--type",
+            "dataset",
+            "--revision",
+            AITUBER_JA,
+            "--local-dir",
+            args.data / "aituber_ja",
+            *(f"data/train-{shard:05d}-of-00025.parquet" for shard in AITUBER_SHARDS),
+        )
+        hf(
+            "download",
+            "ATH-MaaS/CSEMOTIONS",
+            "--type",
+            "dataset",
+            "--revision",
+            CSEMOTIONS_ZH,
+            "--local-dir",
+            args.data / "csemotions",
+            *(f"data/train-{shard:05d}-of-00008.parquet" for shard in range(CSEMOTIONS_SHARDS)),
+        )
+        hf(
+            "download",
+            "masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped",
+            "--type",
+            "dataset",
+            "--revision",
+            CV17_ZH,
+            "--local-dir",
+            args.data / "cv17_zh",
+            *(f"train_{i}.parquet" for i in range(CV17_TRAIN_SHARDS)),
+            *(f"validation_{i}.parquet" for i in range(CV17_VAL_SHARDS)),
+        )
+        hf(
+            "download",
+            "openslr/librispeech_asr",
+            "--type",
+            "dataset",
+            "--revision",
+            LIBRISPEECH,
+            "--local-dir",
+            args.data / "librispeech",
+            *(f"all/train.clean.100/{i:04d}.parquet" for i in range(LIBRISPEECH_CLEAN_SHARDS)),
+            *(f"all/train.other.500/{i:04d}.parquet" for i in range(LIBRISPEECH_OTHER_SHARDS)),
+            "all/validation.clean/0000.parquet",
+            "all/validation.other/0000.parquet",
+        )
+        hf(
+            "download",
+            "masuidrive/cv-corpus-1.0-en-client_id-grouped",
+            "--type",
+            "dataset",
+            "--revision",
+            CV1_EN,
+            "--local-dir",
+            args.data / "cv1_en",
+            *(f"train_{shard}.parquet" for shard in CV1_EN_SHARDS),
+        )
+        hf(
+            "download",
+            "saeedzou/vctk-16khz",
+            "--type",
+            "dataset",
+            "--revision",
+            VCTK,
+            "--local-dir",
+            args.data / "vctk",
+            *(
+                f"data/train-{shard:05d}-of-{VCTK_SHARDS:05d}.parquet"
+                for shard in range(VCTK_SHARDS)
+            ),
+        )
+        hf(
+            "download",
+            "laion/character-voices",
+            "--type",
+            "dataset",
+            "--revision",
+            EN_CHARACTER_VOICES,
+            "--local-dir",
+            args.data / "character_voices",
+            "--max-workers",
+            "2",
+            "--include",
+            "*.mp3",
+            "--include",
+            "*.json",
+            "--exclude",
+            "code/*",
+        )
+        hf(
+            "download",
+            "acojaco/cmudict-espeak-ipa",
+            "--type",
+            "dataset",
+            "--revision",
+            CMUDICT_IPA,
+            "--local-dir",
+            args.data / "cmudict-espeak-ipa",
+            "data/train.parquet",
+        )
         g2pw_archive = args.data / "g2pw-archive"
-        hf("download", "YC-Chen/g2pW", "--revision", G2PW,
-           "--local-dir", g2pw_archive, "G2PWModel-v2-onnx.zip")
+        hf(
+            "download",
+            "YC-Chen/g2pW",
+            "--revision",
+            G2PW,
+            "--local-dir",
+            g2pw_archive,
+            "G2PWModel-v2-onnx.zip",
+        )
         unpack_g2pw(g2pw_archive / "G2PWModel-v2-onnx.zip", args.data / "g2pw")
-        hf("download", "google-bert/bert-base-chinese", "--revision", BERT_CHINESE,
-           "--local-dir", args.data / "bert-base-chinese",
-           "config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt")
+        hf(
+            "download",
+            "google-bert/bert-base-chinese",
+            "--revision",
+            BERT_CHINESE,
+            "--local-dir",
+            args.data / "bert-base-chinese",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.txt",
+        )
     else:
         files = ("acoustic.pyk", "metrics.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE")
         for name in files:
@@ -145,7 +304,13 @@ def main():
                 parser.error(f"missing {name} in {args.directory}")
         if args.create_private:
             hf("repos", "create", args.repo, "--type", "model", "--private", "--exist-ok")
-        hf("upload", args.repo, args.directory, ".", *(value for name in files for value in ("--include", name)))
+        hf(
+            "upload",
+            args.repo,
+            args.directory,
+            ".",
+            *(value for name in files for value in ("--include", name)),
+        )
 
 
 if __name__ == "__main__":

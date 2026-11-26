@@ -1,18 +1,68 @@
-import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import test from "node:test";
 import {
+  createOfflineAnalyzer,
+  createRetargeter,
   Dialogue,
   DialogueNames,
+  loadPyokoWasm,
   Mouth,
   MouthNames,
   Parameters,
   PyokoEngine,
   Tracks,
-  createOfflineAnalyzer,
-  createRetargeter,
-  loadPyokoWasm,
 } from "pyoko";
+
+function deepEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+    const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    return va.every((byte, idx) => byte === vb[idx]);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((item, idx) => deepEqual(item, b[idx]));
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => Object.hasOwn(b, key) && deepEqual(a[key], b[key]));
+}
+
+const assert = {
+  ok(value, message = "Expected truthy value") {
+    if (!value) throw new Error(message);
+  },
+  equal(actual, expected, message) {
+    if (!Object.is(actual, expected)) {
+      throw new Error(message ?? `Expected ${String(actual)} to equal ${String(expected)}`);
+    }
+  },
+  deepEqual(actual, expected, message) {
+    if (!deepEqual(actual, expected)) {
+      throw new Error(message ?? `Values are not deep-equal`);
+    }
+  },
+  throws(fn, pattern) {
+    let threw = false;
+    try {
+      fn();
+    } catch (err) {
+      threw = true;
+      const text = err instanceof Error ? err.message : String(err);
+      if (pattern && !pattern.test(text)) {
+        throw new Error(`Expected error "${text}" to match ${String(pattern)}`);
+      }
+    }
+    if (!threw) throw new Error("Expected function to throw");
+  },
+  doesNotMatch(value, pattern) {
+    if (pattern.test(value)) {
+      throw new Error(`Expected text not to match ${String(pattern)}`);
+    }
+  },
+};
 
 const WASM_PATH = new URL(
   "../wasm/target/wasm32-unknown-unknown/release/pyoko.wasm",
@@ -20,7 +70,7 @@ const WASM_PATH = new URL(
 );
 const PYKO_WEIGHTS_PATH = new URL("../../assets/acoustic.pyk", import.meta.url);
 
-test("pure-JS ProfileRetargeter needs zero WASM instance and enforces validation & masking", () => {
+Deno.test("pure-JS ProfileRetargeter needs zero WASM instance and enforces validation & masking", () => {
   assert.throws(() => createRetargeter({ mappings: null }), /Invalid Pyoko profile/);
   assert.throws(() => createRetargeter("unknown"), /Unknown built-in profile/);
   assert.throws(
@@ -30,8 +80,22 @@ test("pure-JS ProfileRetargeter needs zero WASM instance and enforces validation
 
   const profile = createRetargeter({
     mappings: [
-      { id: "閉口", track: "mouth", terms: [{ source: "lip_seal", scale: 2 }], min: 0, max: 1, offset: 0 },
-      { id: "smile", track: "face", terms: [{ source: "smile", scale: 1 }], min: 0, max: 1, offset: 0 },
+      {
+        id: "閉口",
+        track: "mouth",
+        terms: [{ source: "lip_seal", scale: 2 }],
+        min: 0,
+        max: 1,
+        offset: 0,
+      },
+      {
+        id: "smile",
+        track: "face",
+        terms: [{ source: "smile", scale: 1 }],
+        min: 0,
+        max: 1,
+        offset: 0,
+      },
     ],
   });
   assert.deepEqual(profile.ids, ["閉口", "smile"]);
@@ -76,38 +140,23 @@ test("pure-JS ProfileRetargeter needs zero WASM instance and enforces validation
   live2d.dispose();
 });
 
-test("worklet and protocol modules isolate zero DOM/window globals", async () => {
-  const protocolSrc = await readFile(new URL("./protocol.mjs", import.meta.url), "utf8");
-  const workletSrc = await readFile(new URL("./pyoko-worklet.mjs", import.meta.url), "utf8");
+Deno.test("worklet and protocol modules isolate zero DOM/window globals", async () => {
+  const protocolSrc = await Deno.readTextFile(new URL("./protocol.mjs", import.meta.url));
+  const workletSrc = await Deno.readTextFile(new URL("./pyoko-worklet.mjs", import.meta.url));
   assert.doesNotMatch(workletSrc, /^\s*import\b/m);
   assert.doesNotMatch(workletSrc, /pyoko\.mjs/);
   assert.doesNotMatch(protocolSrc, /window|document|AudioWorkletNode|fetch/);
 });
 
-test("package exports resolve pyoko/pyoko.wasm and zero-arg loadPyokoWasm compiles it", async () => {
+Deno.test("package exports resolve pyoko/pyoko.wasm and zero-arg loadPyokoWasm compiles it", async () => {
   const expectedHref = new URL("./pyoko.wasm", import.meta.url).href;
   assert.equal(import.meta.resolve("pyoko/pyoko.wasm"), expectedHref);
 
-  const originalFetch = globalThis.fetch;
-  let fetchedUrl = null;
-  globalThis.fetch = async (url) => {
-    fetchedUrl = String(url);
-    const bytes = await readFile(new URL(fetchedUrl));
-    return new Response(bytes, {
-      status: 200,
-      headers: { "content-type": "application/wasm" },
-    });
-  };
-  try {
-    const module = await loadPyokoWasm();
-    assert.ok(module instanceof WebAssembly.Module);
-    assert.equal(fetchedUrl, expectedHref);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const module = await loadPyokoWasm();
+  assert.ok(module instanceof WebAssembly.Module);
 });
 
-test("PyokoEngine.connect attaches silent sink when destination omitted and dispose handles closed context", async () => {
+Deno.test("PyokoEngine.connect attaches silent sink when destination omitted and dispose handles closed context", async () => {
   const connections = [];
   const disconnections = [];
   const mockSinkGain = {
@@ -173,8 +222,8 @@ test("PyokoEngine.connect attaches silent sink when destination omitted and disp
   assert.ok(disconnections.includes("sink"));
 });
 
-test("PyokoProcessor posts ready on valid options and error on invalid weights", async () => {
-  const module = await loadPyokoWasm(await readFile(WASM_PATH));
+Deno.test("PyokoProcessor posts ready on valid options and error on invalid weights", async () => {
+  const module = await loadPyokoWasm(await Deno.readFile(WASM_PATH));
   let Processor = null;
   const posted = [];
   class MockWorkletProcessor {
@@ -228,9 +277,9 @@ test("PyokoProcessor posts ready on valid options and error on invalid weights",
   }
 });
 
-test("standalone pyoko.wasm drives OfflineAnalyzer & dynamic PYKO weights cleanly", async () => {
-  const module = await loadPyokoWasm(await readFile(WASM_PATH));
-  const pykBytes = await readFile(PYKO_WEIGHTS_PATH);
+Deno.test("standalone pyoko.wasm drives OfflineAnalyzer & dynamic PYKO weights cleanly", async () => {
+  const module = await loadPyokoWasm(await Deno.readFile(WASM_PATH));
+  const pykBytes = await Deno.readFile(PYKO_WEIGHTS_PATH);
 
   const analyzer = await createOfflineAnalyzer({
     wasm: module,
@@ -263,12 +312,12 @@ test("standalone pyoko.wasm drives OfflineAnalyzer & dynamic PYKO weights cleanl
   const api = new WebAssembly.Instance(module).exports;
   assert.equal(api.engine_push(0, 128), -1);
   const badPtr = api.wasm_alloc(4);
-  new Uint8Array(api.memory.buffer, badPtr, 4).set(Buffer.from("PYK6"));
+  new Uint8Array(api.memory.buffer, badPtr, 4).set(new TextEncoder().encode("PYK6"));
   assert.equal(api.engine_create_with_weights(16_000, badPtr, 4, 0), 0);
   api.wasm_free(badPtr, 4);
 });
 
-test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work cleanly with mock worklet node", async () => {
+Deno.test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work cleanly with mock worklet node", async () => {
   const events = [];
   const posted = [];
   let disconnected = false;
@@ -311,9 +360,13 @@ test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work cleanly w
   assert.deepEqual(events, [{ tick: 5, mouth: Mouth.a, mouthName: "a" }]);
 
   const applied = {};
-  engine.applyProfile((id, value) => {
-    applied[id] = value;
-  }, Tracks.all, 0);
+  engine.applyProfile(
+    (id, value) => {
+      applied[id] = value;
+    },
+    Tracks.all,
+    0,
+  );
   assert.equal(applied.ParamEyeLOpen, 1);
 
   engine.partner(true);
@@ -324,8 +377,8 @@ test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work cleanly w
   assert.equal(disconnected, true);
 });
 
-test("PyokoProcessor defaults passthrough to true and respects explicit false", async () => {
-  const module = await loadPyokoWasm(await readFile(WASM_PATH));
+Deno.test("PyokoProcessor defaults passthrough to true and respects explicit false", async () => {
+  const module = await loadPyokoWasm(await Deno.readFile(WASM_PATH));
   let Processor = null;
   class MockWorkletProcessor {
     constructor() {

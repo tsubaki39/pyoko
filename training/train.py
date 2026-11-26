@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Train the 70-D Log-Mel+Cepstral+Delta Causal SwiGLU-TCN (PYKO) student on Mandarin, Japanese, and English PCM."""
+
 import argparse
-from collections import deque
 import concurrent.futures
 import ctypes
 import hashlib
@@ -13,6 +13,7 @@ import shutil
 import struct
 import sys
 import zlib
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -20,14 +21,6 @@ import pyarrow.parquet as pq
 import soundfile as sf
 import torch
 import torchaudio
-from scipy.fft import dct
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from scipy.signal import butter, resample_poly, sosfiltfilt
-from scipy.special import expit
-from scipy.stats import pearsonr
-from torch import nn
-from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
-
 from hub import (
     AITUBER_JA,
     CMUDICT_IPA,
@@ -54,6 +47,13 @@ from phones import (
     labeled_phones,
     select_device,
 )
+from scipy.fft import dct
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from scipy.signal import butter, resample_poly, sosfiltfilt
+from scipy.special import expit
+from scipy.stats import pearsonr
+from torch import nn
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 RATE = 16_000
 BANDS = 32
@@ -95,7 +95,7 @@ CACHE_VERSION = 8
 
 
 def _dct_matrix():
-    return dct(np.eye(BANDS), type=2, norm="ortho", axis=0)[1:CEPSTRAL + 1].astype(np.float32)
+    return dct(np.eye(BANDS), type=2, norm="ortho", axis=0)[1 : CEPSTRAL + 1].astype(np.float32)
 
 
 def default_library_path():
@@ -270,14 +270,12 @@ def _band_augment_audio(audio, rng):
 def _featurize_candidate(row, raw_src, augment_flag, band_seed, extract):
     try:
         audio = read_audio(raw_src)
-    except (sf.LibsndfileError, RuntimeError):
+    except sf.LibsndfileError, RuntimeError:
         return None
     if not RATE * 0.3 <= len(audio) <= RATE * 24:
         return None
     student_audio = (
-        _band_augment_audio(audio, np.random.default_rng(band_seed))
-        if augment_flag
-        else audio
+        _band_augment_audio(audio, np.random.default_rng(band_seed)) if augment_flag else audio
     )
     feats = extract(student_audio)
     if len(feats) < 12:
@@ -290,6 +288,7 @@ def _collect_extracted(candidates, extract, align, limit, rng, status, augment_b
     window = deque()
     max_inflight = 8
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+
         def fill_window():
             while len(window) < max_inflight:
                 item = next(candidates, None)
@@ -298,7 +297,9 @@ def _collect_extracted(candidates, extract, align, limit, rng, status, augment_b
                 row, raw_src = item
                 band_flag = augment_band and (rng.random() < 0.20)
                 band_seed = int(rng.integers(0, 2**31 - 1)) if band_flag else 0
-                window.append(pool.submit(_featurize_candidate, row, raw_src, band_flag, band_seed, extract))
+                window.append(
+                    pool.submit(_featurize_candidate, row, raw_src, band_flag, band_seed, extract)
+                )
 
         fill_window()
         while window:
@@ -425,15 +426,30 @@ def prepare_timed(args, device, rust):
     char_pairs = None
     specs = (
         ("thchs30", (("train", args.thchs_count), ("validation", args.phone_validation_count))),
-        ("csemotions_zh", (("train", args.csemotions_count), ("validation", args.rich_validation_count))),
+        (
+            "csemotions_zh",
+            (("train", args.csemotions_count), ("validation", args.rich_validation_count)),
+        ),
         ("cv17_zh", (("train", args.cv17_count), ("validation", args.rich_validation_count))),
         ("cv8_ja", (("train", args.cv8_count), ("validation", args.rich_validation_count))),
         ("cv17_ja", (("train", args.cv17_ja_count), ("validation", args.rich_validation_count))),
-        ("aituber_ja", (("train", args.aituber_count), ("validation", args.aituber_validation_count))),
-        ("librispeech_en", (("train", args.librispeech_count), ("validation", args.rich_validation_count))),
+        (
+            "aituber_ja",
+            (("train", args.aituber_count), ("validation", args.aituber_validation_count)),
+        ),
+        (
+            "librispeech_en",
+            (("train", args.librispeech_count), ("validation", args.rich_validation_count)),
+        ),
         ("cv1_en", (("train", args.cv1_en_count), ("validation", args.cv1_en_validation_count))),
         ("vctk_en", (("train", args.vctk_count), ("validation", args.rich_validation_count))),
-        ("character_en", (("train", args.character_en_count), ("validation", args.character_en_validation_count))),
+        (
+            "character_en",
+            (
+                ("train", args.character_en_count),
+                ("validation", args.character_en_validation_count),
+            ),
+        ),
         ("ja_phone_ctc", (("validation", args.phone_validation_count),)),
         ("en_phone_ctc", (("validation", args.phone_validation_count),)),
     )
@@ -447,22 +463,24 @@ def prepare_timed(args, device, rust):
             allowed_rows = None
             media_entries = None
             if corpus == "thchs30":
-                sources = [args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)]
+                sources = [
+                    args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)
+                ]
                 columns = ["audio", "phones", "phone_starts", "phone_ends"]
                 align = lambda row, _: labeled_phones(row)
             elif corpus == "csemotions_zh":
                 sources = sorted((args.data / "csemotions/data").glob("*.parquet"))
                 columns = ["audio", "text", "speaker"]
                 want_val = split == "validation"
-                keep = lambda row, want_val=want_val: bool(row["text"]) and (
-                    (row["speaker"] in CSEMOTIONS_VAL_SPEAKERS) == want_val
+                keep = lambda row, want_val=want_val: (
+                    bool(row["text"]) and ((row["speaker"] in CSEMOTIONS_VAL_SPEAKERS) == want_val)
                 )
                 if mandarin is None:
                     mandarin = MandarinPhoneTeacher(
                         args.data / "phone-teacher", data_dir=args.data, device=device
                     )
-                align = lambda row, audio, strict=(split == "train"): mandarin.align_with_posteriors(
-                    audio, row["text"], strict=strict
+                align = lambda row, audio, strict=(split == "train"): (
+                    mandarin.align_with_posteriors(audio, row["text"], strict=strict)
                 )
             elif corpus == "cv17_zh":
                 prefix = "train_" if split == "train" else "validation_"
@@ -473,8 +491,8 @@ def prepare_timed(args, device, rust):
                     mandarin = MandarinPhoneTeacher(
                         args.data / "phone-teacher", data_dir=args.data, device=device
                     )
-                align = lambda row, audio, strict=(split == "train"): mandarin.align_with_posteriors(
-                    audio, row["sentence"], strict=strict
+                align = lambda row, audio, strict=(split == "train"): (
+                    mandarin.align_with_posteriors(audio, row["sentence"], strict=strict)
                 )
             elif corpus == "cv8_ja":
                 if cv8_rows is None:
@@ -485,8 +503,8 @@ def prepare_timed(args, device, rust):
                 keep = lambda row: bool(row["transcription"])
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
-                align = lambda row, audio, strict=(split == "train"): japanese.align_with_posteriors(
-                    audio, row["transcription"], strict=strict
+                align = lambda row, audio, strict=(split == "train"): (
+                    japanese.align_with_posteriors(audio, row["transcription"], strict=strict)
                 )
             elif corpus == "cv17_ja":
                 sources = sorted((args.data / "cv17_ja").glob("train_*.parquet"))
@@ -499,8 +517,8 @@ def prepare_timed(args, device, rust):
                 )
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
-                align = lambda row, audio, strict=(split == "train"): japanese.align_with_posteriors(
-                    audio, row["sentence"], strict=strict
+                align = lambda row, audio, strict=(split == "train"): (
+                    japanese.align_with_posteriors(audio, row["sentence"], strict=strict)
                 )
             elif corpus == "aituber_ja":
                 sources = sorted((args.data / "aituber_ja/data").glob("*.parquet"))
@@ -513,18 +531,18 @@ def prepare_timed(args, device, rust):
                 )
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
-                align = lambda row, audio, strict=(split == "train"): japanese.align_with_posteriors(
-                    audio, row["utterance_text"], strict=strict
+                align = lambda row, audio, strict=(split == "train"): (
+                    japanese.align_with_posteriors(audio, row["utterance_text"], strict=strict)
                 )
             elif corpus == "librispeech_en":
                 if split == "train":
-                    sources = sorted((args.data / "librispeech/all/train.clean.100").glob("*.parquet")) + sorted(
-                        (args.data / "librispeech/all/train.other.500").glob("*.parquet")
-                    )
+                    sources = sorted(
+                        (args.data / "librispeech/all/train.clean.100").glob("*.parquet")
+                    ) + sorted((args.data / "librispeech/all/train.other.500").glob("*.parquet"))
                 else:
-                    sources = sorted((args.data / "librispeech/all/validation.clean").glob("*.parquet")) + sorted(
-                        (args.data / "librispeech/all/validation.other").glob("*.parquet")
-                    )
+                    sources = sorted(
+                        (args.data / "librispeech/all/validation.clean").glob("*.parquet")
+                    ) + sorted((args.data / "librispeech/all/validation.other").glob("*.parquet"))
                 columns = ["audio", "text"]
                 keep = lambda row: bool(row["text"])
                 if english is None:
@@ -554,8 +572,8 @@ def prepare_timed(args, device, rust):
                 sources = sorted((args.data / "vctk/data").glob("*.parquet"))
                 columns = ["audio", "text", "speaker_id"]
                 want_val = split == "validation"
-                keep = lambda row, want_val=want_val: bool(row["text"]) and (
-                    _speaker_in_val(row["speaker_id"]) == want_val
+                keep = lambda row, want_val=want_val: (
+                    bool(row["text"]) and (_speaker_in_val(row["speaker_id"]) == want_val)
                 )
                 if english is None:
                     english = EnglishPhoneTeacher(
@@ -611,13 +629,26 @@ def prepare_timed(args, device, rust):
             rng = np.random.default_rng(SEED + 10 + data_index * 2 + split_index)
             if media_entries is not None:
                 rows = extract_media_examples(
-                    media_entries, rust.extract_features, align, limit, rng, f"{corpus} {split}",
+                    media_entries,
+                    rust.extract_features,
+                    align,
+                    limit,
+                    rng,
+                    f"{corpus} {split}",
                     augment_band=(split == "train"),
                 )
             else:
                 rows = extract_examples(
-                    sources, columns, rust.extract_features, align, limit, rng, f"{corpus} {split}",
-                    keep=keep, allowed_rows=allowed_rows, augment_band=(split == "train"),
+                    sources,
+                    columns,
+                    rust.extract_features,
+                    align,
+                    limit,
+                    rng,
+                    f"{corpus} {split}",
+                    keep=keep,
+                    allowed_rows=allowed_rows,
+                    augment_band=(split == "train"),
                 )
             save_features(cache, rows)
 
@@ -637,12 +668,19 @@ class TcnBlock(nn.Module):
 class CausalTcn(nn.Module):
     """70-D spectral/cepstral+delta causal dilated SwiGLU-TCN with LayerNorm matching Rust PYKO."""
 
-    def __init__(self, in_features=FEATURES, channels=TCN_CHANNELS, kernel=TCN_KERNEL, outputs=OUTPUTS, dropout=0.10):
+    def __init__(
+        self,
+        in_features=FEATURES,
+        channels=TCN_CHANNELS,
+        kernel=TCN_KERNEL,
+        outputs=OUTPUTS,
+        dropout=0.10,
+    ):
         super().__init__()
         self.proj = nn.Linear(in_features, channels)
-        self.blocks = nn.ModuleList([
-            TcnBlock(channels, kernel, dilation=d, dropout=dropout) for d in TCN_DILATIONS
-        ])
+        self.blocks = nn.ModuleList(
+            [TcnBlock(channels, kernel, dilation=d, dropout=dropout) for d in TCN_DILATIONS]
+        )
         self.ln = nn.LayerNorm(channels)
         self.head = nn.Linear(channels, outputs)
 
@@ -691,9 +729,16 @@ def unpack_utterances(data, corpus_weight=1.0, vowel_scales=None, compact=False)
     for n in lengths:
         n = int(n)
         sl = slice(cursor, cursor + n)
-        utterances.append((
-            x[sl], y[sl], soft[sl], conf[sl], ctrl[sl], cmask[sl],
-        ))
+        utterances.append(
+            (
+                x[sl],
+                y[sl],
+                soft[sl],
+                conf[sl],
+                ctrl[sl],
+                cmask[sl],
+            )
+        )
         cursor += n
     return utterances
 
@@ -711,7 +756,7 @@ def _alloc_train_buffers(batch_size, max_seq, pinned=False):
 
 def _pack_train_cpu(buf, utterances, idxs, max_n, pad_batch=None):
     b = pad_batch if pad_batch is not None else len(idxs)
-    ms = buf[0][:b, :max_n + LOOKAHEAD]
+    ms = buf[0][:b, : max_n + LOOKAHEAD]
     y = buf[1][:b, :max_n]
     tgt = buf[2][:b, :max_n]
     ms_np, y_np, tgt_np = ms.numpy(), y.numpy(), tgt.numpy()
@@ -723,7 +768,7 @@ def _pack_train_cpu(buf, utterances, idxs, max_n, pad_batch=None):
         n = len(ums)
         ms_np[row_i, :n] = ums
         if LOOKAHEAD > 0:
-            ms_np[row_i, n:n + LOOKAHEAD] = ums[-1]
+            ms_np[row_i, n : n + LOOKAHEAD] = ums[-1]
         y_np[row_i, :n] = uy
         tgt_np[row_i, :n] = utgt
     return ms, y, tgt
@@ -740,7 +785,7 @@ def _pack_eval_batch(utterances, idxs, max_n):
         n = len(ux)
         bx[row_i, :n] = ux
         if LOOKAHEAD > 0:
-            bx[row_i, n:n + LOOKAHEAD] = ux[-1]
+            bx[row_i, n : n + LOOKAHEAD] = ux[-1]
         by[row_i, :n] = uy
         bctrl[row_i, :n] = uctrl
         bvalid[row_i, :n] = 1.0
@@ -761,14 +806,14 @@ def build_length_buckets(utterances, batch_size=64, rng=None, fixed_buckets=Fals
                 continue
             perm = rng.permutation(indices) if rng is not None else np.array(indices)
             for start in range(0, len(perm), batch_size):
-                specs.append((bucket, perm[start:start + batch_size], batch_size))
+                specs.append((bucket, perm[start : start + batch_size], batch_size))
         return specs
 
     order = np.argsort([len(u[0]) for u in utterances])
     return [
         (
-            max(len(utterances[int(i)][0]) for i in order[start:start + batch_size]),
-            order[start:start + batch_size],
+            max(len(utterances[int(i)][0]) for i in order[start : start + batch_size]),
+            order[start : start + batch_size],
             None,
         )
         for start in range(0, len(order), batch_size)
@@ -855,8 +900,14 @@ def _unpack_group_matrix(raw, cursor, shape):
     groups = total // group
     scales_end = cursor + groups * 2
     quants_end = scales_end + total
-    scales = np.frombuffer(raw[cursor:scales_end], dtype="<f2").astype(np.float32).reshape(groups, 1)
-    quants = np.frombuffer(raw[scales_end:quants_end], dtype=np.int8).astype(np.float32).reshape(groups, group)
+    scales = (
+        np.frombuffer(raw[cursor:scales_end], dtype="<f2").astype(np.float32).reshape(groups, 1)
+    )
+    quants = (
+        np.frombuffer(raw[scales_end:quants_end], dtype=np.int8)
+        .astype(np.float32)
+        .reshape(groups, group)
+    )
     return (quants * scales).reshape(shape), quants_end
 
 
@@ -877,6 +928,7 @@ def pack_pyk(net):
     )
     chunks = [header]
     with torch.no_grad():
+
         def pack_mat(param, to_export, from_export):
             blob, deq = quantize_group_matrix(to_export(param.detach()).numpy())
             chunks.append(blob)
@@ -885,7 +937,11 @@ def pack_pyk(net):
         pack_mat(cpu_net.proj.weight, lambda t: t.t().contiguous(), lambda t: t.t())
         chunks.append(_pack_f32_vec(cpu_net.proj.bias))
         for block in cpu_net.blocks:
-            pack_mat(block.conv.weight, lambda t: t.permute(2, 1, 0).contiguous(), lambda t: t.permute(2, 1, 0))
+            pack_mat(
+                block.conv.weight,
+                lambda t: t.permute(2, 1, 0).contiguous(),
+                lambda t: t.permute(2, 1, 0),
+            )
             chunks.append(_pack_f32_vec(block.conv.bias))
         chunks.append(_pack_f32_vec(cpu_net.ln.weight))
         chunks.append(_pack_f32_vec(cpu_net.ln.bias))
@@ -900,28 +956,51 @@ def load_pyk(path, device="cpu"):
     magic, version, group_size, feats, ch, blocks, k, out_d, la = struct.unpack(
         PYKO_HEADER_FORMAT, raw[:PYKO_HEADER_SIZE]
     )
-    expected = (MODEL_FORMAT_VERSION, WEIGHT_GROUP_SIZE, FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD)
+    expected = (
+        MODEL_FORMAT_VERSION,
+        WEIGHT_GROUP_SIZE,
+        FEATURES,
+        TCN_CHANNELS,
+        TCN_BLOCKS,
+        TCN_KERNEL,
+        OUTPUTS,
+        LOOKAHEAD,
+    )
     if magic != b"PYKO" or (version, group_size, feats, ch, blocks, k, out_d, la) != expected:
-        raise ValueError(f"unexpected PYKO header {(magic, version, group_size, feats, ch, blocks, k, out_d, la)}")
+        raise ValueError(
+            f"unexpected PYKO header {(magic, version, group_size, feats, ch, blocks, k, out_d, la)}"
+        )
     net = CausalTcn().eval()
     cursor = PYKO_HEADER_SIZE
     with torch.no_grad():
         w, cursor = _unpack_group_matrix(raw, cursor, (feats, ch))
         net.proj.weight.copy_(torch.from_numpy(w.T))
-        net.proj.bias.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + ch * 4], dtype="<f4").copy()))
+        net.proj.bias.copy_(
+            torch.from_numpy(np.frombuffer(raw[cursor : cursor + ch * 4], dtype="<f4").copy())
+        )
         cursor += ch * 4
         for block in net.blocks:
             bw, cursor = _unpack_group_matrix(raw, cursor, (k, ch, 2 * ch))
             block.conv.weight.copy_(torch.from_numpy(bw).permute(2, 1, 0))
-            block.conv.bias.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + 2 * ch * 4], dtype="<f4").copy()))
+            block.conv.bias.copy_(
+                torch.from_numpy(
+                    np.frombuffer(raw[cursor : cursor + 2 * ch * 4], dtype="<f4").copy()
+                )
+            )
             cursor += 2 * ch * 4
-        net.ln.weight.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + ch * 4], dtype="<f4").copy()))
+        net.ln.weight.copy_(
+            torch.from_numpy(np.frombuffer(raw[cursor : cursor + ch * 4], dtype="<f4").copy())
+        )
         cursor += ch * 4
-        net.ln.bias.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + ch * 4], dtype="<f4").copy()))
+        net.ln.bias.copy_(
+            torch.from_numpy(np.frombuffer(raw[cursor : cursor + ch * 4], dtype="<f4").copy())
+        )
         cursor += ch * 4
         hw, cursor = _unpack_group_matrix(raw, cursor, (ch, out_d))
         net.head.weight.copy_(torch.from_numpy(hw.T))
-        net.head.bias.copy_(torch.from_numpy(np.frombuffer(raw[cursor:cursor + out_d * 4], dtype="<f4").copy()))
+        net.head.bias.copy_(
+            torch.from_numpy(np.frombuffer(raw[cursor : cursor + out_d * 4], dtype="<f4").copy())
+        )
         cursor += out_d * 4
     if cursor != len(raw):
         raise ValueError(f"trailing PYKO bytes: {len(raw) - cursor}")
@@ -982,31 +1061,44 @@ def train(args, device, rust):
                 meta = {"utterances": int(data["utterances"])}
             return name, meta, uts, frames, valid
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(train_corpora))) as load_pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, len(train_corpora))
+        ) as load_pool:
             for name, meta, uts, frames, valid in load_pool.map(_load_corpus, train_corpora):
                 train_meta[name] = meta
                 utterances.extend(uts)
                 mass = sum(float(u[2][:, 5].sum()) for u in uts)
-                print(f"Corpus {name:14s}: utts={len(uts):5d}, frames={frames:7d}, valid={valid:7d}, mass={mass:10.1f}", flush=True)
+                print(
+                    f"Corpus {name:14s}: utts={len(uts):5d}, frames={frames:7d}, valid={valid:7d}, mass={mass:10.1f}",
+                    flush=True,
+                )
 
         pos_cl = sum(float(((u[2][:, 6] > 0.8) * u[2][:, 10]).sum()) for u in utterances)
         neg_cl = sum(float(((u[2][:, 6] <= 0.8) * u[2][:, 10]).sum()) for u in utterances)
-        cl_pos_weight = torch.tensor([min(2.3, max(1.6, neg_cl / max(1.0, pos_cl) * 0.042))], device=device)
+        cl_pos_weight = torch.tensor(
+            [min(2.3, max(1.6, neg_cl / max(1.0, pos_cl) * 0.042))], device=device
+        )
 
         pos_vo = sum(float((u[2][:, 7] > 0.5).sum()) for u in utterances)
         neg_vo = sum(float((u[2][:, 7] <= 0.5).sum()) for u in utterances)
-        voice_pos_weight = torch.tensor([min(4.0, max(0.5, neg_vo / max(1.0, pos_vo)))], device=device)
+        voice_pos_weight = torch.tensor(
+            [min(4.0, max(0.5, neg_vo / max(1.0, pos_vo)))], device=device
+        )
 
         batch_size = args.batch_size or (96 if device.type != "cpu" else 32)
         use_fixed = device.type == "xpu"
         use_amp = (not args.no_bf16) and (device.type in ("xpu", "cuda"))
-        batch_specs = build_length_buckets(utterances, batch_size=batch_size, rng=rng, fixed_buckets=use_fixed)
+        batch_specs = build_length_buckets(
+            utterances, batch_size=batch_size, rng=rng, fixed_buckets=use_fixed
+        )
         max_seq = max(max_n + LOOKAHEAD for max_n, _, _ in batch_specs)
 
         network = CausalTcn().to(device)
         lr = (0.0028 if batch_size >= 96 else 0.0026) if device.type != "cpu" else 0.0020
         optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=6e-4)
-        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00008)
+        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, args.epochs, eta_min=0.00008
+        )
 
         dct_t = torch.from_numpy(_dct_matrix().T).to(device)
         mel_ramp = torch.linspace(-1.0, 1.0, BANDS, device=device).view(1, 1, BANDS)
@@ -1035,7 +1127,9 @@ def train(args, device, rust):
                 network.train()
                 running = torch.zeros((), device=device)
                 total_frames = torch.zeros((), device=device)
-                epoch_specs = build_length_buckets(utterances, batch_size=batch_size, rng=rng, fixed_buckets=use_fixed)
+                epoch_specs = build_length_buckets(
+                    utterances, batch_size=batch_size, rng=rng, fixed_buckets=use_fixed
+                )
                 order = rng.permutation(len(epoch_specs))
                 first_max, first_idxs, first_pad = epoch_specs[int(order[0])]
                 fut = pack_pool.submit(_pack_slot, 0, first_idxs, first_max, first_pad)
@@ -1053,7 +1147,17 @@ def train(args, device, rust):
                         nxt_max, nxt_idxs, nxt_pad = epoch_specs[int(order[k + 1])]
                         fut = pack_pool.submit(_pack_slot, (k + 1) & 1, nxt_idxs, nxt_max, nxt_pad)
 
-                    bx = _augment_batch(ms_dev, dct_t, mel_ramp, vtlp_hz, vtlp_c0, vtlp_step, low_taper, band_idx, time_idx)
+                    bx = _augment_batch(
+                        ms_dev,
+                        dct_t,
+                        mel_ramp,
+                        vtlp_hz,
+                        vtlp_c0,
+                        vtlp_step,
+                        low_taper,
+                        band_idx,
+                        time_idx,
+                    )
                     with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
                         pred = network(bx)[:, LOOKAHEAD:]
                     pred = pred.float()
@@ -1105,7 +1209,10 @@ def train(args, device, rust):
                 if hasattr(torch, "xpu") and device.type == "xpu":
                     torch.xpu.empty_cache()
                 if epoch == 0 or (epoch + 1) % 5 == 0 or epoch + 1 == args.epochs:
-                    print(f"Epoch {epoch + 1}/{args.epochs}, loss {float(running / total_frames.clamp_min(1.0)):.4f}", flush=True)
+                    print(
+                        f"Epoch {epoch + 1}/{args.epochs}, loss {float(running / total_frames.clamp_min(1.0)):.4f}",
+                        flush=True,
+                    )
         del utterances, bufs, buf_events
 
         if ema_model is not None:
@@ -1164,7 +1271,9 @@ def train(args, device, rust):
             with np.load(cache_dir / f"{name}-validation.npz") as data:
                 val_uts_count = int(data["utterances"])
                 val_uts = unpack_utterances(data)
-            val_batches = build_length_buckets(val_uts, batch_size=96 if device.type != "cpu" else 64, rng=None)
+            val_batches = build_length_buckets(
+                val_uts, batch_size=96 if device.type != "cpu" else 64, rng=None
+            )
             preds_list = []
             y_list = []
             ctrl_list = []
@@ -1219,7 +1328,9 @@ def train(args, device, rust):
             acc_prob = expit(pred[:, 7])
             br_prob = expit(pred[:, 8])
             metrics["validation"][name] = {
-                "training_utterances": int(train_meta[name]["utterances"]) if name in train_meta else 0,
+                "training_utterances": int(train_meta[name]["utterances"])
+                if name in train_meta
+                else 0,
                 "validation_utterances": val_uts_count,
                 "vowel_frames": int(selected.sum()),
                 "accuracy": float((actual == predicted).mean()),
@@ -1238,7 +1349,9 @@ def train(args, device, rust):
 
     (args.output / "acoustic.pyk").write_bytes(payload)
     metrics["sha256"] = hashlib.sha256(payload).hexdigest()
-    (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+    (args.output / "metrics.json").write_text(
+        json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+    )
     card = (Path(__file__).parent / "model-card.md").read_text(encoding="utf-8")
     (args.output / "README.md").write_text(card, encoding="utf-8")
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
@@ -1250,44 +1363,134 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("training/data"))
     parser.add_argument("--output", type=Path, default=Path("training/runs/acoustic"))
-    parser.add_argument("--cache-dir", type=Path, default=None, help="optional directory containing prepared .npz caches")
-    parser.add_argument("--lib", type=Path, default=default_library_path(),
-                        help="path to built pyoko_c shared library")
-    parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
-    parser.add_argument("--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS")
-    parser.add_argument("--cv17-count", type=int, default=11000, help="training utterances for Common Voice 17.0 ZH")
-    parser.add_argument("--cv8-count", type=int, default=3400, help="training utterances for Common Voice 8.0 JA")
-    parser.add_argument("--cv17-ja-count", type=int, default=6000, help="training utterances for Common Voice 17.0 JA")
-    parser.add_argument("--aituber-count", type=int, default=6500, help="training utterances for AItuber Persona Voices JA")
-    parser.add_argument("--librispeech-count", type=int, default=5000, help="training utterances for LibriSpeech ASR EN")
-    parser.add_argument("--cv1-en-count", type=int, default=8500, help="training utterances for Common Voice 1.0 EN")
-    parser.add_argument("--vctk-count", type=int, default=5000, help="training utterances for VCTK EN")
-    parser.add_argument("--character-en-count", type=int, default=1450, help="training utterances for LAION Character Voices EN")
-    parser.add_argument("--phone-validation-count", type=int, default=160, help="validation utterances for THCHS-30 & FLEURS JA/EN CTC")
-    parser.add_argument("--rich-validation-count", type=int, default=450, help="validation utterances for CSEMOTIONS, CV17 ZH/JA, CV8 JA, LibriSpeech & VCTK")
-    parser.add_argument("--cv1-en-validation-count", type=int, default=800, help="validation utterances for Common Voice 1.0 EN unseen speakers")
-    parser.add_argument("--character-en-validation-count", type=int, default=250, help="validation utterances for LAION Character Voices EN unseen archetypes")
-    parser.add_argument("--aituber-validation-count", type=int, default=800, help="validation utterances for AItuber JA unseen personas")
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="optional directory containing prepared .npz caches",
+    )
+    parser.add_argument(
+        "--lib",
+        type=Path,
+        default=default_library_path(),
+        help="path to built pyoko_c shared library",
+    )
+    parser.add_argument(
+        "--thchs-count", type=int, default=1800, help="training utterances for THCHS-30"
+    )
+    parser.add_argument(
+        "--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS"
+    )
+    parser.add_argument(
+        "--cv17-count", type=int, default=11000, help="training utterances for Common Voice 17.0 ZH"
+    )
+    parser.add_argument(
+        "--cv8-count", type=int, default=3400, help="training utterances for Common Voice 8.0 JA"
+    )
+    parser.add_argument(
+        "--cv17-ja-count",
+        type=int,
+        default=6000,
+        help="training utterances for Common Voice 17.0 JA",
+    )
+    parser.add_argument(
+        "--aituber-count",
+        type=int,
+        default=6500,
+        help="training utterances for AItuber Persona Voices JA",
+    )
+    parser.add_argument(
+        "--librispeech-count",
+        type=int,
+        default=5000,
+        help="training utterances for LibriSpeech ASR EN",
+    )
+    parser.add_argument(
+        "--cv1-en-count", type=int, default=8500, help="training utterances for Common Voice 1.0 EN"
+    )
+    parser.add_argument(
+        "--vctk-count", type=int, default=5000, help="training utterances for VCTK EN"
+    )
+    parser.add_argument(
+        "--character-en-count",
+        type=int,
+        default=1450,
+        help="training utterances for LAION Character Voices EN",
+    )
+    parser.add_argument(
+        "--phone-validation-count",
+        type=int,
+        default=160,
+        help="validation utterances for THCHS-30 & FLEURS JA/EN CTC",
+    )
+    parser.add_argument(
+        "--rich-validation-count",
+        type=int,
+        default=450,
+        help="validation utterances for CSEMOTIONS, CV17 ZH/JA, CV8 JA, LibriSpeech & VCTK",
+    )
+    parser.add_argument(
+        "--cv1-en-validation-count",
+        type=int,
+        default=800,
+        help="validation utterances for Common Voice 1.0 EN unseen speakers",
+    )
+    parser.add_argument(
+        "--character-en-validation-count",
+        type=int,
+        default=250,
+        help="validation utterances for LAION Character Voices EN unseen archetypes",
+    )
+    parser.add_argument(
+        "--aituber-validation-count",
+        type=int,
+        default=800,
+        help="validation utterances for AItuber JA unseen personas",
+    )
     parser.add_argument("--epochs", type=int, default=60)
-    parser.add_argument("--batch-size", type=int, default=None, help="override mini-batch size (default 96 GPU/XPU, 32 CPU)")
-    parser.add_argument("--no-bf16", action="store_true", help="disable bfloat16 autocast on GPU/XPU")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="override mini-batch size (default 96 GPU/XPU, 32 CPU)",
+    )
+    parser.add_argument(
+        "--no-bf16", action="store_true", help="disable bfloat16 autocast on GPU/XPU"
+    )
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--fleurs-revision", default=FLEURS)
     parser.add_argument("--train-only", action="store_true", help="reuse the prepared .npz files")
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--eval-only", action="store_true", help="evaluate an existing PYKO acoustic.pyk without training")
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="evaluate an existing PYKO acoustic.pyk without training",
+    )
     args = parser.parse_args()
-    if min(
-        args.thchs_count,
-        args.csemotions_count, args.cv17_count, args.cv8_count, args.cv17_ja_count,
-        args.aituber_count, args.librispeech_count, args.cv1_en_count,
-        args.vctk_count, args.character_en_count,
-        args.phone_validation_count, args.rich_validation_count,
-        args.cv1_en_validation_count, args.character_en_validation_count, args.aituber_validation_count,
-        args.epochs, args.threads,
-        args.batch_size if args.batch_size is not None else 1,
-    ) < 1:
+    if (
+        min(
+            args.thchs_count,
+            args.csemotions_count,
+            args.cv17_count,
+            args.cv8_count,
+            args.cv17_ja_count,
+            args.aituber_count,
+            args.librispeech_count,
+            args.cv1_en_count,
+            args.vctk_count,
+            args.character_en_count,
+            args.phone_validation_count,
+            args.rich_validation_count,
+            args.cv1_en_validation_count,
+            args.character_en_validation_count,
+            args.aituber_validation_count,
+            args.epochs,
+            args.threads,
+            args.batch_size if args.batch_size is not None else 1,
+        )
+        < 1
+    ):
         parser.error("sample counts, epochs, batch-size and threads must be positive")
     if (args.train_only and args.prepare_only) or (args.eval_only and args.prepare_only):
         parser.error("select at most one stage override")

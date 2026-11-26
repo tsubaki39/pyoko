@@ -1,4 +1,5 @@
 """Timed Mandarin, Japanese, and English phoneme/IPA alignments for training."""
+
 import json
 import re
 import unicodedata
@@ -34,37 +35,108 @@ PAUSE_PHONES = frozenset({"pau", "sil"})
 # eSpeak NG cmn token inventory inside facebook/wav2vec2-lv-60-espeak-cv-ft.
 MANDARIN_LABIAL_PHONES = frozenset({"p", "ph", "m"})
 MANDARIN_INITIALS = {
-    "b": "p", "p": "ph", "m": "m", "f": "f",
-    "d": "t", "t": "th", "n": "n", "l": "l",
-    "g": "k", "k": "kh", "h": "x",
-    "j": "tɕ", "q": "tɕh", "x": "ɕ",
-    "zh": "ts.", "ch": "ts.h", "sh": "s.", "r": "ʐ",
-    "z": "ts", "c": "tsh", "s": "s",
+    "b": "p",
+    "p": "ph",
+    "m": "m",
+    "f": "f",
+    "d": "t",
+    "t": "th",
+    "n": "n",
+    "l": "l",
+    "g": "k",
+    "k": "kh",
+    "h": "x",
+    "j": "tɕ",
+    "q": "tɕh",
+    "x": "ɕ",
+    "zh": "ts.",
+    "ch": "ts.h",
+    "sh": "s.",
+    "r": "ʐ",
+    "z": "ts",
+    "c": "tsh",
+    "s": "s",
 }
 _MANDARIN_INITIAL_KEYS = tuple(sorted(MANDARIN_INITIALS, key=len, reverse=True))
 MANDARIN_FINALS = {
-    "a": ("a5",), "ai": ("ai5",), "ao": ("ɑu5",), "an": ("a5", "n"), "ang": ("ɑ5", "ŋ"),
-    "o": ("o5",), "ou": ("ou5",), "ong": ("onɡ5",),
-    "e": ("ə5",), "ei": ("ei5",), "en": ("ə5", "n"), "eng": ("ə5", "ŋ"), "er": ("ər5",), "ê": ("ɛ",),
-    "i": ("i5",), "ia": ("iɑ5",), "ie": ("iɛ5",), "iao": ("j", "ɑu5"),
-    "iu": ("iou5",), "iou": ("iou5",), "ian": ("iɛ5", "n"), "iang": ("iɑ5", "ŋ"),
-    "in": ("i5", "n"), "ing": ("i5", "ŋ"), "iong": ("j", "onɡ5"),
-    "iai": ("j", "ai5"), "io": ("j", "o5"),
-    "u": ("u5",), "ua": ("ua5",), "uo": ("uo5",), "uai": ("uai5",),
-    "ui": ("uei5",), "uei": ("uei5",), "uan": ("u", "a5", "n"), "uang": ("u", "ɑ5", "ŋ"),
-    "un": ("uə5", "n"), "uen": ("uə5", "n"), "ueng": ("u", "ə5", "ŋ"),
-    "uong": ("u", "onɡ5"), "uao": ("u", "ɑu5"),
-    "v": ("y5",), "ve": ("yɛ5",), "ue": ("yɛ5",),
-    "van": ("yæ5", "n"), "vn": ("y5", "n"), "vang": ("y", "ɑ5", "ŋ"),
+    "a": ("a5",),
+    "ai": ("ai5",),
+    "ao": ("ɑu5",),
+    "an": ("a5", "n"),
+    "ang": ("ɑ5", "ŋ"),
+    "o": ("o5",),
+    "ou": ("ou5",),
+    "ong": ("onɡ5",),
+    "e": ("ə5",),
+    "ei": ("ei5",),
+    "en": ("ə5", "n"),
+    "eng": ("ə5", "ŋ"),
+    "er": ("ər5",),
+    "ê": ("ɛ",),
+    "i": ("i5",),
+    "ia": ("iɑ5",),
+    "ie": ("iɛ5",),
+    "iao": ("j", "ɑu5"),
+    "iu": ("iou5",),
+    "iou": ("iou5",),
+    "ian": ("iɛ5", "n"),
+    "iang": ("iɑ5", "ŋ"),
+    "in": ("i5", "n"),
+    "ing": ("i5", "ŋ"),
+    "iong": ("j", "onɡ5"),
+    "iai": ("j", "ai5"),
+    "io": ("j", "o5"),
+    "u": ("u5",),
+    "ua": ("ua5",),
+    "uo": ("uo5",),
+    "uai": ("uai5",),
+    "ui": ("uei5",),
+    "uei": ("uei5",),
+    "uan": ("u", "a5", "n"),
+    "uang": ("u", "ɑ5", "ŋ"),
+    "un": ("uə5", "n"),
+    "uen": ("uə5", "n"),
+    "ueng": ("u", "ə5", "ŋ"),
+    "uong": ("u", "onɡ5"),
+    "uao": ("u", "ɑu5"),
+    "v": ("y5",),
+    "ve": ("yɛ5",),
+    "ue": ("yɛ5",),
+    "van": ("yæ5", "n"),
+    "vn": ("y5", "n"),
+    "vang": ("y", "ɑ5", "ŋ"),
 }
 MANDARIN_VOWEL_TOKENS = {
-    "a5": "a", "ai5": "a", "ɑu5": "a", "ɑ5": "a", "ua5": "a", "uai5": "a", "iɑ5": "a",
-    "i5": "i", "i.5": "i", "i̪5": "i",
-    "ei5": "e", "iɛ5": "e", "yɛ5": "e", "yæ5": "e", "uei5": "e", "uə5": "e", "ə5": "e", "ər5": "e", "ɛ": "e",
-    "u5": "u", "y5": "u", "onɡ5": "u",
-    "o5": "o", "uo5": "o", "ou5": "o", "iou5": "o",
+    "a5": "a",
+    "ai5": "a",
+    "ɑu5": "a",
+    "ɑ5": "a",
+    "ua5": "a",
+    "uai5": "a",
+    "iɑ5": "a",
+    "i5": "i",
+    "i.5": "i",
+    "i̪5": "i",
+    "ei5": "e",
+    "iɛ5": "e",
+    "yɛ5": "e",
+    "yæ5": "e",
+    "uei5": "e",
+    "uə5": "e",
+    "ə5": "e",
+    "ər5": "e",
+    "ɛ": "e",
+    "u5": "u",
+    "y5": "u",
+    "onɡ5": "u",
+    "o5": "o",
+    "uo5": "o",
+    "ou5": "o",
+    "iou5": "o",
 }
-MANDARIN_RISING_DIPHTHONGS = frozenset({"iɛ5", "uei5", "uo5", "iou5", "ua5", "uai5", "iɑ5", "yɛ5", "yæ5"})
+MANDARIN_RISING_DIPHTHONGS = frozenset(
+    {"iɛ5", "uei5", "uo5", "iou5", "ua5", "uai5", "iɑ5", "yɛ5", "yæ5"}
+)
 
 
 def select_device(requested="auto"):
@@ -87,9 +159,11 @@ def viseme(phone):
 
 
 def labeled_phones(row):
-    return [(start, end, shape) for start, end, phone in
-            zip(row["phone_starts"], row["phone_ends"], row["phones"])
-            if (shape := viseme(phone))]
+    return [
+        (start, end, shape)
+        for start, end, phone in zip(row["phone_starts"], row["phone_ends"], row["phones"])
+        if (shape := viseme(phone))
+    ]
 
 
 class MandarinG2P:
@@ -135,7 +209,9 @@ class MandarinG2P:
         expanded = "".join(expanded_chars)
         if not expanded:
             return "", [], []
-        syllables = self.pinyin.lazy_pinyin(expanded, style=Style.NORMAL, errors=lambda chars: list(chars))
+        syllables = self.pinyin.lazy_pinyin(
+            expanded, style=Style.NORMAL, errors=lambda chars: list(chars)
+        )
         if len(syllables) != len(expanded):
             # Preserve exact alignment with orig_spans if custom text produces combined non-Han tokens.
             return "", [], []
@@ -200,7 +276,11 @@ def _spans_from_ctc_peaks(
                 else min(duration, next_start, te_raw + max_right, 0.5 * (te_raw + next_start))
             )
             ts = left
-            te = min(duration, next_start, max(te_raw + 0.015, right)) if cap_right else max(te_raw + 0.02, right)
+            te = (
+                min(duration, next_start, max(te_raw + 0.015, right))
+                if cap_right
+                else max(te_raw + 0.02, right)
+            )
             if te > ts:
                 spans.append((ts, te, shape))
         elif phone in labial_phones:
@@ -218,13 +298,17 @@ class _CtcPhoneTeacher:
         directory = Path(directory)
         self.device = torch.device(device) if device is not None else select_device()
         self.extract = AutoFeatureExtractor.from_pretrained(directory, local_files_only=True)
-        self.model = model_cls.from_pretrained(directory, local_files_only=True).eval().to(self.device)
+        self.model = (
+            model_cls.from_pretrained(directory, local_files_only=True).eval().to(self.device)
+        )
         self.vocab = json.loads((directory / "vocab.json").read_text(encoding="utf-8"))
         self.id_to_phone = {index: phone for phone, index in self.vocab.items()}
         self.blank = self.vocab.get(blank_token, 0)
         self.stride = int(np.prod(self.model.config.conv_stride)) / self.extract.sampling_rate
         receptive = 1
-        for kernel, stride in reversed(list(zip(self.model.config.conv_kernel, self.model.config.conv_stride))):
+        for kernel, stride in reversed(
+            list(zip(self.model.config.conv_kernel, self.model.config.conv_stride))
+        ):
             receptive = (receptive - 1) * stride + kernel
         self.offset = receptive / (2 * self.extract.sampling_rate)
         self.labels = {}
@@ -247,13 +331,18 @@ class _CtcPhoneTeacher:
         real_frames = int(self.model._get_feat_extract_output_lengths(raw_len))
         if self.device.type == "xpu":
             buckets = (4 * rate, 8 * rate, 12 * rate, 16 * rate, 20 * rate, 26 * rate)
-            target_len = next((b for b in buckets if b >= raw_len), ((raw_len + rate - 1) // rate) * rate)
+            target_len = next(
+                (b for b in buckets if b >= raw_len), ((raw_len + rate - 1) // rate) * rate
+            )
             if target_len > raw_len:
                 mask = torch.zeros((1, target_len), dtype=torch.long)
                 mask[:, :raw_len] = 1
                 padded_iv = torch.zeros((1, target_len), dtype=input_values.dtype)
                 padded_iv[:, :raw_len] = input_values
-                inputs = {"input_values": padded_iv.to(self.device), "attention_mask": mask.to(self.device)}
+                inputs = {
+                    "input_values": padded_iv.to(self.device),
+                    "attention_mask": mask.to(self.device),
+                }
             else:
                 inputs = {"input_values": input_values.to(self.device)}
         else:
@@ -363,7 +452,9 @@ class JapanesePhoneTeacher(_CtcPhoneTeacher):
 
     def __init__(self, directory, device=None):
         super().__init__(directory, HubertForCTC, blank_token="PAD", device=device)
-        self.labels = {index: shape for phone, index in self.vocab.items() if (shape := viseme(phone))}
+        self.labels = {
+            index: shape for phone, index in self.vocab.items() if (shape := viseme(phone))
+        }
         self.vowel_map = {v: v for v in "aiueo"}
         self.fold_groups = [
             [self.vocab[a], self.vocab[b]]
@@ -375,20 +466,31 @@ class JapanesePhoneTeacher(_CtcPhoneTeacher):
         """Force-align a Japanese transcript with torchaudio C++ CTC forced alignment."""
         phones = text_to_hubert_phones(text, self.vocab)
         return self._align_tokens(
-            audio, phones, self.fold_groups, self.vowel_map, LABIAL_PHONES,
+            audio,
+            phones,
+            self.fold_groups,
+            self.vowel_map,
+            LABIAL_PHONES,
             pause_phones=PAUSE_PHONES,
             normalize_phone=lambda p: p.lower() if p in ("I", "U") else p,
-            strict=strict, min_lp=-0.35,
+            strict=strict,
+            min_lp=-0.35,
         )
 
     def align_with_posteriors(self, audio, text, strict=False):
         """Return (spans, soft_posteriors) for frame-level teacher knowledge distillation."""
         phones = text_to_hubert_phones(text, self.vocab)
         return self._align_tokens(
-            audio, phones, self.fold_groups, self.vowel_map, LABIAL_PHONES,
+            audio,
+            phones,
+            self.fold_groups,
+            self.vowel_map,
+            LABIAL_PHONES,
             pause_phones=PAUSE_PHONES,
             normalize_phone=lambda p: p.lower() if p in ("I", "U") else p,
-            strict=strict, min_lp=-0.35, return_soft=True,
+            strict=strict,
+            min_lp=-0.35,
+            return_soft=True,
         )
 
 
@@ -404,12 +506,16 @@ def _syllable_to_espeak(syllable):
     if erhua:
         s = s[:-1]
     ini = next((cand for cand in _MANDARIN_INITIAL_KEYS if s.startswith(cand)), "")
-    fin = s[len(ini):]
+    fin = s[len(ini) :]
     if ini in ("j", "q", "x") and fin.startswith("u"):
         fin = "v" + fin[1:]
     if s.startswith("y"):
         tokens.append("j")
-        fin = s[1:] if s in ("yi", "yin", "ying") else ("v" + s[2:] if s.startswith("yu") else "i" + s[1:])
+        fin = (
+            s[1:]
+            if s in ("yi", "yin", "ying")
+            else ("v" + s[2:] if s.startswith("yu") else "i" + s[1:])
+        )
     elif s.startswith("w"):
         tokens.append("w")
         fin = "u" if s == "wu" else "u" + s[1:]
@@ -530,30 +636,85 @@ def _number_token_to_words(tok):
 
 
 ENGLISH_ARPABET_VISEMES = {
-    "AA": "a", "AE": "a", "AW": "a", "AY": "a", "AH1": "a", "AH2": "a",
-    "IH": "i", "IY": "i",
-    "UH": "u", "UW": "u",
-    "EH": "e", "ER": "e", "EY": "e", "AH0": "e", "AH": "e",
-    "AO": "o", "OW": "o", "OY": "o",
+    "AA": "a",
+    "AE": "a",
+    "AW": "a",
+    "AY": "a",
+    "AH1": "a",
+    "AH2": "a",
+    "IH": "i",
+    "IY": "i",
+    "UH": "u",
+    "UW": "u",
+    "EH": "e",
+    "ER": "e",
+    "EY": "e",
+    "AH0": "e",
+    "AH": "e",
+    "AO": "o",
+    "OW": "o",
+    "OY": "o",
 }
 ENGLISH_LABIAL_ARPABET = frozenset({"P", "B", "M"})
 _EN_WORD_RE = re.compile(r"'?[A-Za-z]+(?:'[A-Za-z]+)?|\d+(?:\.\d+)?")
 _EN_DIGRAPHS = (
-    ("tion", ("SH", "AH0", "N")), ("sion", ("ZH", "AH0", "N")),
-    ("ough", ("AO1",)), ("igh", ("AY1",)), ("ph", ("F",)), ("sh", ("SH",)),
-    ("ch", ("CH",)), ("th", ("TH",)), ("ng", ("NG",)), ("qu", ("K", "W")),
-    ("ck", ("K",)), ("wh", ("W",)), ("oo", ("UW1",)), ("ee", ("IY1",)),
-    ("ea", ("IY1",)), ("ai", ("EY1",)), ("ay", ("EY1",)), ("oa", ("OW1",)),
-    ("ou", ("AW1",)), ("ow", ("OW1",)), ("au", ("AO1",)), ("aw", ("AO1",)),
-    ("oi", ("OY1",)), ("oy", ("OY1",)), ("er", ("ER0",)), ("ir", ("ER1",)),
-    ("ur", ("ER1",)), ("ar", ("AA1", "R")), ("or", ("AO1", "R")),
+    ("tion", ("SH", "AH0", "N")),
+    ("sion", ("ZH", "AH0", "N")),
+    ("ough", ("AO1",)),
+    ("igh", ("AY1",)),
+    ("ph", ("F",)),
+    ("sh", ("SH",)),
+    ("ch", ("CH",)),
+    ("th", ("TH",)),
+    ("ng", ("NG",)),
+    ("qu", ("K", "W")),
+    ("ck", ("K",)),
+    ("wh", ("W",)),
+    ("oo", ("UW1",)),
+    ("ee", ("IY1",)),
+    ("ea", ("IY1",)),
+    ("ai", ("EY1",)),
+    ("ay", ("EY1",)),
+    ("oa", ("OW1",)),
+    ("ou", ("AW1",)),
+    ("ow", ("OW1",)),
+    ("au", ("AO1",)),
+    ("aw", ("AO1",)),
+    ("oi", ("OY1",)),
+    ("oy", ("OY1",)),
+    ("er", ("ER0",)),
+    ("ir", ("ER1",)),
+    ("ur", ("ER1",)),
+    ("ar", ("AA1", "R")),
+    ("or", ("AO1", "R")),
 )
 _EN_CHARS = {
-    "a": ("AE1",), "b": ("B",), "c": ("K",), "d": ("D",), "e": ("EH1",),
-    "f": ("F",), "g": ("G",), "h": ("HH",), "i": ("IH1",), "j": ("JH",),
-    "k": ("K",), "l": ("L",), "m": ("M",), "n": ("N",), "o": ("AA1",),
-    "p": ("P",), "q": ("K",), "r": ("R",), "s": ("S",), "t": ("T",),
-    "u": ("AH1",), "v": ("V",), "w": ("W",), "x": ("K", "S"), "y": ("IY0",), "z": ("Z",),
+    "a": ("AE1",),
+    "b": ("B",),
+    "c": ("K",),
+    "d": ("D",),
+    "e": ("EH1",),
+    "f": ("F",),
+    "g": ("G",),
+    "h": ("HH",),
+    "i": ("IH1",),
+    "j": ("JH",),
+    "k": ("K",),
+    "l": ("L",),
+    "m": ("M",),
+    "n": ("N",),
+    "o": ("AA1",),
+    "p": ("P",),
+    "q": ("K",),
+    "r": ("R",),
+    "s": ("S",),
+    "t": ("T",),
+    "u": ("AH1",),
+    "v": ("V",),
+    "w": ("W",),
+    "x": ("K", "S"),
+    "y": ("IY0",),
+    "z": ("Z",),
 }
 
 
@@ -664,7 +825,9 @@ class EnglishPhoneTeacher(_CtcPhoneTeacher):
         self._idx_o = [self.vocab[t] for t in ("AO", "OW", "OY") if t in self.vocab]
         self._idx_u = [self.vocab[t] for t in ("UH", "UW") if t in self.vocab]
         self._idx_i = [self.vocab[t] for t in ("IH", "IY") if t in self.vocab]
-        self._idx_all_v = sorted(set(self._idx_a + self._idx_e + self._idx_o + self._idx_u + self._idx_i))
+        self._idx_all_v = sorted(
+            set(self._idx_a + self._idx_e + self._idx_o + self._idx_u + self._idx_i)
+        )
 
     def _vowel_projection(self):
         proj = super()._vowel_projection()

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Align a reference transcript to a short clip and write Pyoko cue JSON."""
+
 import argparse
 import json
 from pathlib import Path
 
-import torch
 import soundfile as sf
-
+import torch
 from phones import EnglishPhoneTeacher, JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
 from train import RATE, read_audio
 
@@ -49,8 +49,10 @@ def main():
             end = finish
     if not cues:
         parser.error("alignment produced no usable cues")
-    args.output.write_text(json.dumps({"transcript": transcript, "cues": cues},
-                                      ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(
+        json.dumps({"transcript": transcript, "cues": cues}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

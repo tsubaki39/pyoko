@@ -1,0 +1,113 @@
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+wasm_manifest := "bindings/wasm/Cargo.toml"
+wasm_out      := "bindings/wasm/target/wasm32-unknown-unknown/release/pyoko.wasm"
+web_wasm      := "bindings/web/pyoko.wasm"
+
+[private]
+default:
+    @just --list --unsorted
+
+# ─── Setup ───────────────────────────────────────────────────
+
+[group('setup')]
+setup:
+    rustup target add wasm32-unknown-unknown
+    cargo binstall -y cbindgen dprint deno
+    uv sync --locked
+
+# ─── Verify ──────────────────────────────────────────────────
+
+[group('verify')]
+fmt:
+    cargo fmt --all
+    cargo fmt --manifest-path {{wasm_manifest}} --all
+    dprint fmt
+    uv run --locked ruff format training
+
+[group('verify')]
+fmt-check:
+    cargo fmt --all -- --check
+    cargo fmt --manifest-path {{wasm_manifest}} --all -- --check
+    dprint check
+    uv run --locked ruff format --check training
+
+[group('verify')]
+lint:
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --manifest-path {{wasm_manifest}} --target wasm32-unknown-unknown --all-targets -- -D warnings
+    cbindgen --config bindings/c/cbindgen.toml --crate pyoko-c --output bindings/c/pyoko.h --verify
+    cargo doc --workspace --no-deps --all-features
+    uv run --locked ruff check training
+    deno check --config bindings/web/deno.json bindings/web
+
+[group('verify')]
+check: fmt-check lint test
+
+# ─── Test ────────────────────────────────────────────────────
+
+[group('test')]
+test: test-rust test-web
+
+[group('test')]
+test-rust:
+    cargo test --workspace --all-features
+    cargo test --manifest-path {{wasm_manifest}}
+
+[group('test')]
+test-web: build-wasm
+    deno test --config bindings/web/deno.json --allow-read=bindings,assets bindings/web/profile.test.mjs
+
+[group('test')]
+bench:
+    cargo run --release --example benchmark
+
+# ─── Build ───────────────────────────────────────────────────
+
+[group('build')]
+build-cli:
+    cargo build --release --features offline --bin pyoko
+
+[group('build')]
+build-c:
+    cargo build -p pyoko-c --release
+
+[group('build')]
+build-wasm:
+    cargo build --manifest-path {{wasm_manifest}} --target wasm32-unknown-unknown --release
+    uv run --locked python -c "import shutil; shutil.copyfile('{{wasm_out}}', '{{web_wasm}}')"
+
+[group('build')]
+build-wasm-slim:
+    cargo build --manifest-path {{wasm_manifest}} --target wasm32-unknown-unknown --release --no-default-features
+    uv run --locked python -c "import shutil; shutil.copyfile('{{wasm_out}}', '{{web_wasm}}')"
+
+[group('build')]
+cbindgen:
+    cbindgen --config bindings/c/cbindgen.toml --crate pyoko-c --output bindings/c/pyoko.h
+
+# ─── Train & CLI ─────────────────────────────────────────────
+
+[group('train')]
+cli *args="":
+    cargo run --release --features offline --bin pyoko -- {{args}}
+
+[group('train')]
+sync:
+    uv sync --locked
+
+[group('train')]
+fetch:
+    uv run --locked training/hub.py fetch
+
+[group('train')]
+align *args="":
+    uv run --locked training/align.py {{args}}
+
+[group('train')]
+train *args="":
+    uv run --locked training/train.py {{args}}
+
+[group('train')]
+publish *args="":
+    uv run --locked training/hub.py publish {{args}}

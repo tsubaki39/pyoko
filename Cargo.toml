@@ -1,5 +1,5 @@
 [workspace]
-members = ["bindings/c", "bindings/bevy"]
+members = ["bindings/bevy", "bindings/c"]
 exclude = ["bindings/wasm"]
 default-members = ["."]
 resolver = "3"
@@ -8,10 +8,18 @@ resolver = "3"
 name = "pyoko"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+include = [
+  "/Cargo.toml",
+  "/README.md",
+  "/LICENSE-*",
+  "/src/**",
+  "/assets/**",
+  "/examples/**",
+  "/tests/**",
+]
 license = "MIT OR Apache-2.0"
+rust-version = "1.88"
 description = "Pure-Rust causal PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English"
-include = ["/Cargo.toml", "/README.md", "/LICENSE-*", "/src/**", "/assets/**", "/examples/**", "/tests/**"]
 
 [features]
 default = ["bundled-weights"]
@@ -23,7 +31,10 @@ offline = ["dep:clap", "dep:glam", "dep:gltf", "dep:hound", "profiles"]
 biquad = "0.6"
 clap = { version = "4.5", features = ["derive"], optional = true }
 glam = { version = "0.34", optional = true }
-gltf = { version = "1.4", default-features = false, features = ["extensions", "names"], optional = true }
+gltf = { version = "1.4", default-features = false, features = [
+  "extensions",
+  "names",
+], optional = true }
 half = { version = "2", default-features = false }
 hound = { version = "3.5", optional = true }
 realfft = "3.5"

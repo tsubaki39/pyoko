@@ -40,6 +40,7 @@ trilingual CTC span purification, calibrated Weighted BCE on `closure`,
 zero-phase training-only telephony/HPF audio augmentation, and online VTLP
 (`±5.5%` Mel warp) + vectorized SpecAugment + low-band mic rolloff / spectral
 tilt / noise augmentation:
+
 - **Mandarin**: [THCHS-30 Segment](https://huggingface.co/datasets/changelinglab/thchs30-segment)
   (`Apache-2.0`), expressive 7-emotion voice acting from
   [ATH-MaaS/CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) (`Apache-2.0`,
