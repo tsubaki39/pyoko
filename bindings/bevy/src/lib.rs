@@ -107,7 +107,7 @@ mod tests {
         let (mut audio, frames) = connect(Engine::new(16_000).unwrap(), 2);
         let mut app = App::new();
         app.insert_resource(frames).add_plugins(PyokoPlugin);
-        assert_eq!(audio.push(&[0.0; 960]), 2);
+        assert_eq!(audio.push(&[0.0; 1_120]), 2);
         app.update();
         assert_eq!(
             app.world()

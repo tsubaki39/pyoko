@@ -3,6 +3,7 @@ name = "bevy_pyoko"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "Bevy plugin for pyoko (Mandarin, Japanese, and English PCM-driven lip-sync and character performance)"
 
 [dependencies]
 bevy_app = { version = "0.20", default-features = false, features = ["std"] }

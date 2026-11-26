@@ -1,6 +1,7 @@
 //! Shared causal feature extraction and interchangeable acoustic estimators.
 
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
+use half::f16;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::{Arc, OnceLock};
 
@@ -11,15 +12,17 @@ const FFT: usize = 1_024;
 const SPECTRUM_BINS: usize = FFT / 2 + 1;
 pub const BANDS: usize = 32;
 pub const CEPSTRAL_DIMS: usize = 16;
+pub const DELTA_CEPSTRAL_DIMS: usize = CEPSTRAL_DIMS;
 pub const SCALAR_COUNT: usize = 6;
-pub const FEATURE_COUNT: usize = BANDS + CEPSTRAL_DIMS + SCALAR_COUNT;
+const SCALAR_START: usize = BANDS + CEPSTRAL_DIMS + DELTA_CEPSTRAL_DIMS;
+pub const FEATURE_COUNT: usize = SCALAR_START + SCALAR_COUNT;
 pub const TCN_CHANNELS: usize = 160;
 pub const TCN_BLOCKS: usize = 5;
 pub const TCN_KERNEL: usize = 3;
 pub const TCN_DILATIONS: [usize; TCN_BLOCKS] = [1, 2, 4, 8, 16];
 pub const OUTPUTS: usize = 9;
 pub const MAX_LOOKAHEAD: usize = 8;
-pub const DEFAULT_LOOKAHEAD: usize = 2;
+pub const DEFAULT_LOOKAHEAD: usize = 3;
 const HIGH_BIN_START: usize = 240;
 const EMA_ALPHA_SPEECH: f32 = 0.025;
 const MEL_MIN_HZ: f32 = 60.0;
@@ -45,7 +48,8 @@ pub trait Frontend {
     ///
     /// Features `0..32` are speech-gated EMA-CMVN centered Log-Mel bands (`60–7600 Hz`, 1024-FFT),
     /// `32..48` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c16`),
-    /// and `48..54` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
+    /// `48..64` are causal cepstral velocity deltas (`0.5 * (c[t] - c[t-2])`),
+    /// and `64..70` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
     fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame;
 }
 
@@ -210,6 +214,8 @@ pub struct PcmAnalyzer {
     ema_mel: [f32; BANDS],
     var_mel: [f32; BANDS],
     ema_initialized: bool,
+    prev_cep: [[f32; CEPSTRAL_DIMS]; 2],
+    cep_initialized: bool,
 }
 
 impl PcmAnalyzer {
@@ -256,6 +262,8 @@ impl PcmAnalyzer {
             ema_mel: [0.0; BANDS],
             var_mel: [0.5; BANDS],
             ema_initialized: false,
+            prev_cep: [[0.0; CEPSTRAL_DIMS]; 2],
+            cep_initialized: false,
         })
     }
 
@@ -406,14 +414,25 @@ impl PcmAnalyzer {
                 mel_shape[i].clamp(-4.0, 4.0)
             };
         }
+        let mut cep = [0.0_f32; CEPSTRAL_DIMS];
         for (k, basis_row) in self.basis.dct.iter().enumerate() {
             let mut acc = 0.0_f32;
             for (&x, &c) in row[..BANDS].iter().zip(basis_row) {
                 acc += x * c;
             }
+            cep[k] = acc;
             row[BANDS + k] = acc;
         }
-        row[BANDS + CEPSTRAL_DIMS..].copy_from_slice(&[
+        if !self.cep_initialized {
+            self.prev_cep = [cep; 2];
+            self.cep_initialized = true;
+        }
+        for (k, (&cur_c, &old_c)) in cep.iter().zip(&self.prev_cep[0]).enumerate() {
+            row[BANDS + CEPSTRAL_DIMS + k] = 0.5 * (cur_c - old_c);
+        }
+        self.prev_cep[0] = self.prev_cep[1];
+        self.prev_cep[1] = cep;
+        row[SCALAR_START..].copy_from_slice(&[
             level,
             crosses as f32 / (WINDOW - 1) as f32,
             periodicity.clamp(0.0, 1.0),
@@ -468,7 +487,7 @@ impl Dsp {
 
 impl Frontend for Dsp {
     fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        let scalars = f[BANDS + CEPSTRAL_DIMS..].try_into().unwrap();
+        let scalars = f[SCALAR_START..].try_into().unwrap();
         controls(&scalars, Self::vowels(f), None)
     }
 }
@@ -479,12 +498,12 @@ fn silu(x: f32) -> f32 {
 }
 
 struct TcnBlockWeights {
-    // [TCN_KERNEL][TCN_CHANNELS][TCN_CHANNELS] flattened for SIMD inner loop across out channels.
-    weight: Box<[f32; TCN_KERNEL * TCN_CHANNELS * TCN_CHANNELS]>,
-    bias: [f32; TCN_CHANNELS],
+    // [TCN_KERNEL][TCN_CHANNELS][2 * TCN_CHANNELS] flattened for SwiGLU causal TCN inner loop.
+    weight: Box<[f32; TCN_KERNEL * TCN_CHANNELS * (2 * TCN_CHANNELS)]>,
+    bias: [f32; 2 * TCN_CHANNELS],
 }
 
-/// 54-D spectral/cepstral input, 5 dilated causal TCN residual blocks + LayerNorm, 9 logits, 20 ms lookahead.
+/// 70-D spectral/cepstral+velocity input, 5 dilated causal SwiGLU-TCN residual blocks + LayerNorm, 9 logits, 30 ms lookahead.
 pub struct Micro {
     proj_w: Box<[f32; FEATURE_COUNT * TCN_CHANNELS]>,
     proj_b: [f32; TCN_CHANNELS],
@@ -506,7 +525,7 @@ pub struct Micro {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid PYK4 acoustic weights")]
+#[error("invalid PYK6 acoustic weights")]
 pub struct WeightError;
 
 impl Default for Micro {
@@ -516,16 +535,82 @@ impl Default for Micro {
 }
 
 const PROJ_LEN: usize = FEATURE_COUNT * TCN_CHANNELS;
-const BLOCK_W_LEN: usize = TCN_KERNEL * TCN_CHANNELS * TCN_CHANNELS;
-const BLOCK_LEN: usize = BLOCK_W_LEN + TCN_CHANNELS;
+const BLOCK_GATE_CHANNELS: usize = 2 * TCN_CHANNELS;
+const BLOCK_TAP_STRIDE: usize = TCN_CHANNELS * BLOCK_GATE_CHANNELS;
+const BLOCK_W_LEN: usize = TCN_KERNEL * BLOCK_TAP_STRIDE;
 const LN_LEN: usize = 2 * TCN_CHANNELS;
 const HEAD_LEN: usize = TCN_CHANNELS * OUTPUTS;
-const PYK4_HEADER_BYTES: usize = 16;
-const PYK4_WEIGHT_COUNT: usize =
-    PROJ_LEN + TCN_CHANNELS + TCN_BLOCKS * BLOCK_LEN + LN_LEN + HEAD_LEN + OUTPUTS;
+const WEIGHT_GROUP_SIZE: usize = 32;
+const PYK6_HEADER_BYTES: usize = 16;
+
+const fn quantized_matrix_bytes(rows: usize, cols: usize) -> usize {
+    let group = if cols < WEIGHT_GROUP_SIZE {
+        cols
+    } else {
+        WEIGHT_GROUP_SIZE
+    };
+    let total = rows * cols;
+    (total / group) * 2 + total
+}
+
+const PYK6_PAYLOAD_BYTES: usize = quantized_matrix_bytes(FEATURE_COUNT, TCN_CHANNELS)
+    + TCN_CHANNELS * 4
+    + TCN_BLOCKS
+        * (quantized_matrix_bytes(TCN_KERNEL * TCN_CHANNELS, BLOCK_GATE_CHANNELS)
+            + BLOCK_GATE_CHANNELS * 4)
+    + LN_LEN * 4
+    + quantized_matrix_bytes(TCN_CHANNELS, OUTPUTS)
+    + OUTPUTS * 4;
+
+fn take_f32_array<const N: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<[f32; N], WeightError> {
+    let end = *cursor + N * 4;
+    let mut out = [0.0_f32; N];
+    for (dst, &raw) in out.iter_mut().zip(bytes[*cursor..end].as_chunks::<4>().0) {
+        let value = f32::from_le_bytes(raw);
+        if !value.is_finite() || value.abs() > 1_000.0 {
+            return Err(WeightError);
+        }
+        *dst = value;
+    }
+    *cursor = end;
+    Ok(out)
+}
+
+fn take_i8_group_matrix<const LEN: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    cols: usize,
+) -> Result<Box<[f32; LEN]>, WeightError> {
+    let group = cols.min(WEIGHT_GROUP_SIZE);
+    let groups = LEN / group;
+    let scales_end = *cursor + groups * 2;
+    let quants_end = scales_end + LEN;
+    let scales = &bytes[*cursor..scales_end];
+    let quants = &bytes[scales_end..quants_end];
+    *cursor = quants_end;
+
+    let mut out = vec![0.0_f32; LEN];
+    for ((dst_chunk, &raw_scale), q_chunk) in out
+        .chunks_exact_mut(group)
+        .zip(scales.as_chunks::<2>().0)
+        .zip(quants.chunks_exact(group))
+    {
+        let scale = f16::from_le_bytes(raw_scale).to_f32();
+        if !scale.is_finite() || scale <= 0.0 || scale > 100.0 {
+            return Err(WeightError);
+        }
+        for (dst, &q) in dst_chunk.iter_mut().zip(q_chunk) {
+            *dst = f32::from(q as i8) * scale;
+        }
+    }
+    out.into_boxed_slice().try_into().map_err(|_| WeightError)
+}
 
 impl Micro {
-    /// Reads a `PYK4` causal TCN export with little-endian `f32` channel-last weights.
+    /// Reads a `PYK6` causal SwiGLU-TCN export with group-32 `int8` matrices and `f32` vectors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
         let mut expected = [0_u8; 10];
         expected[0..2].copy_from_slice(&(FEATURE_COUNT as u16).to_le_bytes());
@@ -534,8 +619,8 @@ impl Micro {
         expected[6..8].copy_from_slice(&(TCN_KERNEL as u16).to_le_bytes());
         expected[8..10].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
 
-        if bytes.len() != PYK4_HEADER_BYTES + PYK4_WEIGHT_COUNT * 4
-            || &bytes[..4] != b"PYK4"
+        if bytes.len() != PYK6_HEADER_BYTES + PYK6_PAYLOAD_BYTES
+            || &bytes[..4] != b"PYK6"
             || bytes[4..14] != expected
         {
             return Err(WeightError);
@@ -545,60 +630,23 @@ impl Micro {
             return Err(WeightError);
         }
 
-        let mut floats = Vec::with_capacity(PYK4_WEIGHT_COUNT);
-        for &raw in bytes[PYK4_HEADER_BYTES..].as_chunks::<4>().0 {
-            let value = f32::from_le_bytes(raw);
-            if !value.is_finite() || value.abs() > 1_000.0 {
-                return Err(WeightError);
-            }
-            floats.push(value);
-        }
-
-        let mut cursor = 0;
-        let take_vec = |src: &[f32], pos: &mut usize, len: usize| {
-            let slice = &src[*pos..*pos + len];
-            *pos += len;
-            slice.to_vec()
-        };
-        let proj_w: Box<[f32; PROJ_LEN]> = take_vec(&floats, &mut cursor, PROJ_LEN)
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| WeightError)?;
-        let proj_b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
-            .try_into()
-            .map_err(|_| WeightError)?;
-        cursor += TCN_CHANNELS;
+        let mut cursor = PYK6_HEADER_BYTES;
+        let proj_w: Box<[f32; PROJ_LEN]> = take_i8_group_matrix(bytes, &mut cursor, TCN_CHANNELS)?;
+        let proj_b: [f32; TCN_CHANNELS] = take_f32_array(bytes, &mut cursor)?;
 
         let mut blocks = Vec::with_capacity(TCN_BLOCKS);
         for _ in 0..TCN_BLOCKS {
-            let w: Box<[f32; BLOCK_W_LEN]> = take_vec(&floats, &mut cursor, BLOCK_W_LEN)
-                .into_boxed_slice()
-                .try_into()
-                .map_err(|_| WeightError)?;
-            let b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
-                .try_into()
-                .map_err(|_| WeightError)?;
-            cursor += TCN_CHANNELS;
+            let w: Box<[f32; BLOCK_W_LEN]> =
+                take_i8_group_matrix(bytes, &mut cursor, BLOCK_GATE_CHANNELS)?;
+            let b: [f32; BLOCK_GATE_CHANNELS] = take_f32_array(bytes, &mut cursor)?;
             blocks.push(TcnBlockWeights { weight: w, bias: b });
         }
         let blocks: [TcnBlockWeights; TCN_BLOCKS] = blocks.try_into().map_err(|_| WeightError)?;
 
-        let ln_w: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
-            .try_into()
-            .map_err(|_| WeightError)?;
-        cursor += TCN_CHANNELS;
-        let ln_b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
-            .try_into()
-            .map_err(|_| WeightError)?;
-        cursor += TCN_CHANNELS;
-
-        let head_w: Box<[f32; HEAD_LEN]> = take_vec(&floats, &mut cursor, HEAD_LEN)
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| WeightError)?;
-        let head_b: [f32; OUTPUTS] = floats[cursor..cursor + OUTPUTS]
-            .try_into()
-            .map_err(|_| WeightError)?;
+        let ln_w: [f32; TCN_CHANNELS] = take_f32_array(bytes, &mut cursor)?;
+        let ln_b: [f32; TCN_CHANNELS] = take_f32_array(bytes, &mut cursor)?;
+        let head_w: Box<[f32; HEAD_LEN]> = take_i8_group_matrix(bytes, &mut cursor, OUTPUTS)?;
+        let head_b: [f32; OUTPUTS] = take_f32_array(bytes, &mut cursor)?;
 
         Ok(Self {
             proj_w,
@@ -633,14 +681,14 @@ fn eval_tcn_block<const RING: usize>(
     let mid = &ring[(*pos + d) % RING];
 
     let mut out = weights.bias;
-    let tap0 = &weights.weight[..TCN_CHANNELS * TCN_CHANNELS];
-    let tap1 = &weights.weight[TCN_CHANNELS * TCN_CHANNELS..2 * TCN_CHANNELS * TCN_CHANNELS];
-    let tap2 = &weights.weight[2 * TCN_CHANNELS * TCN_CHANNELS..];
+    let tap0 = &weights.weight[..BLOCK_TAP_STRIDE];
+    let tap1 = &weights.weight[BLOCK_TAP_STRIDE..2 * BLOCK_TAP_STRIDE];
+    let tap2 = &weights.weight[2 * BLOCK_TAP_STRIDE..];
 
     for (tap_src, tap_w) in [(older, tap0), (mid, tap1), (&cur, tap2)] {
         for (i, &val) in tap_src.iter().enumerate() {
             if val != 0.0 {
-                let row = &tap_w[i * TCN_CHANNELS..(i + 1) * TCN_CHANNELS];
+                let row = &tap_w[i * BLOCK_GATE_CHANNELS..(i + 1) * BLOCK_GATE_CHANNELS];
                 for (acc, &w) in out.iter_mut().zip(row) {
                     *acc += val * w;
                 }
@@ -651,8 +699,9 @@ fn eval_tcn_block<const RING: usize>(
     ring[*pos] = cur;
     *pos = (*pos + 1) % RING;
 
-    for (dst, &val) in x.iter_mut().zip(&out) {
-        *dst += silu(val);
+    let (u_slice, v_slice) = out.split_at(TCN_CHANNELS);
+    for ((dst, &u), &v) in x.iter_mut().zip(u_slice).zip(v_slice) {
+        *dst += u * silu(v);
     }
 }
 
@@ -730,7 +779,7 @@ impl Frontend for Micro {
             }
         }
 
-        let incoming: [f32; SCALAR_COUNT] = f[BANDS + CEPSTRAL_DIMS..].try_into().unwrap();
+        let incoming: [f32; SCALAR_COUNT] = f[SCALAR_START..].try_into().unwrap();
         let aligned_scalars = if self.lookahead == 0 {
             incoming
         } else {

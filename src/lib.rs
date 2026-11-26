@@ -1,4 +1,4 @@
-//! Real-time PCM to character performance with CPU-only Rust inference.
+//! Real-time PCM to character performance for Mandarin, Japanese, and English with CPU-only Rust inference.
 
 mod dynamics;
 pub mod frontend;

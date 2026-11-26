@@ -13,7 +13,7 @@ use pyoko::{
 };
 
 pub use pyoko::rig::PARAMETER_COUNT as PYOKO_PARAMETER_COUNT;
-pub const PYOKO_FEATURE_COUNT: usize = 54;
+pub const PYOKO_FEATURE_COUNT: usize = 70;
 
 const _: () = {
     assert!(PYOKO_FEATURE_COUNT == FEATURE_COUNT);
@@ -90,7 +90,7 @@ pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) ->
 }
 
 /// # Safety
-/// For nonzero len, weights must point to len readable bytes of a PYK4 model.
+/// For nonzero len, weights must point to len readable bytes of a PYK6 model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_create_with_weights(
     sample_rate: u32,
@@ -430,6 +430,8 @@ mod tests {
         assert!(pyoko_create(4_000, 1, 0).is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0) }.is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK4".as_ptr(), 4, 0) }.is_null());
+        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK5".as_ptr(), 4, 0) }.is_null());
+        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK6".as_ptr(), 4, 0) }.is_null());
         assert_eq!(
             unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) },
             -1
@@ -481,7 +483,7 @@ mod tests {
         let handle = unsafe { pyoko_create_with_weights(16_000, bytes.as_ptr(), bytes.len(), 1) };
         assert!(!handle.is_null());
         unsafe {
-            let pcm = [0.15_f32; 480];
+            let pcm = [0.15_f32; 640];
             let mut ticks = 0_usize;
             unsafe extern "C" fn on_frame(user: *mut std::ffi::c_void, _: *const PyokoFrame) {
                 unsafe { *(user as *mut usize) += 1 };
@@ -501,7 +503,7 @@ mod tests {
                 pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()),
                 0
             );
-            assert_eq!(ticks, 3);
+            assert_eq!(ticks, 4);
             pyoko_destroy(handle);
         }
 

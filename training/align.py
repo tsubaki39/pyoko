@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 import soundfile as sf
 
-from phones import JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
+from phones import EnglishPhoneTeacher, JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
 from train import RATE, Aligner, read_audio
 
 
@@ -16,7 +16,7 @@ def main():
     parser.add_argument("audio", type=Path)
     parser.add_argument("transcript", type=Path, help="UTF-8 text file")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--lang", choices=("zh", "ja"), required=True)
+    parser.add_argument("--lang", choices=("zh", "ja", "en"), required=True)
     parser.add_argument("--teacher", type=Path, default=None)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -29,10 +29,11 @@ def main():
     transcript = args.transcript.read_text(encoding="utf-8-sig").strip()
     if not transcript:
         parser.error("the transcript is empty")
-    language = {"zh": "cmn_hans_cn", "ja": "ja_jp"}[args.lang]
+    language = {"zh": "cmn_hans_cn", "ja": "ja_jp", "en": "en_us"}[args.lang]
     default_dir, teacher_cls = {
         "ja": ("japanese-hubert-v2", JapanesePhoneTeacher),
         "zh": ("phone-teacher", MandarinPhoneTeacher),
+        "en": ("hubert-en", EnglishPhoneTeacher),
     }[args.lang]
     data_dir = args.teacher.parent if args.teacher is not None else Path("training/data")
     teacher_dir = args.teacher or (

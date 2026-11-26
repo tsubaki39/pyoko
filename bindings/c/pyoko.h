@@ -32,7 +32,7 @@ typedef enum {
 } PyokoTrack;
 
 
-#define PYOKO_FEATURE_COUNT 54
+#define PYOKO_FEATURE_COUNT 70
 
 typedef struct Pyoko Pyoko;
 
@@ -56,7 +56,7 @@ struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t per
 
 /*
  # Safety
- For nonzero len, weights must point to len readable bytes of a PYK4 model.
+ For nonzero len, weights must point to len readable bytes of a PYK6 model.
  */
 struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
                                         const uint8_t *weights,

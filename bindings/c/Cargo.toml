@@ -3,6 +3,7 @@ name = "pyoko-c"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "C and WebAssembly ABI for pyoko (Mandarin, Japanese, and English PCM-driven lip-sync and character performance)"
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
