@@ -12,7 +12,7 @@ import torch
 import torchaudio
 from pypinyin import Style
 from pypinyin_g2pw import G2PWPinyin
-from transformers import AutoFeatureExtractor, HubertForCTC
+from transformers import AutoFeatureExtractor, HubertForCTC, Wav2Vec2ForCTC
 
 GROUPS = {
     "a": "aɑɐæ",
@@ -27,6 +27,41 @@ DIGIT_RE = re.compile(r"\d+(?:\.\d+)?")
 HANZI_RE = re.compile(r"[\u3400-\u9fff]")
 LABIAL_PHONES = frozenset({"b", "p", "m", "by", "py", "my"})
 SKIP_OPENJTALK_PHONES = frozenset({"pau", "sil"})
+PAUSE_PHONES = frozenset({"pau", "sil"})
+
+# eSpeak NG cmn token inventory inside facebook/wav2vec2-lv-60-espeak-cv-ft.
+MANDARIN_LABIAL_PHONES = frozenset({"p", "ph", "m"})
+MANDARIN_INITIALS = {
+    "b": "p", "p": "ph", "m": "m", "f": "f",
+    "d": "t", "t": "th", "n": "n", "l": "l",
+    "g": "k", "k": "kh", "h": "x",
+    "j": "tɕ", "q": "tɕh", "x": "ɕ",
+    "zh": "ts.", "ch": "ts.h", "sh": "s.", "r": "ʐ",
+    "z": "ts", "c": "tsh", "s": "s",
+}
+_MANDARIN_INITIAL_KEYS = tuple(sorted(MANDARIN_INITIALS, key=len, reverse=True))
+MANDARIN_FINALS = {
+    "a": ("a5",), "ai": ("ai5",), "ao": ("ɑu5",), "an": ("a5", "n"), "ang": ("ɑ5", "ŋ"),
+    "o": ("o5",), "ou": ("ou5",), "ong": ("onɡ5",),
+    "e": ("ə5",), "ei": ("ei5",), "en": ("ə5", "n"), "eng": ("ə5", "ŋ"), "er": ("ər5",), "ê": ("ɛ",),
+    "i": ("i5",), "ia": ("iɑ5",), "ie": ("iɛ5",), "iao": ("j", "ɑu5"),
+    "iu": ("iou5",), "iou": ("iou5",), "ian": ("iɛ5", "n"), "iang": ("iɑ5", "ŋ"),
+    "in": ("i5", "n"), "ing": ("i5", "ŋ"), "iong": ("j", "onɡ5"),
+    "iai": ("j", "ai5"), "io": ("j", "o5"),
+    "u": ("u5",), "ua": ("ua5",), "uo": ("uo5",), "uai": ("uai5",),
+    "ui": ("uei5",), "uei": ("uei5",), "uan": ("u", "a5", "n"), "uang": ("u", "ɑ5", "ŋ"),
+    "un": ("uə5", "n"), "uen": ("uə5", "n"), "ueng": ("u", "ə5", "ŋ"),
+    "uong": ("u", "onɡ5"), "uao": ("u", "ɑu5"),
+    "v": ("y5",), "ve": ("yɛ5",), "ue": ("yɛ5",),
+    "van": ("yæ5", "n"), "vn": ("y5", "n"), "vang": ("y", "ɑ5", "ŋ"),
+}
+MANDARIN_VOWEL_TOKENS = {
+    "a5": "a", "ai5": "a", "ɑu5": "a", "ɑ5": "a", "ua5": "a", "uai5": "a", "iɑ5": "a",
+    "i5": "i", "i.5": "i", "i̪5": "i",
+    "ei5": "e", "iɛ5": "e", "yɛ5": "e", "yæ5": "e", "uei5": "e", "uə5": "e", "ə5": "e", "ər5": "e", "ɛ": "e",
+    "u5": "u", "y5": "u", "onɡ5": "u",
+    "o5": "o", "uo5": "o", "ou5": "o", "iou5": "o",
+}
 
 
 def select_device(requested="auto"):
@@ -159,9 +194,10 @@ class MandarinG2P:
         # g2pw.__init__ falls back to config num_workers=2 when passed 0; force single-process CPU ORT.
         self.pinyin._g2pw.num_workers = 0
 
-    def pronunciation(self, text):
+    def expand_and_pinyin(self, text):
+        """Expand digits with cn2an and return (expanded_text, orig_spans, syllables)."""
         if not text:
-            return []
+            return "", [], []
         expanded_chars = []
         orig_spans = []
         cursor = 0
@@ -181,10 +217,16 @@ class MandarinG2P:
 
         expanded = "".join(expanded_chars)
         if not expanded:
-            return []
+            return "", [], []
         syllables = self.pinyin.lazy_pinyin(expanded, style=Style.NORMAL, errors=lambda chars: list(chars))
         if len(syllables) != len(expanded):
             # Preserve exact alignment with orig_spans if custom text produces combined non-Han tokens.
+            return "", [], []
+        return expanded, orig_spans, syllables
+
+    def pronunciation(self, text):
+        expanded, orig_spans, syllables = self.expand_and_pinyin(text)
+        if not expanded:
             return []
 
         result = []
@@ -204,32 +246,77 @@ class MandarinG2P:
 
 
 def text_to_hubert_phones(text, vocab):
-    """Convert Japanese text into HuBERT CTC vocabulary phone symbols via pyopenjtalk-plus."""
+    """Convert Japanese text into HuBERT CTC vocabulary symbols, keeping internal pauses as anchors."""
     phones = []
     for phone in pyopenjtalk.g2p(text).split():
-        if phone in SKIP_OPENJTALK_PHONES:
-            continue
         if phone in ("I", "U"):
             phone = phone.lower()
+        if phone in PAUSE_PHONES:
+            if phones and phones[-1] not in PAUSE_PHONES and phone in vocab:
+                phones.append(phone)
+            continue
         if phone in vocab:
             phones.append(phone)
+    while phones and phones[-1] in PAUSE_PHONES:
+        phones.pop()
     return phones
 
 
-class JapanesePhoneTeacher:
-    def __init__(self, directory, device=None):
-        self.device = device if device is not None else select_device()
+def _spans_from_ctc_peaks(raw, duration, stride, offset, vowel_map, labial_phones, pause_phones=()):
+    """Expand CTC alignment runs into symmetric midpoint spans constrained by neighbors and pauses."""
+    spans = []
+    for idx, (a, b, phone) in enumerate(raw):
+        if phone in pause_phones:
+            continue
+        ts_raw = max(0.0, a * stride + offset - 1.0)
+        te_raw = b * stride + offset - 1.0
+        prev_end = (raw[idx - 1][1] * stride + offset - 1.0) if idx > 0 else 0.0
+        next_start = (raw[idx + 1][0] * stride + offset - 1.0) if idx + 1 < len(raw) else duration
+        prev_is_pause = (idx == 0) or (raw[idx - 1][2] in pause_phones)
+        next_is_pause = (idx + 1 >= len(raw)) or (raw[idx + 1][2] in pause_phones)
+        shape = vowel_map.get(phone)
+        if shape is not None:
+            left = (
+                max(0.0, ts_raw - 0.03)
+                if prev_is_pause
+                else max(prev_end, ts_raw - 0.06, 0.5 * (prev_end + ts_raw))
+            )
+            right = (
+                min(duration, next_start, te_raw + 0.06)
+                if next_is_pause
+                else min(duration, next_start, te_raw + 0.14, 0.5 * (te_raw + next_start))
+            )
+            ts = left
+            te = max(te_raw + 0.02, right)
+            if te > ts:
+                spans.append((ts, te, shape))
+        elif phone in labial_phones:
+            cs = max(0.0, ts_raw - 0.025)
+            ce = min(duration, next_start, te_raw + 0.015)
+            if ce > cs:
+                spans.append((cs, ce, "closed"))
+    return spans
+
+
+class _CtcPhoneTeacher:
+    """Shared Hugging Face CTC inference, forced alignment, and fallback decoding."""
+
+    def __init__(self, directory, model_cls, blank_token, device=None):
+        directory = Path(directory)
+        self.device = torch.device(device) if device is not None else select_device()
         self.extract = AutoFeatureExtractor.from_pretrained(directory, local_files_only=True)
-        self.model = HubertForCTC.from_pretrained(directory, local_files_only=True).eval().to(self.device)
+        self.model = model_cls.from_pretrained(directory, local_files_only=True).eval().to(self.device)
         self.vocab = json.loads((directory / "vocab.json").read_text(encoding="utf-8"))
-        self.labels = {index: shape for phone, index in self.vocab.items() if (shape := viseme(phone))}
+        self.id_to_phone = {index: phone for phone, index in self.vocab.items()}
+        self.blank = self.vocab.get(blank_token, 0)
         self.stride = int(np.prod(self.model.config.conv_stride)) / self.extract.sampling_rate
         receptive = 1
         for kernel, stride in reversed(list(zip(self.model.config.conv_kernel, self.model.config.conv_stride))):
             receptive = (receptive - 1) * stride + kernel
         self.offset = receptive / (2 * self.extract.sampling_rate)
+        self.labels = {}
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _logits(self, audio):
         rate = self.extract.sampling_rate
         padded = np.pad(audio, (rate, rate // 2))
@@ -252,65 +339,43 @@ class JapanesePhoneTeacher:
             inputs = {k: v.to(self.device) for k, v in values.items()}
         return self.model(**inputs).logits[0, :real_frames].cpu()
 
-    def align(self, audio, text, strict=False):
-        """Force-align a Japanese transcript with torchaudio C++ CTC forced alignment."""
-        phones = text_to_hubert_phones(text, self.vocab)
+    def _align_tokens(
+        self, audio, phones, fold_groups, vowel_map, labial_phones,
+        pause_phones=(), normalize_phone=lambda p: p, strict=False, min_lp=-0.35,
+    ):
         if len(phones) < 2:
             return [] if strict else self(audio)
         logits = self._logits(audio)
         if logits.shape[0] < len(phones):
             return [] if strict else self(audio)
         log_probs = logits.log_softmax(dim=-1)
-        if "i" in self.vocab and "I" in self.vocab:
-            folded_i = torch.logaddexp(log_probs[:, self.vocab["i"]], log_probs[:, self.vocab["I"]])
-            log_probs[:, self.vocab["i"]] = folded_i
-            log_probs[:, self.vocab["I"]] = folded_i
-        if "u" in self.vocab and "U" in self.vocab:
-            folded_u = torch.logaddexp(log_probs[:, self.vocab["u"]], log_probs[:, self.vocab["U"]])
-            log_probs[:, self.vocab["u"]] = folded_u
-            log_probs[:, self.vocab["U"]] = folded_u
+        for group_idxs in fold_groups:
+            merged = torch.logsumexp(log_probs[:, group_idxs], dim=-1)
+            for idx in group_idxs:
+                log_probs[:, idx] = merged
 
-        blank = self.vocab.get("PAD", 0)
         targets = torch.tensor([self.vocab[p] for p in phones], dtype=torch.int32)
         aligned, scores = torchaudio.functional.forced_align(
-            log_probs.unsqueeze(0), targets.unsqueeze(0), blank=blank
+            log_probs.unsqueeze(0), targets.unsqueeze(0), blank=self.blank
         )
-        mean_lp = float(scores[0].mean())
-        if strict and mean_lp < -0.35:
+        if strict and float(scores[0].mean()) < min_lp:
             return []
 
-        id_to_phone = {idx: phone for phone, idx in self.vocab.items()}
         raw = []
         for tok, group in groupby(enumerate(aligned[0].tolist()), key=lambda item: item[1]):
-            if tok == blank:
+            if tok == self.blank:
                 continue
             indices = [idx for idx, _ in group]
-            phone = id_to_phone.get(tok, "")
+            phone = self.id_to_phone.get(tok, "")
             if phone:
-                raw.append((indices[0], indices[-1], phone.lower() if phone in ("I", "U") else phone))
+                raw.append((indices[0], indices[-1], normalize_phone(phone)))
 
         duration = len(audio) / self.extract.sampling_rate
-        spans = []
-        for idx, (a, b, phone) in enumerate(raw):
-            ts = max(0.0, a * self.stride + self.offset - 1.0)
-            te_raw = b * self.stride + self.offset - 1.0
-            nxt = (
-                raw[idx + 1][0] * self.stride + self.offset - 1.0
-                if idx + 1 < len(raw)
-                else duration
-            )
-            if phone in "aiueo":
-                te = min(duration, max(te_raw + 0.02, min(nxt, te_raw + 0.05)))
-                if te > ts:
-                    spans.append((ts, te, phone))
-            elif phone in LABIAL_PHONES:
-                cs = max(0.0, ts - 0.025)
-                ce = min(duration, nxt, te_raw + 0.015)
-                if ce > cs:
-                    spans.append((cs, ce, "closed"))
-        return spans
+        return _spans_from_ctc_peaks(
+            raw, duration, self.stride, self.offset, vowel_map, labial_phones, pause_phones=pause_phones
+        )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def __call__(self, audio):
         rate = self.extract.sampling_rate
         confidence, tokens = self._logits(audio).softmax(dim=-1).max(dim=-1)
@@ -328,3 +393,117 @@ class JapanesePhoneTeacher:
             if end > start:
                 spans.append((start, end, shape))
         return spans
+
+
+class JapanesePhoneTeacher(_CtcPhoneTeacher):
+    """Japanese HuBERT CTC forced aligner with symmetric peak expansion and I/U folding."""
+
+    def __init__(self, directory, device=None):
+        super().__init__(directory, HubertForCTC, blank_token="PAD", device=device)
+        self.labels = {index: shape for phone, index in self.vocab.items() if (shape := viseme(phone))}
+        self.vowel_map = {v: v for v in "aiueo"}
+        self.fold_groups = [
+            [self.vocab[a], self.vocab[b]]
+            for a, b in (("i", "I"), ("u", "U"))
+            if a in self.vocab and b in self.vocab
+        ]
+
+    def align(self, audio, text, strict=False):
+        """Force-align a Japanese transcript with torchaudio C++ CTC forced alignment."""
+        phones = text_to_hubert_phones(text, self.vocab)
+        return self._align_tokens(
+            audio, phones, self.fold_groups, self.vowel_map, LABIAL_PHONES,
+            pause_phones=PAUSE_PHONES,
+            normalize_phone=lambda p: p.lower() if p in ("I", "U") else p,
+            strict=strict, min_lp=-0.35,
+        )
+
+
+def _syllable_to_espeak(syllable):
+    """Map one lowercase Tone-free Pinyin syllable to eSpeak NG cmn token names."""
+    s = syllable.lower().replace("ü", "v")
+    if not s or not s[0].isalpha():
+        return []
+    if s in ("m", "n", "ng", "hm", "hng"):
+        return ["ŋ" if "ng" in s else s[-1]]
+    tokens = []
+    erhua = len(s) > 2 and s != "er" and s.endswith("r")
+    if erhua:
+        s = s[:-1]
+    ini = next((cand for cand in _MANDARIN_INITIAL_KEYS if s.startswith(cand)), "")
+    fin = s[len(ini):]
+    if ini in ("j", "q", "x") and fin.startswith("u"):
+        fin = "v" + fin[1:]
+    if s.startswith("y"):
+        tokens.append("j")
+        fin = s[1:] if s in ("yi", "yin", "ying") else ("v" + s[2:] if s.startswith("yu") else "i" + s[1:])
+    elif s.startswith("w"):
+        tokens.append("w")
+        fin = "u" if s == "wu" else "u" + s[1:]
+    elif ini:
+        tokens.append(MANDARIN_INITIALS[ini])
+
+    if fin == "i" and ini in ("zh", "ch", "sh", "r"):
+        tokens.append("i.5")
+    elif fin == "i" and ini in ("z", "c", "s"):
+        tokens.append("i̪5")
+    elif ini in ("b", "p", "m", "f") and fin == "o":
+        tokens.append("uo5")
+    elif fin in MANDARIN_FINALS:
+        tokens.extend(MANDARIN_FINALS[fin])
+    if erhua:
+        tokens.append("r")
+    return tokens
+
+
+class MandarinPhoneTeacher(_CtcPhoneTeacher):
+    """Mandarin eSpeak IPA CTC forced aligner combining MandarinG2P and cross-tone logsumexp."""
+
+    def __init__(self, directory, data_dir=None, mandarin=None, device=None):
+        super().__init__(directory, Wav2Vec2ForCTC, blank_token="<pad>", device=device)
+        directory = Path(directory)
+        if mandarin is not None:
+            self.mandarin = mandarin
+        else:
+            resolved_data = Path(data_dir) if data_dir is not None else directory.parent
+            if not (resolved_data / "g2pw" / "version").is_file():
+                resolved_data = Path("training/data")
+            self.mandarin = MandarinG2P(resolved_data)
+
+        tone_groups = {}
+        for tok, idx in self.vocab.items():
+            base = tok.rstrip("12345ɜ")
+            if base and base != tok:
+                tone_groups.setdefault(base, []).append(idx)
+        self.tone_groups = [idxs for idxs in tone_groups.values() if len(idxs) > 1]
+
+        for tok, idx in self.vocab.items():
+            if tok in MANDARIN_VOWEL_TOKENS:
+                self.labels[idx] = MANDARIN_VOWEL_TOKENS[tok]
+            elif tok in MANDARIN_LABIAL_PHONES:
+                self.labels[idx] = "closed"
+            else:
+                base = tok.rstrip("12345ɜ")
+                if base and base != tok and (canonical := f"{base}5") in MANDARIN_VOWEL_TOKENS:
+                    self.labels[idx] = MANDARIN_VOWEL_TOKENS[canonical]
+
+    def text_to_phones(self, text):
+        expanded, _, syllables = self.mandarin.expand_and_pinyin(text)
+        if not expanded:
+            return []
+        phones = []
+        for idx, syllable in enumerate(syllables):
+            if not HANZI_RE.match(expanded[idx]):
+                continue
+            for tok in _syllable_to_espeak(syllable):
+                if tok in self.vocab:
+                    phones.append(tok)
+        return phones
+
+    def align(self, audio, text, strict=False):
+        """Force-align a Mandarin transcript via cross-tone folded CTC alignment."""
+        phones = self.text_to_phones(text)
+        return self._align_tokens(
+            audio, phones, self.tone_groups, MANDARIN_VOWEL_TOKENS, MANDARIN_LABIAL_PHONES,
+            strict=strict, min_lp=-0.40,
+        )

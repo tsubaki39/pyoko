@@ -22,10 +22,23 @@ from scipy.signal import resample_poly
 from torch import nn
 from transformers import AutoTokenizer, WhisperFeatureExtractor, WhisperModel
 
-from hub import FLEURS, JAPANESE_TEACHER, LANGUAGES, THCHS, THCHS_TRAIN, THCHS_VALIDATION, WHISPER
+from hub import (
+    AITUBER_JA,
+    CSEMOTIONS_ZH,
+    CV8_JA,
+    FLEURS,
+    JAPANESE_TEACHER,
+    LANGUAGES,
+    PHONE_TEACHER,
+    THCHS,
+    THCHS_TRAIN,
+    THCHS_VALIDATION,
+    WHISPER,
+)
 from phones import (
     JapanesePhoneTeacher,
     MandarinG2P,
+    MandarinPhoneTeacher,
     japanese_pronunciation,
     labeled_phones,
     select_device,
@@ -40,9 +53,12 @@ HIDDEN2 = 48
 OUTPUTS = 8
 VOWELS = "aiueo"
 SEED = 1729
-TIMED_DATA = ("thchs30", "ja_phone_ctc")
+TIMED_DATA = ("thchs30", "csemotions_zh", "cv8_ja", "aituber_ja")
+HELD_OUT_DATA = ("ja_phone_ctc",)
+CSEMOTIONS_VAL_SPEAKERS = frozenset({"female005", "male004"})
+CV8_VAL_RESERVE = 600
 FEATURE_ARRAYS = ("x", "vowel", "confidence", "controls", "closure_mask")
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def default_library_path():
@@ -290,13 +306,25 @@ def read_audio(raw):
     return audio
 
 
-def extract_examples(source, columns, extract, align, limit, rng, status):
-    parquet = pq.ParquetFile(source)
+def extract_examples(sources, columns, extract, align, limit, rng, status, keep=None, allowed_rows=None):
+    files = [pq.ParquetFile(path) for path in sources]
+    chunks = []
+    offset = 0
+    for file_idx, parquet in enumerate(files):
+        for group_idx in range(parquet.num_row_groups):
+            chunks.append((file_idx, group_idx, offset))
+            offset += parquet.metadata.row_group(group_idx).num_rows
     rows = []
-    for group in rng.permutation(parquet.num_row_groups):
-        batch = parquet.read_row_group(int(group), columns=columns)
+    for chunk_idx in rng.permutation(len(chunks)):
+        file_idx, group_idx, base_row = chunks[int(chunk_idx)]
+        batch = files[file_idx].read_row_group(group_idx, columns=columns)
         for index in rng.permutation(len(batch)):
-            row = {name: batch[name][int(index)].as_py() for name in columns}
+            local_idx = int(index)
+            if allowed_rows is not None and (base_row + local_idx) not in allowed_rows:
+                continue
+            row = {name: batch[name][local_idx].as_py() for name in columns}
+            if keep is not None and not keep(row):
+                continue
             audio = read_audio(row["audio"])
             if not RATE * 0.3 <= len(audio) <= RATE * 24:
                 continue
@@ -308,28 +336,33 @@ def extract_examples(source, columns, extract, align, limit, rng, status):
                 print(f"{status}: {len(rows)}/{limit}", flush=True)
             if len(rows) == limit:
                 return rows
-    raise RuntimeError(f"only {len(rows)} suitable samples in {source} (requested {limit})")
+    raise RuntimeError(f"only {len(rows)} suitable samples in {sources} (requested {limit})")
 
 
-def prepare(args, device, rust):
-    # These four caches are one seeded traversal, so rebuild the set after a partial run.
-    files = [args.output / f"{language}-{split}.npz" for language in LANGUAGES
-             for split in ("train", "validation")]
-    limits = (args.train_count, args.validation_count) * len(LANGUAGES)
+def prepare(args, device, rust, validation_only=False):
+    splits = (("validation", args.validation_count),) if validation_only else (
+        ("train", args.train_count), ("validation", args.validation_count)
+    )
+    files = [args.output / f"{language}-{split}.npz" for language in LANGUAGES for split, _ in splits]
+    limits = [limit for _ in LANGUAGES for _, limit in splits]
     if all(cache_matches(path, count) for path, count in zip(files, limits)):
         print("Using the prepared Whisper features", flush=True)
         return
     rng = np.random.default_rng(SEED)
     align = Aligner(args.data / "whisper-tiny", device=device, data_dir=args.data)
     for language in LANGUAGES:
-        for split, limit in (("train", args.train_count), ("validation", args.validation_count)):
+        for split, limit in splits:
             cache = args.output / f"{language}-{split}.npz"
+            if cache_matches(cache, limit):
+                print(f"Using {cache}", flush=True)
+                continue
             source = args.data / f"fleurs/{language}/{split}/0000.parquet"
+
             def align_reference(row, audio):
                 text = row["transcription"]
                 return align(audio, text, language) if text else []
 
-            rows = extract_examples(source, ["audio", "transcription"], rust.extract_features,
+            rows = extract_examples([source], ["audio", "transcription"], rust.extract_features,
                                     align_reference, limit, rng, f"{language} {split}")
             save_features(cache, rows)
 
@@ -360,33 +393,94 @@ def cache_matches(path, count):
         )
 
 
+def _cv8_split_rows(cv8_path, reserve_val):
+    total = pq.ParquetFile(cv8_path).metadata.num_rows
+    perm = np.random.default_rng(SEED + 30).permutation(total)
+    return {
+        "validation": frozenset(perm[:reserve_val].tolist()),
+        "train": frozenset(perm[reserve_val:].tolist()),
+    }
+
+
 def prepare_timed(args, device, rust):
     japanese = None
-    for data_index, corpus in enumerate(TIMED_DATA):
-        train_limit = args.thchs_count if corpus == "thchs30" else args.phone_count
-        for split_index, (split, limit) in enumerate((("train", train_limit),
-                                                     ("validation", args.phone_validation_count))):
+    mandarin = None
+    cv8_path = args.data / "cv8_ja/data/test-00000-of-00001.parquet"
+    cv8_rows = None
+    specs = (
+        ("thchs30", (("train", args.thchs_count), ("validation", args.phone_validation_count))),
+        ("csemotions_zh", (("train", args.csemotions_count), ("validation", args.rich_validation_count))),
+        ("cv8_ja", (("train", args.cv8_count), ("validation", args.rich_validation_count))),
+        ("aituber_ja", (("train", args.aituber_count), ("validation", args.rich_validation_count))),
+        ("ja_phone_ctc", (("validation", args.phone_validation_count),)),
+    )
+    for data_index, (corpus, split_limits) in enumerate(specs):
+        for split_index, (split, limit) in enumerate(split_limits):
             cache = args.output / f"{corpus}-{split}.npz"
             if cache_matches(cache, limit):
                 print(f"Using {cache}", flush=True)
                 continue
+            keep = None
+            allowed_rows = None
             if corpus == "thchs30":
-                source = args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)
+                sources = [args.data / "thchs30" / (THCHS_TRAIN if split == "train" else THCHS_VALIDATION)]
                 columns = ["audio", "phones", "phone_starts", "phone_ends"]
                 align = lambda row, _: labeled_phones(row)
+            elif corpus == "csemotions_zh":
+                sources = sorted((args.data / "csemotions/data").glob("*.parquet"))
+                columns = ["audio", "text", "speaker"]
+                want_val = split == "validation"
+                keep = lambda row, want_val=want_val: bool(row["text"]) and (
+                    (row["speaker"] in CSEMOTIONS_VAL_SPEAKERS) == want_val
+                )
+                if mandarin is None:
+                    mandarin = MandarinPhoneTeacher(
+                        args.data / "phone-teacher", data_dir=args.data, device=device
+                    )
+                align = lambda row, audio, strict=(split == "train"): mandarin.align(
+                    audio, row["text"], strict=strict
+                )
+            elif corpus == "cv8_ja":
+                if cv8_rows is None:
+                    cv8_rows = _cv8_split_rows(cv8_path, CV8_VAL_RESERVE)
+                sources = [cv8_path]
+                columns = ["audio", "transcription"]
+                allowed_rows = cv8_rows[split]
+                keep = lambda row: bool(row["transcription"])
+                if japanese is None:
+                    japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
+                align = lambda row, audio, strict=(split == "train"): japanese.align(
+                    audio, row["transcription"], strict=strict
+                )
+            elif corpus == "aituber_ja":
+                sources = sorted((args.data / "aituber_ja/data").glob("*.parquet"))
+                columns = ["audio", "utterance_text", "utterance_category", "persona_index"]
+                want_val = split == "validation"
+                keep = lambda row, want_val=want_val: (
+                    row["utterance_category"] != "reference"
+                    and bool(row["utterance_text"])
+                    and ((row["persona_index"] % 6 == 0) == want_val)
+                )
+                if japanese is None:
+                    japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
+                align = lambda row, audio, strict=(split == "train"): japanese.align(
+                    audio, row["utterance_text"], strict=strict
+                )
             else:
-                source = args.data / f"fleurs/ja_jp/{split}/0000.parquet"
+                sources = [args.data / f"fleurs/ja_jp/{split}/0000.parquet"]
                 columns = ["audio", "transcription"]
                 if japanese is None:
                     japanese = JapanesePhoneTeacher(args.data / "japanese-hubert-v2", device=device)
 
                 def align(row, audio):
                     text = row["transcription"]
-                    if text:
-                        return japanese.align(audio, text, strict=(split == "train"))
-                    return [] if split == "train" else japanese(audio)
+                    return japanese.align(audio, text, strict=False) if text else japanese(audio)
+
             rng = np.random.default_rng(SEED + 10 + data_index * 2 + split_index)
-            rows = extract_examples(source, columns, rust.extract_features, align, limit, rng, f"{corpus} {split}")
+            rows = extract_examples(
+                sources, columns, rust.extract_features, align, limit, rng, f"{corpus} {split}",
+                keep=keep, allowed_rows=allowed_rows,
+            )
             save_features(cache, rows)
 
 
@@ -407,22 +501,34 @@ def pearson(a, b):
 
 def train(args, device, rust):
     torch.manual_seed(SEED)
-    corpora = LANGUAGES if args.weak_only else LANGUAGES + TIMED_DATA
-    train_data = {name: np.load(args.output / f"{name}-train.npz") for name in corpora}
+    train_corpora = LANGUAGES if args.weak_only else TIMED_DATA
+    eval_corpora = LANGUAGES if args.weak_only else TIMED_DATA + HELD_OUT_DATA + LANGUAGES
+    train_data = {name: np.load(args.output / f"{name}-train.npz") for name in train_corpora}
     arrays = [training_arrays(data, name, rust) for name, data in train_data.items()]
     x_np, y_np, conf_np, ctrl_np, cmask_np = map(np.concatenate, zip(*arrays))
     del arrays
     if not args.weak_only:
-        cmn_rows = len(train_data["cmn_hans_cn"]["vowel"])
-        ja_weak_rows = len(train_data["ja_jp"]["vowel"])
-        thchs_rows = len(train_data["thchs30"]["vowel"])
-        conf_np[:cmn_rows] *= 0.05
-        conf_np[cmn_rows:cmn_rows + ja_weak_rows] = 0.0
-        th_start = cmn_rows + ja_weak_rows
-        th_end = th_start + thchs_rows
-        th_y = y_np[th_start:th_end]
-        conf_np[th_start:th_end][th_y == 3] *= 0.72
-        conf_np[th_end:] *= 1.70
+        corpus_weights = {
+            "thchs30": 0.80,
+            "csemotions_zh": 0.98,
+            "cv8_ja": 1.45,
+            "aituber_ja": 1.65,
+        }
+        mandarin_e_scales = {
+            "thchs30": 0.74,
+            "csemotions_zh": 0.85,
+        }
+        cursor = 0
+        for name, data in train_data.items():
+            length = len(data["vowel"])
+            sl = slice(cursor, cursor + length)
+            conf_np[sl] *= corpus_weights[name]
+            if (e_scale := mandarin_e_scales.get(name)) is not None:
+                conf_np[sl][y_np[sl] == 3] *= e_scale
+            mass = float(conf_np[sl].sum())
+            valid = int((y_np[sl] >= 0).sum())
+            print(f"Corpus {name:14s}: frames={length:6d}, valid_vowels={valid:6d}, weight_mass={mass:9.1f}", flush=True)
+            cursor += length
 
     x = torch.from_numpy(x_np).to(device)
     y = torch.from_numpy(y_np).to(device)
@@ -432,7 +538,7 @@ def train(args, device, rust):
 
     pos_cl = float(((ctrl_np[:, 0] > 0.8) * cmask_np).sum())
     neg_cl = float(((ctrl_np[:, 0] <= 0.8) * cmask_np).sum())
-    cl_pos_weight = torch.tensor([min(8.0, max(2.0, neg_cl / max(1.0, pos_cl) * 0.35))], device=device)
+    cl_pos_weight = torch.tensor([min(8.0, max(1.8, neg_cl / max(1.0, pos_cl) * 0.30))], device=device)
     ctrl_pos_weight = torch.tensor([1.1, 1.7], device=device)
 
     network = nn.Sequential(
@@ -496,16 +602,20 @@ def train(args, device, rust):
     }
     if not args.weak_only:
         metrics["thchs30_revision"] = THCHS
+        metrics["csemotions_revision"] = CSEMOTIONS_ZH
+        metrics["cv8_ja_revision"] = CV8_JA
+        metrics["aituber_ja_revision"] = AITUBER_JA
         metrics["japanese_ctc_revision"] = JAPANESE_TEACHER
-        metrics["japanese_alignment"] = "torchaudio_forced_align"
+        metrics["mandarin_ctc_revision"] = PHONE_TEACHER
+        metrics["alignment"] = "symmetric_torchaudio_forced_align"
     metrics["normalization"] = "ema_cmvn"
     metrics["weight_layout"] = "col_broadcast"
 
     cpu_net = network.cpu()
     with torch.inference_mode():
-        for name in corpora:
+        for name in eval_corpora:
             data = np.load(args.output / f"{name}-validation.npz")
-            x_validation, y_validation, _, ctrl_val, cmask_val = training_arrays(data, name, rust)
+            x_validation, y_validation, _, ctrl_val, _ = training_arrays(data, name, rust)
             selected = y_validation >= 0
             actual = y_validation[selected]
             pred = cpu_net(torch.from_numpy(x_validation)).numpy()
@@ -526,7 +636,7 @@ def train(args, device, rust):
             acc_prob = 1.0 / (1.0 + np.exp(-pred[:, 6]))
             br_prob = 1.0 / (1.0 + np.exp(-pred[:, 7]))
             metrics["validation"][name] = {
-                "training_utterances": int(train_data[name]["utterances"]),
+                "training_utterances": int(train_data[name]["utterances"]) if name in train_data else 0,
                 "validation_utterances": int(data["utterances"]),
                 "vowel_frames": int(selected.sum()),
                 "accuracy": float((actual == predicted).mean()),
@@ -564,21 +674,28 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("training/runs/fleurs"))
     parser.add_argument("--lib", type=Path, default=default_library_path(),
                         help="path to built pyoko_c shared library")
-    parser.add_argument("--train-count", type=int, default=600, help="utterances per Whisper language")
-    parser.add_argument("--validation-count", type=int, default=128, help="utterances per Whisper language")
+    parser.add_argument("--train-count", type=int, default=600, help="utterances per Whisper language (--weak-only)")
+    parser.add_argument("--validation-count", type=int, default=128, help="validation utterances per FLEURS language")
     parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
-    parser.add_argument("--phone-count", type=int, default=1100, help="training utterances for Japanese forced alignment")
-    parser.add_argument("--phone-validation-count", type=int, default=160)
+    parser.add_argument("--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS")
+    parser.add_argument("--cv8-count", type=int, default=3400, help="training utterances for Common Voice 8.0 JA")
+    parser.add_argument("--aituber-count", type=int, default=2600, help="training utterances for AItuber Persona Voices JA")
+    parser.add_argument("--phone-validation-count", type=int, default=160, help="validation utterances for THCHS-30 & FLEURS JA CTC")
+    parser.add_argument("--rich-validation-count", type=int, default=450, help="validation utterances for CSEMOTIONS, CV8 JA, and AItuber JA")
     parser.add_argument("--weak-only", action="store_true", help="use only Whisper-aligned FLEURS")
-    parser.add_argument("--epochs", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=52)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--fleurs-revision", default=FLEURS)
     parser.add_argument("--train-only", action="store_true", help="reuse the prepared .npz files")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
-    if min(args.train_count, args.validation_count, args.thchs_count, args.phone_count,
-           args.phone_validation_count, args.epochs, args.threads) < 1:
+    if min(
+        args.train_count, args.validation_count, args.thchs_count,
+        args.csemotions_count, args.cv8_count, args.aituber_count,
+        args.phone_validation_count, args.rich_validation_count,
+        args.epochs, args.threads,
+    ) < 1:
         parser.error("sample counts, epochs and threads must be positive")
     if args.train_only and args.prepare_only:
         parser.error("select at most one stage override")
@@ -588,7 +705,7 @@ def main():
     print(f"Using training device: {device}", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.train_only:
-        prepare(args, device, rust)
+        prepare(args, device, rust, validation_only=not args.weak_only)
         if not args.weak_only:
             prepare_timed(args, device, rust)
     if not args.prepare_only:

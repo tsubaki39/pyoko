@@ -91,7 +91,7 @@ Windows 使用 `target/release/pyoko.exe`。输入为 PCM 或 IEEE float WAV，�
 }
 ```
 
-普通话或日语参考文本也可经可选工具转换为上述 JSON，例如 `uv run --locked --group training training/align.py voice.wav transcript.txt timed.json --lang zh`。该工具使用训练阶段的 Whisper 对齐器，单段支持 0.3–24 秒。
+普通话或日语参考文本也可经可选工具转换为上述 JSON，例如 `uv run --locked --group training training/align.py voice.wav transcript.txt timed.json --lang zh`。默认优先使用本地音素级 CTC 强制对齐（普通话使用 `wav2vec2-lv-60-espeak-cv-ft` + `cn2an`/`pypinyin-g2pW`，日语使用 `japanese-hubert-base-phoneme-ctc-v2` + `pyopenjtalk-plus`），未找到 CTC 模型或手动指定时回退到 Whisper tiny，单段支持 0.3–24 秒。
 
 ## 训练、发布和验证
 
@@ -111,6 +111,6 @@ cargo run --release --example benchmark
 
 仓库用 uv 管理 Python 3.14 和锁文件。基础环境包含 Hugging Face CLI，`training` 组提供对齐和训练依赖。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
 
-训练使用 Hugging Face CLI 下载固定修订的 FLEURS 普通话与日语语料、带音素区间的 THCHS-30、Whisper tiny、日语 HuBERT 音素模型及中文 `g2pW` 模型。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择）利用 `torchaudio` CTC 强制对齐、`pyopenjtalk-plus` 与 `cn2an`/`pypinyin-g2pW` 音素映射训练 150×96×48×8 的因果 EMA-CMVN 网络（`PYK2` 格式）。训练特征、EMA-CMVN 与 `Dsp` 基线通过 `pyoko-c` C ABI 由同一份 Rust 代码提供。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
+训练使用 Hugging Face CLI 下载固定修订的多说话人与二次元角色配音语料：普通话金标区间语料 [THCHS-30](https://www.openslr.org/18)（`Apache-2.0`）与角色情感配音语料 [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS)（`Apache-2.0`），日语多说话人朗读语料 [Common Voice 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0)（`CC0-1.0`）与二次元角色语料 [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA)（`CC-BY-4.0`），以及作为跨域保留验证基准的 [FLEURS](https://huggingface.co/datasets/google/fleurs)（`CC-BY-4.0`），配套 `Apache-2.0` 对齐模型（[日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2)、[eSpeak IPA 音素模型](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft)）、[Whisper tiny](https://huggingface.co/openai/whisper-tiny) 与中文 `g2pW`。PyTorch（支持 CUDA、Intel Arc XPU 与 CPU 自动选择）利用 `torchaudio` CTC 强制对齐（对称峰值中点展开与停顿锚点约束）、`pyopenjtalk-plus` 与 `cn2an`/`pypinyin-g2pW` 训练 150×96×48×8 的因果 EMA-CMVN 网络（`PYK2` 格式）。训练特征、EMA-CMVN 与 `Dsp` 基线通过 `pyoko-c` C ABI 由同一份 Rust 代码提供。`training/runs/fleurs` 中包含静态权重、模型卡和指标。可用 `Micro::from_bytes` 或离线 CLI 的 `--weights` 加载新模型，也可替换 `assets/acoustic.pyk` 后重编译。 [FLEURS](https://huggingface.co/datasets/google/fleurs) · [THCHS-30](https://www.openslr.org/18) · [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) · [Common Voice 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0) · [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA) · [日语 HuBERT 音素模型](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) · [eSpeak IPA 音素模型](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft) · [Whisper tiny](https://huggingface.co/openai/whisper-tiny)
 
 内置模型和源码使用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。随模型保存的弱标签验证指标和数据来源见 [模型卡](assets/README.md) 与 [metrics.json](assets/metrics.json)。

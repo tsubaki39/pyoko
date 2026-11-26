@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 import soundfile as sf
 
-from phones import JapanesePhoneTeacher, select_device
+from phones import JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
 from train import RATE, Aligner, read_audio
 
 
@@ -30,24 +30,20 @@ def main():
     if not transcript:
         parser.error("the transcript is empty")
     language = {"zh": "cmn_hans_cn", "ja": "ja_jp"}[args.lang]
+    default_dir, teacher_cls = {
+        "ja": ("japanese-hubert-v2", JapanesePhoneTeacher),
+        "zh": ("phone-teacher", MandarinPhoneTeacher),
+    }[args.lang]
     data_dir = args.teacher.parent if args.teacher is not None else Path("training/data")
-    if args.lang == "ja" and args.teacher is None:
-        hubert_dir = Path("training/data/japanese-hubert-v2")
-        if hubert_dir.exists():
-            teacher = JapanesePhoneTeacher(hubert_dir, device=device)
-            raw_spans = teacher.align(audio, transcript)
-        else:
-            raw_spans = Aligner(Path("training/data/whisper-tiny"), device=device, data_dir=data_dir)(
-                audio, transcript, language
-            )
+    teacher_dir = args.teacher or (
+        data_dir / default_dir if (data_dir / default_dir).exists() else data_dir / "whisper-tiny"
+    )
+    if (teacher_dir / "vocab.json").exists():
+        raw_spans = teacher_cls(teacher_dir, device=device).align(audio, transcript)
     else:
-        teacher_dir = args.teacher or Path("training/data/whisper-tiny")
-        if (teacher_dir / "vocab.json").exists() and args.lang == "ja":
-            raw_spans = JapanesePhoneTeacher(teacher_dir, device=device).align(audio, transcript)
-        else:
-            raw_spans = Aligner(teacher_dir, device=device, data_dir=data_dir)(
-                audio, transcript, language
-            )
+        raw_spans = Aligner(teacher_dir, device=device, data_dir=data_dir)(
+            audio, transcript, language
+        )
     cues = []
     end = 0.0
     for start, finish, viseme in sorted(raw_spans):

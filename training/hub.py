@@ -11,10 +11,16 @@ FLEURS = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
 LANGUAGES = ("cmn_hans_cn", "ja_jp")
 THCHS = "c8b881592bd339e9cf0483e9d686c832d4e60361"
 JAPANESE_TEACHER = "f38383fcd1871577f8bb26d7007452916bd2db9d"
+PHONE_TEACHER = "ae45363bf3413b374fecd9dc8bc1df0e24c3b7f4"
+CV8_JA = "bf8819e8d9a5feb51b0c718686bd20ea67a3c729"
+AITUBER_JA = "f2221e7044df45647f279bc4d5bbc54370547372"
+CSEMOTIONS_ZH = "19498e62e6745cf9ec9b69a44b826caa467eac31"
 G2PW = "fb4784f7dce8466a53dd4f3552f5a4c5b657b90c"
 BERT_CHINESE = "8f23c25b06e129b6c986331a13d8d025a92cf0ea"
 THCHS_TRAIN = "data/train-00000-of-00005.parquet"
 THCHS_VALIDATION = "data/val-00000-of-00001.parquet"
+AITUBER_SHARDS = (0, 5, 10, 15, 20)
+CSEMOTIONS_SHARDS = 8
 WHISPER_FILES = [
     "config.json", "generation_config.json", "model.safetensors",
     "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
@@ -69,6 +75,18 @@ def main():
         hf("download", "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2", "--revision", JAPANESE_TEACHER,
            "--local-dir", args.data / "japanese-hubert-v2", "config.json", "preprocessor_config.json",
            "vocab.json", "model.safetensors", "README.md")
+        if not (args.data / "phone-teacher" / "pytorch_model.bin").is_file():
+            hf("download", "facebook/wav2vec2-lv-60-espeak-cv-ft", "--revision", PHONE_TEACHER,
+               "--local-dir", args.data / "phone-teacher", "config.json", "preprocessor_config.json",
+               "vocab.json", "pytorch_model.bin", "README.md")
+        hf("download", "japanese-asr/ja_asr.common_voice_8_0", "--type", "dataset", "--revision", CV8_JA,
+           "--local-dir", args.data / "cv8_ja", "data/test-00000-of-00001.parquet")
+        hf("download", "kizuna-intelligence/AItuber-Persona-Voices-JA", "--type", "dataset", "--revision", AITUBER_JA,
+           "--local-dir", args.data / "aituber_ja",
+           *(f"data/train-{shard:05d}-of-00025.parquet" for shard in AITUBER_SHARDS))
+        hf("download", "ATH-MaaS/CSEMOTIONS", "--type", "dataset", "--revision", CSEMOTIONS_ZH,
+           "--local-dir", args.data / "csemotions",
+           *(f"data/train-{shard:05d}-of-00008.parquet" for shard in range(CSEMOTIONS_SHARDS)))
         g2pw_archive = args.data / "g2pw-archive"
         hf("download", "YC-Chen/g2pW", "--revision", G2PW,
            "--local-dir", g2pw_archive, "G2PWModel-v2-onnx.zip")
