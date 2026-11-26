@@ -62,6 +62,7 @@ MANDARIN_VOWEL_TOKENS = {
     "u5": "u", "y5": "u", "onɡ5": "u",
     "o5": "o", "uo5": "o", "ou5": "o", "iou5": "o",
 }
+MANDARIN_RISING_DIPHTHONGS = frozenset({"iɛ5", "uei5", "uo5", "iou5", "ua5", "uai5", "iɑ5", "yɛ5", "yæ5"})
 
 
 def select_device(requested="auto"):
@@ -262,7 +263,21 @@ def text_to_hubert_phones(text, vocab):
     return phones
 
 
-def _spans_from_ctc_peaks(raw, duration, stride, offset, vowel_map, labial_phones, pause_phones=()):
+def _spans_from_ctc_peaks(
+    raw,
+    duration,
+    stride,
+    offset,
+    vowel_map,
+    labial_phones,
+    pause_phones=(),
+    max_left=0.06,
+    max_right=0.14,
+    closure_pad=(0.025, 0.015),
+    rising_diphthongs=(),
+    rising_left=0.015,
+    cap_right=False,
+):
     """Expand CTC alignment runs into symmetric midpoint spans constrained by neighbors and pauses."""
     spans = []
     for idx, (a, b, phone) in enumerate(raw):
@@ -279,20 +294,22 @@ def _spans_from_ctc_peaks(raw, duration, stride, offset, vowel_map, labial_phone
             left = (
                 max(0.0, ts_raw - 0.03)
                 if prev_is_pause
-                else max(prev_end, ts_raw - 0.06, 0.5 * (prev_end + ts_raw))
+                else max(prev_end, ts_raw - max_left, 0.5 * (prev_end + ts_raw))
             )
+            if not prev_is_pause and phone in rising_diphthongs:
+                left = max(left, ts_raw - rising_left)
             right = (
                 min(duration, next_start, te_raw + 0.06)
                 if next_is_pause
-                else min(duration, next_start, te_raw + 0.14, 0.5 * (te_raw + next_start))
+                else min(duration, next_start, te_raw + max_right, 0.5 * (te_raw + next_start))
             )
             ts = left
-            te = max(te_raw + 0.02, right)
+            te = min(duration, next_start, max(te_raw + 0.015, right)) if cap_right else max(te_raw + 0.02, right)
             if te > ts:
                 spans.append((ts, te, shape))
         elif phone in labial_phones:
-            cs = max(0.0, ts_raw - 0.025)
-            ce = min(duration, next_start, te_raw + 0.015)
+            cs = max(0.0, ts_raw - closure_pad[0])
+            ce = min(duration, next_start, te_raw + closure_pad[1])
             if ce > cs:
                 spans.append((cs, ce, "closed"))
     return spans
@@ -348,8 +365,18 @@ class _CtcPhoneTeacher:
         return self.model(**inputs).logits[0, :real_frames].cpu()
 
     def _align_tokens(
-        self, audio, phones, fold_groups, vowel_map, labial_phones,
-        pause_phones=(), normalize_phone=lambda p: p, strict=False, min_lp=-0.35, return_soft=False,
+        self,
+        audio,
+        phones,
+        fold_groups,
+        vowel_map,
+        labial_phones,
+        pause_phones=(),
+        normalize_phone=lambda p: p,
+        strict=False,
+        min_lp=-0.35,
+        return_soft=False,
+        span_kwargs=None,
     ):
         if len(phones) < 2:
             spans = [] if strict else self(audio)
@@ -382,7 +409,14 @@ class _CtcPhoneTeacher:
 
         duration = len(audio) / self.extract.sampling_rate
         spans = _spans_from_ctc_peaks(
-            raw, duration, self.stride, self.offset, vowel_map, labial_phones, pause_phones=pause_phones
+            raw,
+            duration,
+            self.stride,
+            self.offset,
+            vowel_map,
+            labial_phones,
+            pause_phones=pause_phones,
+            **(span_kwargs or {}),
         )
         if not return_soft:
             return spans
@@ -516,6 +550,14 @@ class MandarinPhoneTeacher(_CtcPhoneTeacher):
                 base = tok.rstrip("12345ɜ")
                 if base and base != tok and (canonical := f"{base}5") in MANDARIN_VOWEL_TOKENS:
                     self.labels[idx] = MANDARIN_VOWEL_TOKENS[canonical]
+        self.span_kwargs = {
+            "max_left": 0.045,
+            "max_right": 0.100,
+            "closure_pad": (0.050, 0.025),
+            "rising_diphthongs": MANDARIN_RISING_DIPHTHONGS,
+            "rising_left": 0.015,
+            "cap_right": True,
+        }
 
     def text_to_phones(self, text):
         expanded, _, syllables = self.mandarin.expand_and_pinyin(text)
@@ -534,14 +576,27 @@ class MandarinPhoneTeacher(_CtcPhoneTeacher):
         """Force-align a Mandarin transcript via cross-tone folded CTC alignment."""
         phones = self.text_to_phones(text)
         return self._align_tokens(
-            audio, phones, self.tone_groups, MANDARIN_VOWEL_TOKENS, MANDARIN_LABIAL_PHONES,
-            strict=strict, min_lp=-0.40,
+            audio,
+            phones,
+            self.tone_groups,
+            MANDARIN_VOWEL_TOKENS,
+            MANDARIN_LABIAL_PHONES,
+            strict=strict,
+            min_lp=-0.40,
+            span_kwargs=self.span_kwargs,
         )
 
     def align_with_posteriors(self, audio, text, strict=False):
         """Return (spans, soft_posteriors) for frame-level Mandarin teacher distillation."""
         phones = self.text_to_phones(text)
         return self._align_tokens(
-            audio, phones, self.tone_groups, MANDARIN_VOWEL_TOKENS, MANDARIN_LABIAL_PHONES,
-            strict=strict, min_lp=-0.40, return_soft=True,
+            audio,
+            phones,
+            self.tone_groups,
+            MANDARIN_VOWEL_TOKENS,
+            MANDARIN_LABIAL_PHONES,
+            strict=strict,
+            min_lp=-0.40,
+            return_soft=True,
+            span_kwargs=self.span_kwargs,
         )

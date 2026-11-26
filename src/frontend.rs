@@ -7,22 +7,22 @@ use std::sync::{Arc, OnceLock};
 pub const SAMPLE_RATE: u32 = 16_000;
 const WINDOW: usize = 400;
 const HOP: usize = 160;
-const FFT: usize = 512;
+const FFT: usize = 1_024;
 const SPECTRUM_BINS: usize = FFT / 2 + 1;
-pub const BANDS: usize = 24;
-pub const CEPSTRAL_DIMS: usize = 12;
+pub const BANDS: usize = 32;
+pub const CEPSTRAL_DIMS: usize = 16;
 pub const SCALAR_COUNT: usize = 6;
 pub const FEATURE_COUNT: usize = BANDS + CEPSTRAL_DIMS + SCALAR_COUNT;
-pub const TCN_CHANNELS: usize = 96;
-pub const TCN_BLOCKS: usize = 4;
+pub const TCN_CHANNELS: usize = 160;
+pub const TCN_BLOCKS: usize = 5;
 pub const TCN_KERNEL: usize = 3;
-pub const TCN_DILATIONS: [usize; TCN_BLOCKS] = [1, 2, 4, 8];
+pub const TCN_DILATIONS: [usize; TCN_BLOCKS] = [1, 2, 4, 8, 16];
 pub const OUTPUTS: usize = 9;
 pub const MAX_LOOKAHEAD: usize = 8;
 pub const DEFAULT_LOOKAHEAD: usize = 2;
-const HIGH_BIN_START: usize = 120;
+const HIGH_BIN_START: usize = 240;
 const EMA_ALPHA_SPEECH: f32 = 0.025;
-const MEL_MIN_HZ: f32 = 80.0;
+const MEL_MIN_HZ: f32 = 60.0;
 const MEL_MAX_HZ: f32 = 7_600.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,9 +43,9 @@ pub trait Frontend {
 
     /// Called once per 10 ms with a 25 ms trailing analysis window.
     ///
-    /// Features `0..24` are speech-gated EMA-CMVN centered Log-Mel bands (`80–7600 Hz`),
-    /// `24..36` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c12`),
-    /// and `36..42` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
+    /// Features `0..32` are speech-gated EMA-CMVN centered Log-Mel bands (`60–7600 Hz`, 1024-FFT),
+    /// `32..48` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c16`),
+    /// and `48..54` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
     fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame;
 }
 
@@ -487,26 +487,29 @@ struct TcnBlockWeights {
     bias: [f32; TCN_CHANNELS],
 }
 
-/// 42-D spectral/cepstral input, 4 dilated causal TCN residual blocks, 9 logits, 20 ms lookahead.
+/// 54-D spectral/cepstral input, 5 dilated causal TCN residual blocks + LayerNorm, 9 logits, 20 ms lookahead.
 pub struct Micro {
     proj_w: Box<[f32; FEATURE_COUNT * TCN_CHANNELS]>,
     proj_b: [f32; TCN_CHANNELS],
     blocks: [TcnBlockWeights; TCN_BLOCKS],
+    ln_w: [f32; TCN_CHANNELS],
+    ln_b: [f32; TCN_CHANNELS],
     head_w: Box<[f32; TCN_CHANNELS * OUTPUTS]>,
     head_b: [f32; OUTPUTS],
     lookahead: usize,
-    // Ring history for causal dilated convolutions: dilations 1, 2, 4, 8 -> sizes 2, 4, 8, 16.
+    // Ring history for causal dilated convolutions: dilations 1, 2, 4, 8, 16 -> sizes 2, 4, 8, 16, 32.
     hist_b0: [[f32; TCN_CHANNELS]; 2],
     hist_b1: [[f32; TCN_CHANNELS]; 4],
     hist_b2: [[f32; TCN_CHANNELS]; 8],
     hist_b3: [[f32; TCN_CHANNELS]; 16],
+    hist_b4: [[f32; TCN_CHANNELS]; 32],
     hist_pos: [usize; TCN_BLOCKS],
     scalar_ring: [[f32; SCALAR_COUNT]; MAX_LOOKAHEAD],
     scalar_pos: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid PYK3 acoustic weights")]
+#[error("invalid PYK4 acoustic weights")]
 pub struct WeightError;
 
 impl Default for Micro {
@@ -518,13 +521,14 @@ impl Default for Micro {
 const PROJ_LEN: usize = FEATURE_COUNT * TCN_CHANNELS;
 const BLOCK_W_LEN: usize = TCN_KERNEL * TCN_CHANNELS * TCN_CHANNELS;
 const BLOCK_LEN: usize = BLOCK_W_LEN + TCN_CHANNELS;
+const LN_LEN: usize = 2 * TCN_CHANNELS;
 const HEAD_LEN: usize = TCN_CHANNELS * OUTPUTS;
-const PYK3_HEADER_BYTES: usize = 16;
-const PYK3_WEIGHT_COUNT: usize =
-    PROJ_LEN + TCN_CHANNELS + TCN_BLOCKS * BLOCK_LEN + HEAD_LEN + OUTPUTS;
+const PYK4_HEADER_BYTES: usize = 16;
+const PYK4_WEIGHT_COUNT: usize =
+    PROJ_LEN + TCN_CHANNELS + TCN_BLOCKS * BLOCK_LEN + LN_LEN + HEAD_LEN + OUTPUTS;
 
 impl Micro {
-    /// Reads a `PYK3` causal TCN export with little-endian `f32` channel-last weights.
+    /// Reads a `PYK4` causal TCN export with little-endian `f32` channel-last weights.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WeightError> {
         let mut expected = [0_u8; 10];
         expected[0..2].copy_from_slice(&(FEATURE_COUNT as u16).to_le_bytes());
@@ -533,8 +537,8 @@ impl Micro {
         expected[6..8].copy_from_slice(&(TCN_KERNEL as u16).to_le_bytes());
         expected[8..10].copy_from_slice(&(OUTPUTS as u16).to_le_bytes());
 
-        if bytes.len() != PYK3_HEADER_BYTES + PYK3_WEIGHT_COUNT * 4
-            || &bytes[..4] != b"PYK3"
+        if bytes.len() != PYK4_HEADER_BYTES + PYK4_WEIGHT_COUNT * 4
+            || &bytes[..4] != b"PYK4"
             || bytes[4..14] != expected
         {
             return Err(WeightError);
@@ -544,8 +548,8 @@ impl Micro {
             return Err(WeightError);
         }
 
-        let mut floats = Vec::with_capacity(PYK3_WEIGHT_COUNT);
-        for &raw in bytes[PYK3_HEADER_BYTES..].as_chunks::<4>().0 {
+        let mut floats = Vec::with_capacity(PYK4_WEIGHT_COUNT);
+        for &raw in bytes[PYK4_HEADER_BYTES..].as_chunks::<4>().0 {
             let value = f32::from_le_bytes(raw);
             if !value.is_finite() || value.abs() > 1_000.0 {
                 return Err(WeightError);
@@ -583,6 +587,15 @@ impl Micro {
         let blocks: [TcnBlockWeights; TCN_BLOCKS] =
             blocks.try_into().map_err(|_| WeightError)?;
 
+        let ln_w: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
+            .try_into()
+            .map_err(|_| WeightError)?;
+        cursor += TCN_CHANNELS;
+        let ln_b: [f32; TCN_CHANNELS] = floats[cursor..cursor + TCN_CHANNELS]
+            .try_into()
+            .map_err(|_| WeightError)?;
+        cursor += TCN_CHANNELS;
+
         let head_w: Box<[f32; HEAD_LEN]> = take_vec(&floats, &mut cursor, HEAD_LEN)
             .into_boxed_slice()
             .try_into()
@@ -595,6 +608,8 @@ impl Micro {
             proj_w,
             proj_b,
             blocks,
+            ln_w,
+            ln_b,
             head_w,
             head_b,
             lookahead,
@@ -602,6 +617,7 @@ impl Micro {
             hist_b1: [[0.0; TCN_CHANNELS]; 4],
             hist_b2: [[0.0; TCN_CHANNELS]; 8],
             hist_b3: [[0.0; TCN_CHANNELS]; 16],
+            hist_b4: [[0.0; TCN_CHANNELS]; 32],
             hist_pos: [0; TCN_BLOCKS],
             scalar_ring: [[0.0; SCALAR_COUNT]; MAX_LOOKAHEAD],
             scalar_pos: 0,
@@ -667,6 +683,21 @@ impl Frontend for Micro {
         eval_tcn_block(&mut h, &self.blocks[1], &mut self.hist_b1, &mut self.hist_pos[1]);
         eval_tcn_block(&mut h, &self.blocks[2], &mut self.hist_b2, &mut self.hist_pos[2]);
         eval_tcn_block(&mut h, &self.blocks[3], &mut self.hist_b3, &mut self.hist_pos[3]);
+        eval_tcn_block(&mut h, &self.blocks[4], &mut self.hist_b4, &mut self.hist_pos[4]);
+
+        let mean = h.iter().sum::<f32>() / TCN_CHANNELS as f32;
+        let var = h
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / TCN_CHANNELS as f32;
+        let inv_std = 1.0 / (var + 1e-5_f32).sqrt();
+        for ((dst, &g), &b) in h.iter_mut().zip(&self.ln_w).zip(&self.ln_b) {
+            *dst = (*dst - mean) * inv_std * g + b;
+        }
 
         let mut logits = self.head_b;
         for (i, &val) in h.iter().enumerate() {
@@ -734,7 +765,7 @@ fn controls(
     let (voice, closure, accent, breath) = match learned {
         Some([est_closure, est_voice, est_accent, est_breath]) => (
             (est_voice * (0.20 + 0.80 * activity.sqrt())).clamp(0.0, 1.0),
-            ((0.85 * est_closure + 0.15 * heur_closure) * (activity + drop).min(1.0))
+            ((0.90 * est_closure + 0.10 * heur_closure) * (activity + drop).min(1.0))
                 .clamp(0.0, 1.0),
             (0.25 * heur_accent + 0.75 * est_accent * activity).clamp(0.0, 1.0),
             (0.25 * heur_breath + 0.75 * est_breath * activity * (1.0 - 0.6 * periodicity))

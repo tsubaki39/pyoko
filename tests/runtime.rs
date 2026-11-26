@@ -157,6 +157,7 @@ fn profiles_mask_and_limit_destinations() {
     assert!(Micro::from_bytes(b"PYK1").is_err());
     assert!(Micro::from_bytes(b"PYK2").is_err());
     assert!(Micro::from_bytes(b"PYK3").is_err());
+    assert!(Micro::from_bytes(b"PYK4").is_err());
     let mut bad = include_bytes!("../assets/acoustic.pyk").to_vec();
     bad[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Micro::from_bytes(&bad).is_err());

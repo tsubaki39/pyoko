@@ -22,7 +22,7 @@ THCHS_TRAIN = "data/train-00000-of-00005.parquet"
 THCHS_VALIDATION = "data/val-00000-of-00001.parquet"
 AITUBER_SHARDS = (0, 2, 3, 5, 7, 9, 10, 12, 14, 15, 17, 19, 20, 22, 24)
 CSEMOTIONS_SHARDS = 8
-CV17_TRAIN_SHARDS = 12
+CV17_TRAIN_SHARDS = 30
 CV17_VAL_SHARDS = 2
 WHISPER_FILES = [
     "config.json", "generation_config.json", "model.safetensors",

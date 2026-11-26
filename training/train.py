@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train the 42-D Log-Mel+Cepstral Causal TCN (PYK3) student on Mandarin and Japanese PCM."""
+"""Train the 54-D Log-Mel+Cepstral Causal TCN (PYK4) student on Mandarin and Japanese PCM."""
 import argparse
 import ctypes
 import hashlib
@@ -46,14 +46,14 @@ from phones import (
 )
 
 RATE = 16_000
-BANDS = 24
-CEPSTRAL = 12
+BANDS = 32
+CEPSTRAL = 16
 SCALARS = 6
 FEATURES = BANDS + CEPSTRAL + SCALARS
-TCN_CHANNELS = 96
-TCN_BLOCKS = 4
+TCN_CHANNELS = 160
+TCN_BLOCKS = 5
 TCN_KERNEL = 3
-TCN_DILATIONS = (1, 2, 4, 8)
+TCN_DILATIONS = (1, 2, 4, 8, 16)
 OUTPUTS = 9
 LOOKAHEAD = 2
 VOWELS = "aiueo"
@@ -63,7 +63,7 @@ HELD_OUT_DATA = ("ja_phone_ctc",)
 CSEMOTIONS_VAL_SPEAKERS = frozenset({"female005", "male004"})
 CV8_VAL_RESERVE = 600
 FEATURE_ARRAYS = ("x", "vowel", "soft", "confidence", "controls", "closure_mask")
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 
 
 def _dct_matrix():
@@ -83,7 +83,7 @@ def default_library_path():
 
 
 class RustFrontend:
-    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and PYK3 checks."""
+    """Calls pyoko-c directly via ctypes as the single source of truth for DSP and PYK4 checks."""
 
     def __init__(self, library_path):
         resolved = Path(library_path).resolve()
@@ -151,7 +151,7 @@ class RustFrontend:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
         handle = self.lib.pyoko_create_with_weights(RATE, buf, len(payload), 0)
         if not handle:
-            raise RuntimeError("pyoko_create_with_weights rejected trained PYK3 payload")
+            raise RuntimeError("pyoko_create_with_weights rejected trained PYK4 payload")
         self.lib.pyoko_destroy(handle)
 
 
@@ -533,7 +533,7 @@ class TcnBlock(nn.Module):
 
 
 class CausalTcn(nn.Module):
-    """42-D spectral/cepstral causal dilated residual conv network matching Rust PYK3."""
+    """54-D spectral/cepstral causal dilated residual conv network with LayerNorm matching Rust PYK4."""
 
     def __init__(self, in_features=FEATURES, channels=TCN_CHANNELS, kernel=TCN_KERNEL, outputs=OUTPUTS, dropout=0.06):
         super().__init__()
@@ -541,13 +541,14 @@ class CausalTcn(nn.Module):
         self.blocks = nn.ModuleList([
             TcnBlock(channels, kernel, dilation=d, dropout=dropout) for d in TCN_DILATIONS
         ])
+        self.ln = nn.LayerNorm(channels)
         self.head = nn.Linear(channels, outputs)
 
     def forward(self, x):
         h = nn.functional.silu(self.proj(x)).transpose(1, 2)
         for block in self.blocks:
             h = block(h)
-        return self.head(h.transpose(1, 2))
+        return self.head(self.ln(h.transpose(1, 2)))
 
 
 def unpack_utterances(data, corpus_weight=1.0, e_scale=1.0):
@@ -635,13 +636,41 @@ def pearson(a, b):
     return float((a_c * b_c).sum() / denom) if denom > 1e-8 else 0.0
 
 
-def _augment_batch(bx, dct_t, mel_ramp):
-    """Apply speaker/microphone EQ tilt, additive spectral noise, and cold-start jitter on XPU."""
-    b = bx.shape[0]
+def _vtlp_constants(device):
+    mel_min = 2595.0 * math.log10(1.0 + 60.0 / 700.0)
+    mel_max = 2595.0 * math.log10(1.0 + 7600.0 / 700.0)
+    step = (mel_max - mel_min) / (BANDS + 1)
+    centers_mel = np.linspace(mel_min, mel_max, BANDS + 2, dtype=np.float32)[1:-1]
+    centers_hz = 700.0 * (10.0 ** (centers_mel / 2595.0) - 1.0)
+    low_taper = np.exp(-np.arange(BANDS, dtype=np.float32) / 2.2)
+    return (
+        torch.from_numpy(centers_hz).to(device).view(1, 1, BANDS),
+        float(centers_mel[0]),
+        float(step),
+        torch.from_numpy(low_taper).to(device).view(1, 1, BANDS),
+    )
+
+
+def _augment_batch(bx, dct_t, mel_ramp, vtlp_hz, vtlp_c0, vtlp_step, low_taper):
+    """Apply VTLP (+/-5.5%), mic low-band rolloff, EQ tilt, and spectral noise on XPU."""
+    b, t_steps, _ = bx.shape
     out = bx.clone()
+    mel = out[:, :, :BANDS]
+
+    do_warp = (torch.rand((b, 1, 1), device=bx.device) < 0.85).to(bx.dtype)
+    warp = 1.0 + do_warp * (torch.rand((b, 1, 1), device=bx.device) - 0.5) * 0.11
+    warped_mel = 2595.0 * torch.log10(1.0 + (vtlp_hz * warp) / 700.0)
+    u = ((warped_mel - vtlp_c0) / vtlp_step).clamp(0.0, float(BANDS - 1))
+    lo = u.floor().to(torch.long).expand(-1, t_steps, -1)
+    hi = (lo + 1).clamp_max(BANDS - 1)
+    frac = u - u.floor()
+    mel = mel.gather(2, lo) * (1.0 - frac) + mel.gather(2, hi) * frac
+
+    roll_mask = (torch.rand((b, 1, 1), device=bx.device) < 0.20).to(bx.dtype)
+    roll = roll_mask * (-0.45 * torch.rand((b, 1, 1), device=bx.device)) * low_taper
     slope = (torch.rand((b, 1, 1), device=bx.device) - 0.5) * 0.65
-    noise = torch.randn((b, bx.shape[1], BANDS), device=bx.device) * 0.075
-    mel = torch.clamp(out[:, :, :BANDS] + slope * mel_ramp + noise, -4.0, 4.0)
+    noise = torch.randn((b, t_steps, BANDS), device=bx.device) * 0.065
+    mel = torch.clamp(mel + roll + slope * mel_ramp + noise, -4.0, 4.0)
     out[:, :, :BANDS] = mel
     out[:, :, BANDS:BANDS + CEPSTRAL] = mel @ dct_t
     return out
@@ -654,13 +683,13 @@ def train(args, device, rust):
     eval_corpora = LANGUAGES if args.weak_only else TIMED_DATA + HELD_OUT_DATA + LANGUAGES
 
     corpus_weights = {
-        "thchs30": 0.75,
-        "csemotions_zh": 1.25,
-        "cv17_zh": 0.78,
-        "cv8_ja": 1.30,
-        "aituber_ja": 1.35,
+        "thchs30": 0.78,
+        "csemotions_zh": 1.45,
+        "cv17_zh": 0.48,
+        "cv8_ja": 1.38,
+        "aituber_ja": 1.42,
     }
-    e_scales = {"thchs30": 0.74, "csemotions_zh": 0.88, "cv17_zh": 0.82}
+    e_scales = {"thchs30": 0.74, "csemotions_zh": 0.88, "cv17_zh": 0.84}
 
     train_data = {}
     utterances = []
@@ -677,7 +706,7 @@ def train(args, device, rust):
 
     pos_cl = sum(float(((u[4][:, 0] > 0.8) * u[5]).sum()) for u in utterances)
     neg_cl = sum(float(((u[4][:, 0] <= 0.8) * u[5]).sum()) for u in utterances)
-    cl_pos_weight = torch.tensor([min(8.0, max(1.8, neg_cl / max(1.0, pos_cl) * 0.30))], device=device)
+    cl_pos_weight = torch.tensor([min(3.2, max(2.2, neg_cl / max(1.0, pos_cl) * 0.06))], device=device)
 
     pos_vo = sum(float((u[4][:, 1] > 0.5).sum()) for u in utterances)
     neg_vo = sum(float((u[4][:, 1] <= 0.5).sum()) for u in utterances)
@@ -688,12 +717,13 @@ def train(args, device, rust):
     del utterances
 
     network = CausalTcn().to(device)
-    lr = 0.0035 if device.type != "cpu" else 0.0025
-    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=2e-4)
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00015)
+    lr = 0.0030 if device.type != "cpu" else 0.0022
+    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=2.5e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00010)
 
     dct_t = torch.from_numpy(_dct_matrix().T).to(device)
     mel_ramp = torch.linspace(-1.0, 1.0, BANDS, device=device).view(1, 1, BANDS)
+    vtlp_hz, vtlp_c0, vtlp_step, low_taper = _vtlp_constants(device)
 
     for epoch in range(args.epochs):
         network.train()
@@ -702,7 +732,7 @@ def train(args, device, rust):
         for b_idx in rng.permutation(len(batches)):
             bx_np, by_np, bsoft_np, bconf_np, bctrl_np, bcmask_np, bvalid_np = batches[int(b_idx)]
             bx = torch.from_numpy(bx_np).to(device)
-            bx = _augment_batch(bx, dct_t, mel_ramp)
+            bx = _augment_batch(bx, dct_t, mel_ramp, vtlp_hz, vtlp_c0, vtlp_step, low_taper)
             by = torch.from_numpy(by_np).to(device)
             bsoft = torch.from_numpy(bsoft_np).to(device)
             bconf = torch.from_numpy(bconf_np).to(device)
@@ -724,7 +754,7 @@ def train(args, device, rust):
                 pred[:, :, 5], bctrl[:, :, 0], pos_weight=cl_pos_weight, reduction="none"
             )
             cm_sum = (bcmask * bvalid).sum().clamp_min(1.0)
-            closure_loss = 0.55 * (cl_loss * bcmask * bvalid).sum() / cm_sum
+            closure_loss = 1.15 * (cl_loss * bcmask * bvalid).sum() / cm_sum
 
             v_loss = nn.functional.binary_cross_entropy_with_logits(
                 pred[:, :, 6], bctrl[:, :, 1], pos_weight=voice_pos_weight, reduction="none"
@@ -752,13 +782,14 @@ def train(args, device, rust):
     metrics = {
         "seed": SEED,
         "epochs": args.epochs,
-        "format": "PYK3",
+        "format": "PYK4",
         "architecture": {
             "features": FEATURES,
             "channels": TCN_CHANNELS,
             "blocks": TCN_BLOCKS,
             "kernel": TCN_KERNEL,
             "dilations": list(TCN_DILATIONS),
+            "norm": "layernorm",
             "outputs": OUTPUTS,
             "lookahead_ticks": LOOKAHEAD,
         },
@@ -780,8 +811,8 @@ def train(args, device, rust):
         metrics["aituber_ja_revision"] = AITUBER_JA
         metrics["japanese_ctc_revision"] = JAPANESE_TEACHER
         metrics["mandarin_ctc_revision"] = PHONE_TEACHER
-        metrics["alignment"] = "symmetric_ctc_with_teacher_distillation"
-    metrics["normalization"] = "speech_gated_logmel_cmvn_dct12"
+        metrics["alignment"] = "mandarin_tight_ctc_with_teacher_distillation"
+    metrics["normalization"] = "speech_gated_logmel32_cmvn_dct16"
     metrics["weight_layout"] = "channel_last_causal_tcn"
 
     cpu_net = network.cpu()
@@ -827,6 +858,15 @@ def train(args, device, rust):
             prec = tp / max(1, tp + fp)
             rec = tp / max(1, tp + fn)
             f1 = 2 * tp / max(1, 2 * tp + fp + fn)
+            best_f1, best_th = f1, 0.5
+            for cand_th in (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
+                c_pred = (cl_prob > cand_th) & (lvl_val > 0.12)
+                c_tp = int((cl_true & c_pred).sum())
+                c_fp = int((~cl_true & c_pred).sum())
+                c_fn = int((cl_true & ~c_pred).sum())
+                c_f1 = 2 * c_tp / max(1, 2 * c_tp + c_fp + c_fn)
+                if c_f1 > best_f1:
+                    best_f1, best_th = c_f1, cand_th
 
             vo_prob = 1.0 / (1.0 + np.exp(-pred[:, 6]))
             vo_true = ctrl_val[:, 1] > 0.5
@@ -844,6 +884,8 @@ def train(args, device, rust):
                 "closure_precision": float(prec),
                 "closure_recall": float(rec),
                 "closure_f1": float(f1),
+                "closure_best_threshold": float(best_th),
+                "closure_best_f1": float(best_f1),
                 "voice_accuracy": vo_acc,
                 "accent_corr": pearson(acc_prob, ctrl_val[:, 2]),
                 "breath_corr": pearson(br_prob, ctrl_val[:, 3]),
@@ -853,10 +895,11 @@ def train(args, device, rust):
     for block in cpu_net.blocks:
         # [out_ch, in_ch, kernel] -> [kernel, in_ch, out_ch] for contiguous SIMD vector accumulation in Rust.
         tensors.extend([block.conv.weight.permute(2, 1, 0).contiguous(), block.conv.bias])
+    tensors.extend([cpu_net.ln.weight, cpu_net.ln.bias])
     tensors.extend([cpu_net.head.weight.t().contiguous(), cpu_net.head.bias])
 
     payload = struct.pack(
-        "<4s6H", b"PYK3", FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD
+        "<4s6H", b"PYK4", FEATURES, TCN_CHANNELS, TCN_BLOCKS, TCN_KERNEL, OUTPUTS, LOOKAHEAD
     )
     payload += b"".join(t.detach().numpy().astype("<f4", copy=False).tobytes() for t in tensors)
     rust.verify_weights(payload)
@@ -880,14 +923,14 @@ def main():
     parser.add_argument("--validation-count", type=int, default=128, help="validation utterances per FLEURS language")
     parser.add_argument("--thchs-count", type=int, default=1800, help="training utterances for THCHS-30")
     parser.add_argument("--csemotions-count", type=int, default=2800, help="training utterances for CSEMOTIONS")
-    parser.add_argument("--cv17-count", type=int, default=4500, help="training utterances for Common Voice 17.0 ZH")
+    parser.add_argument("--cv17-count", type=int, default=11000, help="training utterances for Common Voice 17.0 ZH")
     parser.add_argument("--cv8-count", type=int, default=3400, help="training utterances for Common Voice 8.0 JA")
     parser.add_argument("--aituber-count", type=int, default=6500, help="training utterances for AItuber Persona Voices JA")
     parser.add_argument("--phone-validation-count", type=int, default=160, help="validation utterances for THCHS-30 & FLEURS JA CTC")
     parser.add_argument("--rich-validation-count", type=int, default=450, help="validation utterances for CSEMOTIONS, CV17 ZH, and CV8 JA")
     parser.add_argument("--aituber-validation-count", type=int, default=800, help="validation utterances for AItuber JA unseen personas")
     parser.add_argument("--weak-only", action="store_true", help="use only Whisper-aligned FLEURS")
-    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--epochs", type=int, default=55)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--fleurs-revision", default=FLEURS)

@@ -13,7 +13,7 @@ use pyoko::{
 };
 
 pub use pyoko::rig::PARAMETER_COUNT as PYOKO_PARAMETER_COUNT;
-pub const PYOKO_FEATURE_COUNT: usize = 42;
+pub const PYOKO_FEATURE_COUNT: usize = 54;
 
 const _: () = {
     assert!(PYOKO_FEATURE_COUNT == FEATURE_COUNT);
@@ -90,7 +90,7 @@ pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) ->
 }
 
 /// # Safety
-/// For nonzero len, weights must point to len readable bytes of a PYK3 model.
+/// For nonzero len, weights must point to len readable bytes of a PYK4 model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_create_with_weights(
     sample_rate: u32,
@@ -429,7 +429,7 @@ mod tests {
         assert!(pyoko_create(16_000, 0, 9).is_null());
         assert!(pyoko_create(4_000, 1, 0).is_null());
         assert!(unsafe { pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK3".as_ptr(), 4, 0) }.is_null());
+        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK4".as_ptr(), 4, 0) }.is_null());
         assert_eq!(unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) }, -1);
 
         let handle = pyoko_create(16_000, 1, 0);
@@ -526,7 +526,7 @@ mod tests {
         };
         assert_eq!(rows, 10);
         assert!(features.iter().all(|v| v.is_finite()));
-        assert!(features[..24].iter().all(|&v| v.abs() <= 4.0));
+        assert!(features[..32].iter().all(|&v| v.abs() <= 4.0));
         assert_eq!(
             unsafe { pyoko_extract_features(16_000, pcm.as_ptr(), pcm.len(), features.as_mut_ptr(), 2) },
             -1
