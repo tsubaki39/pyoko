@@ -108,7 +108,9 @@ just check
 just bench
 ```
 
-`just check` 会串联格式检查（`just fmt-check`）、静态检查（Clippy / `cbindgen --verify` / `cargo doc` / `ruff check` / `deno check`）与全量测试（Rust Workspace、独立 `bindings/wasm` 与 Deno 驱动的 Web SDK 测试）。
+`just check` 会串联格式检查（`just fmt-check`）、静态检查（Clippy / `cbindgen --verify` / `cargo doc` / `ruff check` / `deno check`）与全量测试（Rust Workspace、独立 `bindings/wasm`、Deno Web SDK 与 Python 训练模块测试）。
+
+数据集与教师清单声明于 [training/recipes/](training/recipes/)（默认配方 [acoustic.toml](training/recipes/acoustic.toml)，另预留 `nc` 扩展配方 [nc.toml](training/recipes/nc.toml)；可通过 `just fetch --recipe <name>` / `just train --recipe <name> --cache-dir training/runs/acoustic` 复用特征缓存并在独立输出目录导出）。
 
 仓库用 uv 管理 Python 3.14 和锁文件（[pyproject.toml](pyproject.toml) 默认涵盖训练、对齐、Hugging Face CLI 与 Ruff 开发工具）。锁文件覆盖 Windows 与 Linux x86-64 以及 macOS Apple Silicon。
 

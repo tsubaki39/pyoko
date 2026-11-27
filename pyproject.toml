@@ -34,6 +34,9 @@ line-ending = "lf"
 select = ["E", "F", "I", "UP"]
 ignore = ["E501", "E731"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["pyoko"]
+
 [tool.uv]
 package = false
 environments = [

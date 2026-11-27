@@ -7,11 +7,17 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
-from phones import EnglishPhoneTeacher, JapanesePhoneTeacher, MandarinPhoneTeacher, select_device
-from train import RATE, read_audio
+
+from pyoko.audio import RATE, read_audio
+from pyoko.teachers import (
+    EnglishPhoneTeacher,
+    JapanesePhoneTeacher,
+    MandarinPhoneTeacher,
+    select_device,
+)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", type=Path)
     parser.add_argument("transcript", type=Path, help="UTF-8 text file")
@@ -37,7 +43,7 @@ def main():
     data_dir = args.teacher.parent if args.teacher is not None else Path("training/data")
     teacher_dir = args.teacher or (data_dir / default_dir)
     if not (teacher_dir / "vocab.json").is_file():
-        parser.error(f"missing CTC teacher {teacher_dir}; run `uv run training/hub.py fetch` first")
+        parser.error(f"missing CTC teacher {teacher_dir}; run `just fetch` first")
     raw_spans = teacher_cls(teacher_dir, device=device).align(audio, transcript)
     cues = []
     end = 0.0

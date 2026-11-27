@@ -1,0 +1,75 @@
+[assets.fleurs]
+repo = "google/fleurs"
+kind = "dataset"
+revision = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
+local_dir = "fleurs"
+files = ["ja_jp/validation/0000.parquet", "en_us/validation/0000.parquet"]
+
+[assets.japanese_teacher]
+repo = "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2"
+kind = "model"
+revision = "f38383fcd1871577f8bb26d7007452916bd2db9d"
+local_dir = "japanese-hubert-v2"
+revision_key = "japanese_ctc_revision"
+files = [
+  "config.json",
+  "preprocessor_config.json",
+  "vocab.json",
+  "model.safetensors",
+  "README.md",
+]
+
+[assets.phone_teacher]
+repo = "facebook/wav2vec2-lv-60-espeak-cv-ft"
+kind = "model"
+revision = "ae45363bf3413b374fecd9dc8bc1df0e24c3b7f4"
+local_dir = "phone-teacher"
+revision_key = "mandarin_ctc_revision"
+skip_if_exists = "pytorch_model.bin"
+files = [
+  "config.json",
+  "preprocessor_config.json",
+  "vocab.json",
+  "pytorch_model.bin",
+  "README.md",
+]
+
+[assets.english_teacher]
+repo = "Peacockery/hubert-base-phoneme-en"
+kind = "model"
+revision = "132c3327b3150dc081f14035e1d31adb6db5074a"
+local_dir = "hubert-en"
+revision_key = "english_ctc_revision"
+files = [
+  "config.json",
+  "preprocessor_config.json",
+  "processor_config.json",
+  "vocab.json",
+  "model.safetensors",
+  "tokenizer_config.json",
+  "added_tokens.json",
+  "README.md",
+]
+
+[assets.cmudict]
+repo = "acojaco/cmudict-espeak-ipa"
+kind = "dataset"
+revision = "e02a11b1546f60b66456df15489e9d114baf94a2"
+local_dir = "cmudict-espeak-ipa"
+revision_key = "cmudict_revision"
+files = ["data/train.parquet"]
+
+[assets.g2pw]
+repo = "YC-Chen/g2pW"
+kind = "model"
+revision = "fb4784f7dce8466a53dd4f3552f5a4c5b657b90c"
+local_dir = "g2pw-archive"
+files = ["G2PWModel-v2-onnx.zip"]
+unpack_zip = { archive = "G2PWModel-v2-onnx.zip", target = "g2pw", marker = "version" }
+
+[assets.bert_chinese]
+repo = "google-bert/bert-base-chinese"
+kind = "model"
+revision = "8f23c25b06e129b6c986331a13d8d025a92cf0ea"
+local_dir = "bert-base-chinese"
+files = ["config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt"]

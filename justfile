@@ -48,7 +48,7 @@ check: fmt-check lint test
 # ─── Test ────────────────────────────────────────────────────
 
 [group('test')]
-test: test-rust test-web
+test: test-rust test-web test-py
 
 [group('test')]
 test-rust:
@@ -58,6 +58,10 @@ test-rust:
 [group('test')]
 test-web: build-wasm
     deno test --config bindings/web/deno.json --allow-read=bindings,assets bindings/web/profile.test.mjs
+
+[group('test')]
+test-py:
+    uv run --locked python -m unittest discover -s training/tests -t training
 
 [group('test')]
 bench:
@@ -98,8 +102,8 @@ sync:
     uv sync --locked
 
 [group('train')]
-fetch:
-    uv run --locked training/hub.py fetch
+fetch *args="":
+    uv run --locked training/hub.py fetch {{ args }}
 
 [group('train')]
 align *args="":
