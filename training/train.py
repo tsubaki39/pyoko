@@ -1352,10 +1352,13 @@ def train(args, device, rust):
     (args.output / "metrics.json").write_text(
         json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
     )
-    card = (Path(__file__).parent / "model-card.md").read_text(encoding="utf-8")
-    (args.output / "README.md").write_text(card, encoding="utf-8")
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        shutil.copyfile(Path(__file__).resolve().parents[1] / name, args.output / name)
+    repo_root = Path(__file__).resolve().parents[1]
+    for src, dst in (
+        (repo_root / "assets" / "README.md", "README.md"),
+        (repo_root / "LICENSE-MIT", "LICENSE-MIT"),
+        (repo_root / "LICENSE-APACHE", "LICENSE-APACHE"),
+    ):
+        shutil.copyfile(src, args.output / dst)
     print(json.dumps(metrics, indent=2), flush=True)
 
 
