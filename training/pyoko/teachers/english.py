@@ -48,6 +48,7 @@ ENGLISH_ARPABET_VISEMES = {
     "OY": "o",
 }
 ENGLISH_LABIAL_ARPABET = frozenset({"P", "B", "M"})
+ENGLISH_CLOSING_DIPHTHONGS = frozenset({"EY", "AY", "AW", "OW", "OY"})
 _EN_WORD_RE = re.compile(r"'?[A-Za-z]+(?:'[A-Za-z]+)?|\d+(?:\.\d+)?")
 _EN_DIGRAPHS = (
     ("tion", ("SH", "AH0", "N")),
@@ -208,6 +209,8 @@ class EnglishPhoneTeacher(_CtcPhoneTeacher):
             "max_left": 0.045,
             "max_right": 0.105,
             "closure_pad": (0.040, 0.022),
+            "closing_diphthongs": ENGLISH_CLOSING_DIPHTHONGS,
+            "closing_right": 0.020,
             "cap_right": True,
         }
         self._idx_a = [self.vocab[t] for t in ("AA", "AE", "AW", "AY") if t in self.vocab]
@@ -246,9 +249,9 @@ class EnglishPhoneTeacher(_CtcPhoneTeacher):
                         ph = "AA"
                     elif po > 0.45 and po > 1.8 * pa:
                         ph = "AO"
-                elif ph in ("UH", "UW") and pe > 0.58 and pu < 0.22:
+                elif ph in ("UH", "UW") and pe > 0.52 and pu < 0.22:
                     ph = "AH0"
-                elif ph == "IH" and pe > 0.62 and pi < 0.20:
+                elif ph == "IH" and pe > 0.58 and pi < 0.22:
                     ph = "AH0"
             refined.append((a, b, ph))
         return refined

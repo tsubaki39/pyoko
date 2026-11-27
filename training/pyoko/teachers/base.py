@@ -60,6 +60,8 @@ def spans_from_ctc_peaks(
     closure_pad=(0.025, 0.015),
     rising_diphthongs=(),
     rising_left=0.015,
+    closing_diphthongs=(),
+    closing_right=0.020,
     cap_right=False,
 ):
     """Expand CTC alignment runs into symmetric midpoint spans constrained by neighbors and pauses."""
@@ -87,6 +89,8 @@ def spans_from_ctc_peaks(
                 if next_is_pause
                 else min(duration, next_start, te_raw + max_right, 0.5 * (te_raw + next_start))
             )
+            if phone in closing_diphthongs:
+                right = min(right, te_raw + closing_right)
             ts = left
             te = (
                 min(duration, next_start, max(te_raw + 0.015, right))

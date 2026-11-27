@@ -121,14 +121,15 @@ def _resample(audio: np.ndarray, up: int, down: int) -> np.ndarray:
     return resample_poly(audio, up, down)
 
 
-def labels(features: np.ndarray, aligned):
+def labels(features: np.ndarray, aligned, label_features: np.ndarray | None = None):
     """Build frame-level vowel targets, soft teacher probabilities, and control signals."""
     if isinstance(aligned, tuple) and len(aligned) == 2:
         spans, posteriors = aligned
     else:
         spans, posteriors = aligned, None
 
-    level, crossings, periodic, delta, high, drop = features[:, SCALAR_START:].T
+    src = features if label_features is None else label_features
+    level, crossings, periodic, delta, high, drop = src[:, SCALAR_START:].T
     activity = np.clip((level - 0.14) * 2.4, 0, 1)
     local = uniform_filter1d(level, size=31, mode="nearest")
     closure = np.zeros(len(features), dtype=np.float32)
@@ -183,4 +184,15 @@ def labels(features: np.ndarray, aligned):
         0.0,
     ).astype(np.float32)
     control = np.stack((closure, voice, accent, breath), axis=1).astype(np.float32)
+    return features.astype(np.float32, copy=False), target, soft, confidence, control, closure_mask
+
+
+def noise_negative_labels(features: np.ndarray):
+    """Build non-speech negative targets (voice=0, closure=0, vowel=-1) for pure noise clips."""
+    n = len(features)
+    target = np.full(n, -1, dtype=np.int64)
+    soft = np.full((n, 5), 0.20, dtype=np.float32)
+    confidence = np.zeros(n, dtype=np.float32)
+    control = np.zeros((n, 4), dtype=np.float32)
+    closure_mask = np.ones(n, dtype=np.float32)
     return features.astype(np.float32, copy=False), target, soft, confidence, control, closure_mask

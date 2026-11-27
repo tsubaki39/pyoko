@@ -265,6 +265,31 @@ class MandarinPhoneTeacher(_CtcPhoneTeacher):
                     phones.append(tok)
         return phones
 
+    def pinyin_to_phones(self, syllables):
+        """Map pre-annotated toneful pinyin syllables directly to eSpeak CTC vocabulary tokens."""
+        phones = []
+        for syl in syllables:
+            base = syl.rstrip("012345")
+            for tok in _syllable_to_espeak(base):
+                if tok in self.vocab:
+                    phones.append(tok)
+        return phones
+
+    def align_pinyin_with_posteriors(self, audio, syllables, strict=False):
+        """Force-align pre-annotated Mandarin pinyin syllables with soft posteriors."""
+        phones = self.pinyin_to_phones(syllables)
+        return self._align_tokens(
+            audio,
+            phones,
+            self.tone_groups,
+            MANDARIN_VOWEL_TOKENS,
+            MANDARIN_LABIAL_PHONES,
+            strict=strict,
+            min_lp=-0.40,
+            return_soft=True,
+            span_kwargs=self.span_kwargs,
+        )
+
     def align(self, audio, text, strict=False):
         """Force-align a Mandarin transcript via cross-tone folded CTC alignment."""
         phones = self.text_to_phones(text)

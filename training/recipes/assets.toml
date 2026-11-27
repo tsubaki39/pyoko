@@ -3,7 +3,19 @@ repo = "google/fleurs"
 kind = "dataset"
 revision = "168de341b3db6859a9bac1c50a2ef5e3b47647e0"
 local_dir = "fleurs"
-files = ["ja_jp/validation/0000.parquet", "en_us/validation/0000.parquet"]
+files = [
+  "ja_jp/validation/0000.parquet",
+  "en_us/validation/0000.parquet",
+  "cmn_hans_cn/validation/0000.parquet",
+]
+
+[assets.musan_noise]
+repo = "bilguun/musan-noise"
+kind = "dataset"
+revision = "d179de7b0c6adf58bf295495b481386b8fdb97c1"
+local_dir = "musan_noise"
+revision_key = "musan_noise_revision"
+include = ["noise/**/*.wav", "noise/README", "noise/*/LICENSE"]
 
 [assets.japanese_teacher]
 repo = "prj-beatrice/japanese-hubert-base-phoneme-ctc-v2"

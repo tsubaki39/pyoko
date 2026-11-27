@@ -26,6 +26,22 @@ def band_augment_audio(audio: np.ndarray, rng: np.random.Generator) -> np.ndarra
     return np.clip(sosfiltfilt(sos, audio), -1.0, 1.0).astype(np.float32)
 
 
+def mix_noise_audio(speech: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarray:
+    """Mix background noise into speech at target SNR (dB) without altering speech timing."""
+    if len(noise) == 0 or len(speech) == 0:
+        return speech.astype(np.float32, copy=False)
+    if len(noise) < len(speech):
+        reps = (len(speech) + len(noise) - 1) // len(noise)
+        noise = np.tile(noise, reps)
+    noise_seg = noise[: len(speech)].astype(np.float32, copy=False)
+    speech_rms = float(np.sqrt(np.mean(np.square(speech, dtype=np.float64))))
+    noise_rms = float(np.sqrt(np.mean(np.square(noise_seg, dtype=np.float64))))
+    if speech_rms < 1e-6 or noise_rms < 1e-6:
+        return speech.astype(np.float32, copy=False)
+    gain = speech_rms / (noise_rms * (10.0 ** (snr_db / 20.0)))
+    return np.clip(speech + gain * noise_seg, -1.0, 1.0).astype(np.float32)
+
+
 def vtlp_constants(device):
     mel_min = 2595.0 * math.log10(1.0 + 60.0 / 700.0)
     mel_max = 2595.0 * math.log10(1.0 + 7600.0 / 700.0)
@@ -62,14 +78,16 @@ def augment_batch(ms, dct_t, mel_ramp, vtlp_hz, vtlp_c0, vtlp_step, low_taper, b
     noise = torch.randn_like(mel) * 0.065
     mel = torch.clamp(mel + roll + slope * mel_ramp + noise, -4.0, 4.0)
 
-    # SpecAugment: narrow band masking (2 bands) + brief 20 ms time masking toward speaker mean (0).
+    # Soft spectral attenuation (2 bands) + mild 20 ms attenuation without hard zeroing DCT edges.
     f0 = torch.randint(0, BANDS - 2, (b, 1, 1), device=ms.device)
-    do_f = torch.rand((b, 1, 1), device=ms.device) < 0.35
-    mel = mel * (~(do_f & (band_idx >= f0) & (band_idx < f0 + 2))).to(ms.dtype)
+    do_f = torch.rand((b, 1, 1), device=ms.device) < 0.25
+    f_mask = do_f & (band_idx >= f0) & (band_idx < f0 + 2)
+    mel = mel * (1.0 - 0.65 * f_mask.to(ms.dtype))
     t0 = torch.randint(0, max(1, t_steps - 3), (b, 1, 1), device=ms.device)
-    do_t = torch.rand((b, 1, 1), device=ms.device) < 0.25
+    do_t = torch.rand((b, 1, 1), device=ms.device) < 0.10
     t_slice = time_idx[:, :t_steps]
-    mel = mel * (~(do_t & (t_slice >= t0) & (t_slice < t0 + 2))).to(ms.dtype)
+    t_mask = do_t & (t_slice >= t0) & (t_slice < t0 + 2)
+    mel = mel * (1.0 - 0.50 * t_mask.to(ms.dtype))
 
     cep = mel @ dct_t
     prev2 = torch.cat((cep[:, :1, :], cep[:, :1, :], cep[:, :-2, :]), dim=1)

@@ -3,8 +3,10 @@ default_output = "training/runs/acoustic"
 weights_filename = "acoustic.pyk"
 model_card = "assets/README.md"
 license_files = ["LICENSE-MIT", "LICENSE-APACHE"]
+noise_asset = "musan_noise"
 shared_assets = [
   "fleurs",
+  "musan_noise",
   "japanese_teacher",
   "phone_teacher",
   "english_teacher",
@@ -19,7 +21,79 @@ kind = "dataset"
 revision = "c8b881592bd339e9cf0483e9d686c832d4e60361"
 local_dir = "thchs30"
 revision_key = "thchs30_revision"
-files = ["data/train-00000-of-00005.parquet", "data/val-00000-of-00001.parquet"]
+files = [
+  "data/train-00000-of-00005.parquet",
+  "data/train-00001-of-00005.parquet",
+  "data/val-00000-of-00001.parquet",
+]
+
+[assets.aishell3]
+repo = "AISHELL/AISHELL-3"
+kind = "dataset"
+revision = "f20d5db4a31fe779ef07bb1af4ea92da5c786622"
+local_dir = "aishell3"
+revision_key = "aishell3_revision"
+max_workers = 16
+include = [
+  "spk-info.txt",
+  "train/content.txt",
+  "test/content.txt",
+  "train/wav/SSB0005/*.wav",
+  "train/wav/SSB0009/*.wav",
+  "train/wav/SSB0011/*.wav",
+  "train/wav/SSB0012/*.wav",
+  "train/wav/SSB0016/*.wav",
+  "train/wav/SSB0018/*.wav",
+  "train/wav/SSB0033/*.wav",
+  "train/wav/SSB0038/*.wav",
+  "train/wav/SSB0043/*.wav",
+  "train/wav/SSB0057/*.wav",
+  "train/wav/SSB0073/*.wav",
+  "train/wav/SSB0080/*.wav",
+  "train/wav/SSB0112/*.wav",
+  "train/wav/SSB0122/*.wav",
+  "train/wav/SSB0133/*.wav",
+  "train/wav/SSB0139/*.wav",
+  "train/wav/SSB0145/*.wav",
+  "train/wav/SSB0149/*.wav",
+  "train/wav/SSB0193/*.wav",
+  "train/wav/SSB0197/*.wav",
+  "train/wav/SSB0200/*.wav",
+  "train/wav/SSB0241/*.wav",
+  "train/wav/SSB0246/*.wav",
+  "train/wav/SSB0261/*.wav",
+  "train/wav/SSB0267/*.wav",
+  "train/wav/SSB0273/*.wav",
+  "train/wav/SSB0287/*.wav",
+  "train/wav/SSB0288/*.wav",
+  "train/wav/SSB0299/*.wav",
+  "train/wav/SSB0307/*.wav",
+  "train/wav/SSB0309/*.wav",
+  "train/wav/SSB0315/*.wav",
+  "train/wav/SSB0316/*.wav",
+  "train/wav/SSB0323/*.wav",
+  "train/wav/SSB0338/*.wav",
+  "train/wav/SSB0375/*.wav",
+  "train/wav/SSB0394/*.wav",
+  "train/wav/SSB0407/*.wav",
+  "train/wav/SSB0434/*.wav",
+  "train/wav/SSB0535/*.wav",
+  "train/wav/SSB0544/*.wav",
+  "train/wav/SSB0590/*.wav",
+  "train/wav/SSB0603/*.wav",
+  "train/wav/SSB0609/*.wav",
+  "train/wav/SSB0623/*.wav",
+  "train/wav/SSB0629/*.wav",
+  "train/wav/SSB0631/*.wav",
+  "train/wav/SSB0710/*.wav",
+  "train/wav/SSB0784/*.wav",
+  "train/wav/SSB0817/*.wav",
+  "test/wav/SSB0693/*.wav",
+  "test/wav/SSB0702/*.wav",
+  "test/wav/SSB0711/*.wav",
+  "test/wav/SSB0716/*.wav",
+  "test/wav/SSB0736/*.wav",
+]
 
 [assets.csemotions]
 repo = "ATH-MaaS/CSEMOTIONS"
@@ -36,7 +110,7 @@ revision = "61f9e8718b832db5fb1aecf80650f84fa90f8b2c"
 local_dir = "cv17_zh"
 revision_key = "cv17_zh_revision"
 shards = [
-  { pattern = "train_{shard}.parquet", stop = 30 },
+  { pattern = "train_{shard}.parquet", stop = 15 },
   { pattern = "validation_{shard}.parquet", stop = 2 },
 ]
 
@@ -100,9 +174,7 @@ kind = "dataset"
 revision = "bc2f84765bf15402a285af6777db29a86ba32560"
 local_dir = "cv1_en"
 revision_key = "cv1_en_revision"
-shards = [
-  { pattern = "train_{shard}.parquet", ranges = [[0, 150, 6], [3, 162, 6], [1, 162, 12]] },
-]
+shards = [{ pattern = "train_{shard}.parquet", ranges = [[0, 192, 6]] }]
 
 [assets.vctk]
 repo = "saeedzou/vctk-16khz"
@@ -126,15 +198,34 @@ max_workers = 2
 asset = "thchs30"
 role = "train_eval"
 reader = "parquet"
-train_files = ["thchs30/data/train-00000-of-00005.parquet"]
+train_files = [
+  "thchs30/data/train-00000-of-00005.parquet",
+  "thchs30/data/train-00001-of-00005.parquet",
+]
 val_files = ["thchs30/data/val-00000-of-00001.parquet"]
 columns = ["audio", "phones", "phone_starts", "phone_ends"]
 teacher = "labeled"
 split_rule = { kind = "by_path" }
-train_count = 1800
+train_count = 3200
 val_count = 160
-weight = 0.90
-vowel_scales = { "3" = 0.74 }
+weight = 0.95
+vowel_scales = { "3" = 0.80, "4" = 1.25 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
+
+[corpora.aishell3_zh]
+asset = "aishell3"
+role = "train_eval"
+reader = "aishell3"
+root_dir = "aishell3"
+teacher = "mandarin"
+split_rule = { kind = "by_path" }
+train_count = 4500
+val_count = 450
+weight = 1.15
+vowel_scales = { "3" = 0.80, "4" = 1.25 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
 
 [corpora.csemotions_zh]
 asset = "csemotions"
@@ -148,8 +239,10 @@ split_rule = { kind = "field_in", field = "speaker", values = ["female005", "mal
 filters = [{ kind = "truthy", field = "text" }]
 train_count = 2800
 val_count = 450
-weight = 1.40
-vowel_scales = { "3" = 0.88 }
+weight = 1.25
+vowel_scales = { "3" = 0.80, "4" = 1.25 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
 
 [corpora.cv17_zh]
 asset = "cv17_zh"
@@ -165,10 +258,12 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 11000
+train_count = 5000
 val_count = 450
-weight = 0.48
-vowel_scales = { "3" = 0.84 }
+weight = 0.55
+vowel_scales = { "3" = 0.80, "4" = 1.25 }
+noise_prob = 0.12
+noise_snr = [16.0, 28.0]
 
 [corpora.cv8_ja]
 asset = "cv8_ja"
@@ -180,9 +275,11 @@ text_col = "transcription"
 teacher = "japanese"
 split_rule = { kind = "random_row_reserve", reserve_val = 600, seed_offset = 30 }
 filters = [{ kind = "truthy", field = "transcription" }]
-train_count = 3400
-val_count = 450
-weight = 0.90
+train_count = 2400
+val_count = 0
+weight = 0.85
+noise_prob = 0.12
+noise_snr = [16.0, 28.0]
 
 [corpora.cv17_ja]
 asset = "cv17_ja"
@@ -197,9 +294,11 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 6000
+train_count = 7000
 val_count = 450
-weight = 0.56
+weight = 0.75
+noise_prob = 0.12
+noise_snr = [16.0, 28.0]
 
 [corpora.aituber_ja]
 asset = "aituber_ja"
@@ -216,7 +315,9 @@ filters = [
 ]
 train_count = 6500
 val_count = 800
-weight = 1.15
+weight = 1.05
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
 
 [corpora.librispeech_en]
 asset = "librispeech"
@@ -235,10 +336,12 @@ text_col = "text"
 teacher = "english"
 split_rule = { kind = "by_path" }
 filters = [{ kind = "truthy", field = "text" }]
-train_count = 5000
+train_count = 5500
 val_count = 450
-weight = 0.78
-vowel_scales = { "2" = 1.35, "4" = 1.15 }
+weight = 0.88
+vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
 
 [corpora.cv1_en]
 asset = "cv1_en"
@@ -253,10 +356,12 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 8500
-val_count = 800
-weight = 1.25
-vowel_scales = { "2" = 1.35, "4" = 1.15 }
+train_count = 5000
+val_count = 500
+weight = 0.92
+vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
+noise_prob = 0.12
+noise_snr = [16.0, 28.0]
 
 [corpora.vctk_en]
 asset = "vctk"
@@ -271,7 +376,9 @@ filters = [{ kind = "truthy", field = "text" }]
 train_count = 5000
 val_count = 450
 weight = 1.00
-vowel_scales = { "2" = 1.35, "4" = 1.15 }
+vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
 
 [corpora.character_en]
 asset = "character_voices"
@@ -286,10 +393,35 @@ filters = [
   { kind = "truthy", field = "transcription" },
   { kind = "truthy", field = "archetype" },
 ]
-train_count = 1450
+train_count = 1650
 val_count = 250
-weight = 1.20
-vowel_scales = { "2" = 1.35, "4" = 1.15 }
+weight = 1.25
+vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
+noise_prob = 0.25
+noise_snr = [12.0, 26.0]
+
+[corpora.musan_noise_neg]
+asset = "musan_noise"
+role = "train_eval"
+reader = "noise_neg"
+root_dir = "musan_noise/noise"
+audio_ext = ".wav"
+teacher = "labeled"
+split_rule = { kind = "crc32_mod", field = "path", mod = 10, remainder = 0 }
+train_count = 1500
+val_count = 150
+weight = 0.60
+
+[corpora.cmn_phone_ctc]
+asset = "fleurs"
+role = "heldout_eval"
+reader = "parquet"
+val_files = ["fleurs/cmn_hans_cn/validation/0000.parquet"]
+columns = ["audio", "raw_transcription"]
+text_col = "raw_transcription"
+teacher = "mandarin"
+val_count = 160
+align_mode = "eval_fallback"
 
 [corpora.ja_phone_ctc]
 asset = "fleurs"

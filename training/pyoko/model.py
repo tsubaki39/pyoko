@@ -9,7 +9,7 @@ from torch import nn
 
 from pyoko.audio import FEATURES
 
-TCN_CHANNELS = 160
+TCN_CHANNELS = 192
 TCN_BLOCKS = 5
 TCN_KERNEL = 3
 TCN_DILATIONS = (1, 2, 4, 8, 16)
@@ -21,15 +21,50 @@ PYKO_HEADER_FORMAT = "<4s2B6H"
 PYKO_HEADER_SIZE = struct.calcsize(PYKO_HEADER_FORMAT)
 
 
+def fake_quantize_group(
+    weight: torch.Tensor,
+    group_size: int = WEIGHT_GROUP_SIZE,
+    export_perm=None,
+    inverse_perm=None,
+) -> torch.Tensor:
+    """Apply STE symmetric group int8 fake quantization matching pack_pyk."""
+    arranged = export_perm(weight) if export_perm is not None else weight
+    group = min(group_size, arranged.shape[-1])
+    blk = arranged.float().reshape(-1, group)
+    amax = blk.detach().abs().amax(dim=1, keepdim=True)
+    scale = (amax / 127.0).clamp_min(1e-6).half().float()
+    q = (blk.detach() / scale).round().clamp(-127.0, 127.0)
+    deq = (q * scale).reshape(arranged.shape)
+    if inverse_perm is not None:
+        deq = inverse_perm(deq)
+    deq = deq.to(weight.dtype)
+    return weight + (deq - weight).detach()
+
+
 class TcnBlock(nn.Module):
-    def __init__(self, channels=TCN_CHANNELS, kernel=TCN_KERNEL, dilation=1, dropout=0.10):
+    def __init__(self, channels=TCN_CHANNELS, kernel=TCN_KERNEL, dilation=1, dropout=0.12):
         super().__init__()
         self.pad = (kernel - 1) * dilation
         self.conv = nn.Conv1d(channels, 2 * channels, kernel, dilation=dilation)
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x):
-        u, v = self.conv(nn.functional.pad(x, (self.pad, 0))).chunk(2, dim=1)
+    def forward(self, x, qat: bool = False):
+        w = (
+            fake_quantize_group(
+                self.conv.weight,
+                export_perm=lambda t: t.permute(2, 1, 0).contiguous(),
+                inverse_perm=lambda t: t.permute(2, 1, 0),
+            )
+            if qat
+            else self.conv.weight
+        )
+        out = nn.functional.conv1d(
+            nn.functional.pad(x, (self.pad, 0)),
+            w,
+            self.conv.bias,
+            dilation=self.conv.dilation,
+        )
+        u, v = out.chunk(2, dim=1)
         return x + self.drop(u * nn.functional.silu(v))
 
 
@@ -42,7 +77,7 @@ class CausalTcn(nn.Module):
         channels=TCN_CHANNELS,
         kernel=TCN_KERNEL,
         outputs=OUTPUTS,
-        dropout=0.10,
+        dropout=0.12,
     ):
         super().__init__()
         self.proj = nn.Linear(in_features, channels)
@@ -51,12 +86,31 @@ class CausalTcn(nn.Module):
         )
         self.ln = nn.LayerNorm(channels)
         self.head = nn.Linear(channels, outputs)
+        self.qat = False
 
     def forward(self, x):
-        h = nn.functional.silu(self.proj(x)).transpose(1, 2)
+        pw = (
+            fake_quantize_group(
+                self.proj.weight,
+                export_perm=lambda t: t.t().contiguous(),
+                inverse_perm=lambda t: t.t(),
+            )
+            if self.qat
+            else self.proj.weight
+        )
+        h = nn.functional.silu(nn.functional.linear(x, pw, self.proj.bias)).transpose(1, 2)
         for block in self.blocks:
-            h = block(h)
-        return self.head(self.ln(h.transpose(1, 2)))
+            h = block(h, qat=self.qat)
+        hw = (
+            fake_quantize_group(
+                self.head.weight,
+                export_perm=lambda t: t.t().contiguous(),
+                inverse_perm=lambda t: t.t(),
+            )
+            if self.qat
+            else self.head.weight
+        )
+        return nn.functional.linear(self.ln(h.transpose(1, 2)), hw, self.head.bias)
 
 
 def quantize_group_matrix(arr: np.ndarray, group_size: int = WEIGHT_GROUP_SIZE):

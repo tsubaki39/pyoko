@@ -158,6 +158,87 @@ def pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(pearsonr(a, b).statistic)
 
 
+def compute_validation_metrics(
+    pred: np.ndarray,
+    y_validation: np.ndarray,
+    ctrl_val: np.ndarray,
+    lvl_val: np.ndarray,
+    dsp_pred: np.ndarray | None = None,
+    val_uts_count: int = 0,
+    train_uts_count: int = 0,
+) -> dict:
+    """Compute per-corpus validation metrics, guarding corpora without vowel targets."""
+    selected = y_validation >= 0
+    if selected.any():
+        actual = y_validation[selected]
+        predicted = pred[selected, :5].argmax(axis=1)
+        matrix = np.bincount(actual * 5 + predicted, minlength=25).reshape(5, 5)
+        tp_v = np.diag(matrix).astype(np.float64)
+        fp_v = matrix.sum(axis=0) - tp_v
+        fn_v = matrix.sum(axis=1) - tp_v
+        support_v = matrix.sum(axis=1) > 0
+        denom_v = 2.0 * tp_v + fp_v + fn_v
+        per_vowel_f1 = np.where(denom_v > 0.0, (2.0 * tp_v) / np.maximum(1.0, denom_v), 0.0)
+        macro_vowel_f1 = float(per_vowel_f1[support_v].mean()) if support_v.any() else None
+        accuracy = float((actual == predicted).mean())
+        dsp_acc = float((actual == dsp_pred).mean()) if dsp_pred is not None else None
+        majority_acc = float(np.bincount(actual).max() / len(actual))
+        confusion = matrix.tolist()
+    else:
+        macro_vowel_f1 = None
+        accuracy = None
+        dsp_acc = None
+        majority_acc = None
+        confusion = [[0] * 5 for _ in range(5)]
+
+    cl_prob = expit(pred[:, 5])
+    cl_true = ctrl_val[:, 0] > 0.8
+    cl_pred = (cl_prob > 0.5) & (lvl_val > 0.12)
+    tp = int((cl_true & cl_pred).sum())
+    fp = int((~cl_true & cl_pred).sum())
+    fn = int((cl_true & ~cl_pred).sum())
+    prec = tp / max(1, tp + fp)
+    rec = tp / max(1, tp + fn)
+    f1 = 2 * tp / max(1, 2 * tp + fp + fn)
+    best_f1, best_th = f1, 0.5
+    for cand_th in (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
+        c_pred = (cl_prob > cand_th) & (lvl_val > 0.12)
+        c_tp = int((cl_true & c_pred).sum())
+        c_fp = int((~cl_true & c_pred).sum())
+        c_fn = int((cl_true & ~c_pred).sum())
+        c_f1 = 2 * c_tp / max(1, 2 * c_tp + c_fp + c_fn)
+        if c_f1 > best_f1:
+            best_f1, best_th = c_f1, cand_th
+
+    vo_prob = expit(pred[:, 6])
+    vo_true = ctrl_val[:, 1] > 0.5
+    vo_pred = vo_prob > 0.5
+    vo_acc = float((vo_pred == vo_true).mean())
+    non_voice = ~vo_true
+    false_voice_rate = float(vo_pred[non_voice].mean()) if non_voice.any() else None
+    acc_prob = expit(pred[:, 7])
+    br_prob = expit(pred[:, 8])
+    return {
+        "training_utterances": int(train_uts_count),
+        "validation_utterances": int(val_uts_count),
+        "vowel_frames": int(selected.sum()),
+        "accuracy": accuracy,
+        "macro_vowel_f1": macro_vowel_f1,
+        "dsp_baseline_accuracy": dsp_acc,
+        "majority_class_accuracy": majority_acc,
+        "confusion_aiueo": confusion,
+        "closure_precision": float(prec),
+        "closure_recall": float(rec),
+        "closure_f1": float(f1),
+        "closure_best_threshold": float(best_th),
+        "closure_best_f1": float(best_f1),
+        "voice_accuracy": vo_acc,
+        "false_voice_rate": false_voice_rate,
+        "accent_corr": pearson(acc_prob, ctrl_val[:, 2]),
+        "breath_corr": pearson(br_prob, ctrl_val[:, 3]),
+    }
+
+
 def run_training(
     recipe: RecipeSpec,
     output: Path,
@@ -218,13 +299,13 @@ def run_training(
         pos_cl = sum(float(((u[2][:, 6] > 0.8) * u[2][:, 10]).sum()) for u in utterances)
         neg_cl = sum(float(((u[2][:, 6] <= 0.8) * u[2][:, 10]).sum()) for u in utterances)
         cl_pos_weight = torch.tensor(
-            [min(2.3, max(1.6, neg_cl / max(1.0, pos_cl) * 0.042))], device=device
+            [min(2.8, max(1.7, neg_cl / max(1.0, pos_cl) * 0.050))], device=device
         )
 
         pos_vo = sum(float((u[2][:, 7] > 0.5).sum()) for u in utterances)
         neg_vo = sum(float((u[2][:, 7] <= 0.5).sum()) for u in utterances)
         voice_pos_weight = torch.tensor(
-            [min(4.0, max(0.5, neg_vo / max(1.0, pos_vo)))], device=device
+            [min(4.0, max(0.90, neg_vo / max(1.0, pos_vo)))], device=device
         )
 
         effective_batch = batch_size or (96 if device.type != "cpu" else 32)
@@ -236,8 +317,8 @@ def run_training(
         max_seq = max(max_n + LOOKAHEAD for max_n, _, _ in batch_specs)
 
         network = CausalTcn().to(device)
-        lr = (0.0028 if effective_batch >= 96 else 0.0026) if device.type != "cpu" else 0.0020
-        optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=6e-4)
+        lr = (0.0025 if effective_batch >= 96 else 0.0022) if device.type != "cpu" else 0.0018
+        optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=1.2e-3)
         schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, eta_min=0.00008)
 
         dct_t = torch.from_numpy(dct_matrix().T).to(device)
@@ -246,6 +327,7 @@ def run_training(
         band_idx = torch.arange(BANDS, device=device).view(1, 1, BANDS)
         time_idx = torch.arange(max_seq, device=device).view(1, max_seq, 1)
         ema_start = max(0, epochs - 20)
+        qat_start = ema_start
         ema_model = None
         pinned = device.type in ("xpu", "cuda")
         bufs = [
@@ -264,6 +346,7 @@ def run_training(
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pack_pool:
             for epoch in range(epochs):
+                network.qat = epoch >= qat_start
                 network.train()
                 running = torch.zeros((), device=device)
                 total_frames = torch.zeros((), device=device)
@@ -430,54 +513,16 @@ def run_training(
             lvl_val = np.concatenate(lvl_list)
 
             selected = y_validation >= 0
-            actual = y_validation[selected]
-            predicted = pred[selected, :5].argmax(axis=1)
-            dsp_pred = rust.dsp_vowels(np.concatenate(raw_x_sel))
-            matrix = np.bincount(actual * 5 + predicted, minlength=25).reshape(5, 5)
-
-            cl_prob = expit(pred[:, 5])
-            cl_true = ctrl_val[:, 0] > 0.8
-            cl_pred = (cl_prob > 0.5) & (lvl_val > 0.12)
-            tp = int((cl_true & cl_pred).sum())
-            fp = int((~cl_true & cl_pred).sum())
-            fn = int((cl_true & ~cl_pred).sum())
-            prec = tp / max(1, tp + fp)
-            rec = tp / max(1, tp + fn)
-            f1 = 2 * tp / max(1, 2 * tp + fp + fn)
-            best_f1, best_th = f1, 0.5
-            for cand_th in (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
-                c_pred = (cl_prob > cand_th) & (lvl_val > 0.12)
-                c_tp = int((cl_true & c_pred).sum())
-                c_fp = int((~cl_true & c_pred).sum())
-                c_fn = int((cl_true & ~c_pred).sum())
-                c_f1 = 2 * c_tp / max(1, 2 * c_tp + c_fp + c_fn)
-                if c_f1 > best_f1:
-                    best_f1, best_th = c_f1, cand_th
-
-            vo_prob = expit(pred[:, 6])
-            vo_true = ctrl_val[:, 1] > 0.5
-            vo_acc = float(((vo_prob > 0.5) == vo_true).mean())
-            acc_prob = expit(pred[:, 7])
-            br_prob = expit(pred[:, 8])
-            metrics["validation"][name] = {
-                "training_utterances": int(train_meta[name]["utterances"])
-                if name in train_meta
-                else 0,
-                "validation_utterances": val_uts_count,
-                "vowel_frames": int(selected.sum()),
-                "accuracy": float((actual == predicted).mean()),
-                "dsp_baseline_accuracy": float((actual == dsp_pred).mean()),
-                "majority_class_accuracy": float(np.bincount(actual).max() / len(actual)),
-                "confusion_aiueo": matrix.tolist(),
-                "closure_precision": float(prec),
-                "closure_recall": float(rec),
-                "closure_f1": float(f1),
-                "closure_best_threshold": float(best_th),
-                "closure_best_f1": float(best_f1),
-                "voice_accuracy": vo_acc,
-                "accent_corr": pearson(acc_prob, ctrl_val[:, 2]),
-                "breath_corr": pearson(br_prob, ctrl_val[:, 3]),
-            }
+            dsp_pred = rust.dsp_vowels(np.concatenate(raw_x_sel)) if selected.any() else None
+            metrics["validation"][name] = compute_validation_metrics(
+                pred,
+                y_validation,
+                ctrl_val,
+                lvl_val,
+                dsp_pred=dsp_pred,
+                val_uts_count=val_uts_count,
+                train_uts_count=train_meta[name]["utterances"] if name in train_meta else 0,
+            )
 
     weights_path.write_bytes(payload)
     metrics["sha256"] = hashlib.sha256(payload).hexdigest()

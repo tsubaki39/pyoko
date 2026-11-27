@@ -7,7 +7,7 @@ from pathlib import Path
 RECIPES_DIR = Path(__file__).resolve().parents[1] / "recipes"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALID_TEACHERS = frozenset({"labeled", "mandarin", "japanese", "english"})
-VALID_READERS = frozenset({"parquet", "media_json"})
+VALID_READERS = frozenset({"parquet", "media_json", "aishell3", "noise_neg"})
 VALID_ROLES = frozenset({"train_eval", "heldout_eval"})
 VALID_ALIGN_MODES = frozenset({"distill", "eval_fallback"})
 VALID_SPLIT_KINDS = frozenset(
@@ -93,6 +93,8 @@ class CorpusSpec:
     val_count: int = 0
     weight: float = 1.0
     vowel_scales: dict[int, float] = field(default_factory=dict)
+    noise_prob: float | None = None
+    noise_snr: tuple[float, float] = (12.0, 26.0)
     enabled: bool = True
 
     def count_for(self, split: str) -> int:
@@ -108,6 +110,7 @@ class RecipeSpec:
     license_files: tuple[Path, ...]
     assets: dict[str, AssetSpec]
     corpora: tuple[CorpusSpec, ...]
+    noise_asset: str | None = None
 
     @property
     def active_corpora(self) -> tuple[CorpusSpec, ...]:
@@ -252,6 +255,16 @@ def _parse_corpus(name: str, data: dict, known_assets: set[str]) -> CorpusSpec:
     if split_rule.get("kind") not in VALID_SPLIT_KINDS:
         raise ValueError(f"Corpus {name!r} has invalid split_rule {split_rule!r}")
     vowel_scales = {int(k): float(v) for k, v in data.get("vowel_scales", {}).items()}
+    raw_noise_prob = data.get("noise_prob")
+    noise_prob = float(raw_noise_prob) if raw_noise_prob is not None else None
+    if noise_prob is not None and not (0.0 <= noise_prob <= 1.0):
+        raise ValueError(f"Corpus {name!r} has invalid noise_prob {noise_prob!r}; expected [0, 1]")
+    raw_snr = data.get("noise_snr", (12.0, 26.0))
+    if len(raw_snr) != 2:
+        raise ValueError(f"Corpus {name!r} noise_snr must have 2 values, got {raw_snr!r}")
+    noise_snr = (float(raw_snr[0]), float(raw_snr[1]))
+    if noise_snr[0] > noise_snr[1]:
+        raise ValueError(f"Corpus {name!r} has inverted noise_snr {noise_snr!r}")
     return CorpusSpec(
         name=name,
         asset=asset,
@@ -275,6 +288,8 @@ def _parse_corpus(name: str, data: dict, known_assets: set[str]) -> CorpusSpec:
         val_count=int(data.get("val_count", 0)),
         weight=float(data.get("weight", 1.0)),
         vowel_scales=vowel_scales,
+        noise_prob=noise_prob,
+        noise_snr=noise_snr,
         enabled=bool(data.get("enabled", True)),
     )
 
@@ -354,6 +369,10 @@ def load_recipe(
         if not lf.is_file():
             raise FileNotFoundError(f"Recipe license file does not exist: {lf}")
 
+    noise_asset = raw.get("noise_asset")
+    if noise_asset is not None and noise_asset not in known_assets:
+        raise ValueError(f"Recipe {raw['name']!r} references unknown noise_asset {noise_asset!r}")
+
     return RecipeSpec(
         name=raw["name"],
         default_output=_resolve_repo_path(raw["default_output"]),
@@ -362,4 +381,5 @@ def load_recipe(
         license_files=license_files,
         assets=assets,
         corpora=tuple(corpora_list),
+        noise_asset=noise_asset,
     )

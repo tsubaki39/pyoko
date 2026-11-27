@@ -138,6 +138,15 @@ fn interrupt_releases_the_jaw_and_render_preserves_discrete_transition() {
     assert_eq!(performance.frames().current.sprite.mouth, Mouth::Closed);
     performance.event(DialogueEvent::PartnerStopped);
     performance.event(DialogueEvent::Automatic);
+    let spike = AcousticFrame {
+        voice: 0.50,
+        ..Default::default()
+    };
+    assert_eq!(performance.step(spike).sprite.dialogue, Dialogue::Listening);
+    assert_eq!(performance.step(spike).sprite.dialogue, Dialogue::Listening);
+    let quiet = AcousticFrame::default();
+    assert_eq!(performance.step(quiet).sprite.dialogue, Dialogue::Listening);
+    assert_eq!(performance.step(sound).sprite.dialogue, Dialogue::Listening);
     assert_eq!(performance.step(sound).sprite.dialogue, Dialogue::Speaking);
 }
 

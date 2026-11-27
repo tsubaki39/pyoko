@@ -125,6 +125,7 @@ pub struct Performance {
     automatic: bool,
     partner: bool,
     partner_pulse: u8,
+    voice_streak: u8,
     quiet_ticks: u8,
     recovery_ticks: u8,
     expression_gain: f32,
@@ -159,6 +160,7 @@ impl Performance {
             automatic: true,
             partner: false,
             partner_pulse: 0,
+            voice_streak: 0,
             quiet_ticks: 0,
             recovery_ticks: 0,
             expression_gain,
@@ -202,6 +204,7 @@ impl Performance {
     fn set_dialogue(&mut self, dialogue: Dialogue) {
         self.automatic = false;
         self.dialogue = dialogue;
+        self.voice_streak = 0;
         self.recovery_ticks = 0;
         self.quiet_ticks = 0;
     }
@@ -220,13 +223,31 @@ impl Performance {
             self.dialogue = Dialogue::Listening;
         }
         if self.automatic && self.dialogue != Dialogue::Recovering {
-            if !self.partner && voice > 0.23 {
-                self.dialogue = Dialogue::Speaking;
-                self.quiet_ticks = 0;
-            } else {
+            if self.partner {
+                self.voice_streak = 0;
                 self.quiet_ticks = self.quiet_ticks.saturating_add(1);
                 if self.quiet_ticks >= 18 {
                     self.dialogue = Dialogue::Listening;
+                }
+            } else if self.dialogue == Dialogue::Speaking {
+                if voice > 0.22 {
+                    self.quiet_ticks = 0;
+                } else {
+                    self.quiet_ticks = self.quiet_ticks.saturating_add(1);
+                    if self.quiet_ticks >= 18 {
+                        self.dialogue = Dialogue::Listening;
+                        self.voice_streak = 0;
+                    }
+                }
+            } else {
+                self.voice_streak = if voice > 0.42 {
+                    self.voice_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                if self.voice_streak >= 4 || (voice > 0.78 && self.voice_streak >= 2) {
+                    self.dialogue = Dialogue::Speaking;
+                    self.quiet_ticks = 0;
                 }
             }
         }
