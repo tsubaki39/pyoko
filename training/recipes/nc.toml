@@ -1,9 +1,0 @@
-# Non-commercial (NC) training track inheriting shared open corpora and isolating output & license metadata.
-# Add entries under [assets.<id>] and [corpora.<id>] below before launching `just fetch --recipe nc` / `just train --recipe nc`.
-
-name = "nc"
-extends = "acoustic"
-default_output = "training/runs/acoustic-nc"
-weights_filename = "acoustic-nc.pyk"
-model_card = "training/recipes/nc-README.md"
-license_files = []

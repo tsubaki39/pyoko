@@ -35,7 +35,7 @@ from pyoko.trainer import compute_validation_metrics
 
 
 class TrainingModularTests(unittest.TestCase):
-    def test_acoustic_and_nc_recipes_are_valid_and_isolated(self):
+    def test_acoustic_recipe_is_valid_and_supports_overrides(self):
         base = load_recipe("acoustic")
         self.assertEqual(base.name, "acoustic")
         self.assertEqual(base.model_card.name, "README.md")
@@ -58,13 +58,8 @@ class TrainingModularTests(unittest.TestCase):
             ("acoustic.pyk", "metrics.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE"),
         )
 
-        nc = load_recipe("nc", count_overrides=["thchs30=12", "aituber_ja.val=34"])
-        self.assertEqual(nc.name, "nc")
-        self.assertEqual(nc.default_output.name, "acoustic-nc")
-        self.assertEqual(nc.model_card.name, "nc-README.md")
-        self.assertEqual(nc.license_files, ())
-        self.assertEqual(nc.publish_filenames(), ("acoustic-nc.pyk", "metrics.json", "README.md"))
-        by_name = {c.name: c for c in nc.corpora}
+        overridden = load_recipe("acoustic", count_overrides=["thchs30=12", "aituber_ja.val=34"])
+        by_name = {c.name: c for c in overridden.corpora}
         self.assertEqual(by_name["thchs30"].train_count, 12)
         self.assertEqual(by_name["aituber_ja"].val_count, 34)
 
@@ -77,20 +72,18 @@ class TrainingModularTests(unittest.TestCase):
     def test_publish_resolution_prefers_metrics_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            nc = load_recipe("nc")
+            acoustic = load_recipe("acoustic")
             self.assertEqual(
-                resolve_publish_files(out, recipe=nc),
-                ("acoustic-nc.pyk", "metrics.json", "README.md"),
+                resolve_publish_files(out, recipe=acoustic),
+                ("acoustic.pyk", "metrics.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE"),
             )
             (out / "metrics.json").write_text(
-                json.dumps(
-                    {"publish_files": ["acoustic.pyk", "metrics.json", "README.md", "NC.txt"]}
-                ),
+                json.dumps({"publish_files": ["acoustic.pyk", "metrics.json", "README.md"]}),
                 encoding="utf-8",
             )
             self.assertEqual(
                 resolve_publish_files(out),
-                ("acoustic.pyk", "metrics.json", "README.md", "NC.txt"),
+                ("acoustic.pyk", "metrics.json", "README.md"),
             )
 
     def test_row_filters_and_split_rules(self):
