@@ -3,6 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/pyoko.svg)](https://crates.io/crates/pyoko)
 [![Docs.rs](https://docs.rs/pyoko/badge.svg)](https://docs.rs/pyoko)
 [![npm](https://img.shields.io/npm/v/pyoko.svg)](https://www.npmjs.com/package/pyoko)
+[![Hugging Face](https://img.shields.io/badge/huggingface-pyoko--acoustic-orange.svg)](https://huggingface.co/tsubaki39/pyoko-acoustic)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 Pure-Rust, CPU-only lip-sync and character performance engine for Mandarin, Japanese, and English.
