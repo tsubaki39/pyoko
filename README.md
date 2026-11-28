@@ -3,7 +3,7 @@
 [![CI](https://github.com/tsubaki39/pyoko/actions/workflows/ci.yml/badge.svg)](https://github.com/tsubaki39/pyoko/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/pyoko.svg)](https://crates.io/crates/pyoko)
 [![Docs.rs](https://docs.rs/pyoko/badge.svg)](https://docs.rs/pyoko)
-[![npm](https://img.shields.io/npm/v/pyoko.svg)](https://www.npmjs.com/package/pyoko)
+[![npm](https://img.shields.io/npm/v/pyoko-web.svg)](https://www.npmjs.com/package/pyoko-web)
 [![Hugging Face](https://img.shields.io/badge/huggingface-pyoko--acoustic-orange.svg)](https://huggingface.co/tsubaki39/pyoko-acoustic)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -51,11 +51,11 @@ Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Mic
 ### Web / WASM
 
 ```sh
-npm install pyoko
+npm install pyoko-web
 ```
 
 ```js
-import { createPyoko } from "pyoko";
+import { createPyoko } from "pyoko-web";
 
 const pyoko = await createPyoko(audioCtx, { profile: "live2d" });
 pyoko.connect(source, audioCtx.destination);

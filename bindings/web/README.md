@@ -1,6 +1,6 @@
-# pyoko
+# pyoko-web
 
-[![npm](https://img.shields.io/npm/v/pyoko.svg)](https://www.npmjs.com/package/pyoko)
+[![npm](https://img.shields.io/npm/v/pyoko-web.svg)](https://www.npmjs.com/package/pyoko-web)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 WebAssembly AudioWorklet and CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English.
@@ -8,13 +8,13 @@ WebAssembly AudioWorklet and CPU-only PCM-driven lip-sync and character performa
 ## Installation
 
 ```sh
-npm install pyoko
+npm install pyoko-web
 ```
 
 ## Quick Start
 
 ```js
-import { createPyoko } from "pyoko";
+import { createPyoko } from "pyoko-web";
 
 const pyoko = await createPyoko(audioCtx, { profile: "live2d" });
 pyoko.connect(source, audioCtx.destination);

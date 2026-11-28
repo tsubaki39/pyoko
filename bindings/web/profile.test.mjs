@@ -20,7 +20,7 @@ import {
   Persona,
   PyokoEngine,
   Tracks,
-} from "pyoko";
+} from "pyoko-web";
 
 const WASM_PATH = new URL(
   "../wasm/target/wasm32-unknown-unknown/release/pyoko.wasm",
@@ -144,9 +144,9 @@ Deno.test("worklet and protocol modules isolate zero DOM/window globals", async 
   assertNotMatch(protocolSrc, /window|document|AudioWorkletNode|fetch/);
 });
 
-Deno.test("package exports resolve pyoko/pyoko.wasm and zero-arg loadPyokoWasm compiles it", async () => {
+Deno.test("package exports resolve pyoko-web/pyoko.wasm and zero-arg loadPyokoWasm compiles it", async () => {
   const expectedHref = new URL("./pyoko.wasm", import.meta.url).href;
-  assertStrictEquals(import.meta.resolve("pyoko/pyoko.wasm"), expectedHref);
+  assertStrictEquals(import.meta.resolve("pyoko-web/pyoko.wasm"), expectedHref);
 
   const module = await loadPyokoWasm();
   assert(module instanceof WebAssembly.Module);
@@ -347,7 +347,7 @@ Deno.test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work clea
 });
 
 Deno.test("PyokoProcessor defaults passthrough to true and respects explicit false", () => {
-  return withWorkletProcessor("pyoko/worklet", 16_000, ({ Processor, processorOptions }) => {
+  return withWorkletProcessor("pyoko-web/worklet", 16_000, ({ Processor, processorOptions }) => {
     const input = new Float32Array(128).fill(0.25);
     const outDefault = new Float32Array(128);
     const procDefault = new Processor({ processorOptions });
