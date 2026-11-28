@@ -250,6 +250,7 @@ class TrainingModularTests(unittest.TestCase):
         self.assertEqual(speech_metrics["accuracy"], 1.0)
         self.assertEqual(speech_metrics["macro_vowel_f1"], 1.0)
         self.assertAlmostEqual(speech_metrics["false_voice_rate"], 0.5)
+        self.assertAlmostEqual(speech_metrics["voiced_vowel_recall"], 0.25)
 
         empty_y = np.full(6, -1, dtype=np.int64)
         empty_ctrl = np.zeros((6, 4), dtype=np.float32)
@@ -258,6 +259,7 @@ class TrainingModularTests(unittest.TestCase):
         self.assertIsNone(noise_metrics["accuracy"])
         self.assertIsNone(noise_metrics["macro_vowel_f1"])
         self.assertIsNone(noise_metrics["dsp_baseline_accuracy"])
+        self.assertIsNone(noise_metrics["voiced_vowel_recall"])
         self.assertAlmostEqual(noise_metrics["false_voice_rate"], 2.0 / 6.0)
 
     def test_noise_schedule_config_and_validation(self):
@@ -266,8 +268,12 @@ class TrainingModularTests(unittest.TestCase):
         self.assertEqual(corpora["thchs30"].noise_snr, (12.0, 26.0))
         self.assertEqual(corpora["cv17_zh"].noise_prob, 0.12)
         self.assertEqual(corpora["cv1_en"].noise_snr, (16.0, 28.0))
+        self.assertEqual(corpora["thchs30"].train_count, 3800)
+        self.assertEqual(corpora["aishell3_zh"].train_count, 9500)
+        self.assertEqual(corpora["cv17_zh"].train_count, 12000)
         self.assertEqual(corpora["librispeech_en"].train_count, 5500)
-        self.assertEqual(corpora["cv1_en"].train_count, 5000)
+        self.assertEqual(corpora["cv1_en"].train_count, 12000)
+        self.assertEqual(corpora["vctk_en"].train_count, 11000)
         self.assertAlmostEqual(corpora["librispeech_en"].vowel_scales[3], 0.94)
 
         with self.assertRaises(ValueError):

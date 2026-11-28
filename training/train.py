@@ -42,7 +42,7 @@ def main() -> None:
         metavar="CORPUS[.val]=N",
         help="override sample count for a corpus (repeatable, e.g. --count thchs30=200)",
     )
-    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--epochs", type=int, default=75)
     parser.add_argument(
         "--batch-size",
         type=int,

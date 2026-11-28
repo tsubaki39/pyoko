@@ -36,7 +36,7 @@ and 6 dynamic scalars (`level`, `zcr`, `periodicity` up to `800 Hz`, `delta_leve
 `closure` (calibrated via Weighted BCE), `voice` (whisper/breathy speech aware),
 `accent`, and `breath`.
 
-The PyTorch recipe trains for 60 epochs with trailing-20-epoch Model EMA and
+The PyTorch recipe trains for 75 epochs with trailing-20-epoch Model EMA and
 symmetric group-32 `int8` STE-QAT on trilingual speech corpora with teacher soft
 distillation, trilingual CTC span purification (including narrowed right bounds on
 English closing diphthongs), balanced Weighted BCE on `closure` and `voice`,
@@ -47,7 +47,7 @@ feature noise augmentation:
 
 - **Mandarin**: [THCHS-30 Segment](https://huggingface.co/datasets/changelinglab/thchs30-segment)
   (2 training shards, `Apache-2.0`), human-annotated toneful Pinyin speech from
-  50 training / 5 unseen test speakers in
+  100 training / 5 unseen test speakers in
   [AISHELL-3](https://huggingface.co/datasets/AISHELL/AISHELL-3) (`Apache-2.0`),
   expressive 7-emotion voice acting from
   [ATH-MaaS/CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) (`Apache-2.0`,
@@ -83,7 +83,8 @@ feature noise augmentation:
 - **Cross-domain benchmarks**: `validation` splits (`cmn_hans_cn`, `ja_jp`, `en_us`)
   from [Google FLEURS](https://huggingface.co/datasets/google/fleurs) (`CC-BY-4.0`)
   are preserved strictly as zero-training held-out evaluation sets in `metrics.json`,
-  alongside per-corpus `macro_vowel_f1` and `false_voice_rate`.
+  alongside per-corpus `macro_vowel_f1`, `false_voice_rate`, and
+  `voiced_vowel_recall`.
 
 The model is offered under MIT OR Apache-2.0. Audio data and alignment teachers
 are distributed by their respective authors.

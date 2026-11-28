@@ -38,56 +38,7 @@ include = [
   "spk-info.txt",
   "train/content.txt",
   "test/content.txt",
-  "train/wav/SSB0005/*.wav",
-  "train/wav/SSB0009/*.wav",
-  "train/wav/SSB0011/*.wav",
-  "train/wav/SSB0012/*.wav",
-  "train/wav/SSB0016/*.wav",
-  "train/wav/SSB0018/*.wav",
-  "train/wav/SSB0033/*.wav",
-  "train/wav/SSB0038/*.wav",
-  "train/wav/SSB0043/*.wav",
-  "train/wav/SSB0057/*.wav",
-  "train/wav/SSB0073/*.wav",
-  "train/wav/SSB0080/*.wav",
-  "train/wav/SSB0112/*.wav",
-  "train/wav/SSB0122/*.wav",
-  "train/wav/SSB0133/*.wav",
-  "train/wav/SSB0139/*.wav",
-  "train/wav/SSB0145/*.wav",
-  "train/wav/SSB0149/*.wav",
-  "train/wav/SSB0193/*.wav",
-  "train/wav/SSB0197/*.wav",
-  "train/wav/SSB0200/*.wav",
-  "train/wav/SSB0241/*.wav",
-  "train/wav/SSB0246/*.wav",
-  "train/wav/SSB0261/*.wav",
-  "train/wav/SSB0267/*.wav",
-  "train/wav/SSB0273/*.wav",
-  "train/wav/SSB0287/*.wav",
-  "train/wav/SSB0288/*.wav",
-  "train/wav/SSB0299/*.wav",
-  "train/wav/SSB0307/*.wav",
-  "train/wav/SSB0309/*.wav",
-  "train/wav/SSB0315/*.wav",
-  "train/wav/SSB0316/*.wav",
-  "train/wav/SSB0323/*.wav",
-  "train/wav/SSB0338/*.wav",
-  "train/wav/SSB0375/*.wav",
-  "train/wav/SSB0394/*.wav",
-  "train/wav/SSB0407/*.wav",
-  "train/wav/SSB0434/*.wav",
-  "train/wav/SSB0535/*.wav",
-  "train/wav/SSB0544/*.wav",
-  "train/wav/SSB0590/*.wav",
-  "train/wav/SSB0603/*.wav",
-  "train/wav/SSB0609/*.wav",
-  "train/wav/SSB0623/*.wav",
-  "train/wav/SSB0629/*.wav",
-  "train/wav/SSB0631/*.wav",
-  "train/wav/SSB0710/*.wav",
-  "train/wav/SSB0784/*.wav",
-  "train/wav/SSB0817/*.wav",
+  "train/wav/**/*.wav",
   "test/wav/SSB0693/*.wav",
   "test/wav/SSB0702/*.wav",
   "test/wav/SSB0711/*.wav",
@@ -206,9 +157,9 @@ val_files = ["thchs30/data/val-00000-of-00001.parquet"]
 columns = ["audio", "phones", "phone_starts", "phone_ends"]
 teacher = "labeled"
 split_rule = { kind = "by_path" }
-train_count = 3200
+train_count = 3800
 val_count = 160
-weight = 0.95
+weight = 0.92
 vowel_scales = { "3" = 0.80, "4" = 1.25 }
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]
@@ -220,9 +171,9 @@ reader = "aishell3"
 root_dir = "aishell3"
 teacher = "mandarin"
 split_rule = { kind = "by_path" }
-train_count = 4500
+train_count = 9500
 val_count = 450
-weight = 1.15
+weight = 1.00
 vowel_scales = { "3" = 0.80, "4" = 1.25 }
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]
@@ -237,9 +188,9 @@ text_col = "text"
 teacher = "mandarin"
 split_rule = { kind = "field_in", field = "speaker", values = ["female005", "male004"] }
 filters = [{ kind = "truthy", field = "text" }]
-train_count = 2800
+train_count = 3100
 val_count = 450
-weight = 1.25
+weight = 1.15
 vowel_scales = { "3" = 0.80, "4" = 1.25 }
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]
@@ -258,9 +209,9 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 5000
+train_count = 12000
 val_count = 450
-weight = 0.55
+weight = 0.45
 vowel_scales = { "3" = 0.80, "4" = 1.25 }
 noise_prob = 0.12
 noise_snr = [16.0, 28.0]
@@ -275,9 +226,9 @@ text_col = "transcription"
 teacher = "japanese"
 split_rule = { kind = "random_row_reserve", reserve_val = 600, seed_offset = 30 }
 filters = [{ kind = "truthy", field = "transcription" }]
-train_count = 2400
+train_count = 3600
 val_count = 0
-weight = 0.85
+weight = 0.80
 noise_prob = 0.12
 noise_snr = [16.0, 28.0]
 
@@ -294,9 +245,9 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 7000
+train_count = 16000
 val_count = 450
-weight = 0.75
+weight = 0.62
 noise_prob = 0.12
 noise_snr = [16.0, 28.0]
 
@@ -313,9 +264,9 @@ filters = [
   { kind = "not_equal", field = "utterance_category", value = "reference" },
   { kind = "truthy", field = "utterance_text" },
 ]
-train_count = 6500
+train_count = 9500
 val_count = 800
-weight = 1.05
+weight = 0.88
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]
 
@@ -338,7 +289,7 @@ split_rule = { kind = "by_path" }
 filters = [{ kind = "truthy", field = "text" }]
 train_count = 5500
 val_count = 450
-weight = 0.88
+weight = 0.90
 vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]
@@ -356,9 +307,9 @@ filters = [
   { kind = "truthy", field = "sentence" },
   { kind = "max_int", field = "down_votes", max = 1 },
 ]
-train_count = 5000
+train_count = 12000
 val_count = 500
-weight = 0.92
+weight = 1.00
 vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
 noise_prob = 0.12
 noise_snr = [16.0, 28.0]
@@ -373,9 +324,9 @@ text_col = "text"
 teacher = "english"
 split_rule = { kind = "crc32_mod", field = "speaker_id", mod = 10, remainder = 0 }
 filters = [{ kind = "truthy", field = "text" }]
-train_count = 5000
+train_count = 11000
 val_count = 450
-weight = 1.00
+weight = 1.10
 vowel_scales = { "2" = 1.25, "3" = 0.94, "4" = 1.15 }
 noise_prob = 0.25
 noise_snr = [12.0, 26.0]

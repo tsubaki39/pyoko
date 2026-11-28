@@ -216,6 +216,8 @@ def compute_validation_metrics(
     vo_acc = float((vo_pred == vo_true).mean())
     non_voice = ~vo_true
     false_voice_rate = float(vo_pred[non_voice].mean()) if non_voice.any() else None
+    voiced_vowels = selected & vo_true
+    voiced_vowel_recall = float(vo_pred[voiced_vowels].mean()) if voiced_vowels.any() else None
     acc_prob = expit(pred[:, 7])
     br_prob = expit(pred[:, 8])
     return {
@@ -234,6 +236,7 @@ def compute_validation_metrics(
         "closure_best_f1": float(best_f1),
         "voice_accuracy": vo_acc,
         "false_voice_rate": false_voice_rate,
+        "voiced_vowel_recall": voiced_vowel_recall,
         "accent_corr": pearson(acc_prob, ctrl_val[:, 2]),
         "breath_corr": pearson(br_prob, ctrl_val[:, 3]),
     }
