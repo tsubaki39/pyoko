@@ -1,4 +1,4 @@
-//! Real-time PCM to character performance for Mandarin, Japanese, and English with CPU-only Rust inference.
+//! Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English.
 
 mod dynamics;
 pub mod frontend;
