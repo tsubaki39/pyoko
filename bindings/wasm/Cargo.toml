@@ -5,7 +5,10 @@ name = "pyoko-wasm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Standalone WebAssembly AudioWorklet and PCM analysis runtime for pyoko"
+publish = false
+repository = "https://github.com/tsubaki39/pyoko"
+rust-version = "1.88"
+description = "Standalone WebAssembly AudioWorklet and PCM runtime for pyoko — CPU-only lip-sync and character performance for Mandarin, Japanese, and English"
 
 [features]
 default = ["bundled-weights"]

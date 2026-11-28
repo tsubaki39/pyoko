@@ -147,10 +147,7 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
             }
             #[cfg(not(feature = "bundled-weights"))]
             {
-                return Err(pyoko::offline::CompileError(
-                    "bundled weights are disabled; pass --weights or --dsp",
-                )
-                .into());
+                return Err("bundled weights are disabled; pass --weights or --dsp".into());
             }
         }
     };

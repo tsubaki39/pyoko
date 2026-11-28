@@ -1,7 +1,26 @@
 {
   "name": "pyoko",
   "version": "0.1.0",
-  "private": true,
+  "description": "WebAssembly AudioWorklet and CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English",
+  "keywords": [
+    "lip-sync",
+    "viseme",
+    "live2d",
+    "vrm",
+    "audio",
+    "audioworklet",
+    "wasm",
+    "webassembly"
+  ],
+  "homepage": "https://github.com/tsubaki39/pyoko#readme",
+  "bugs": {
+    "url": "https://github.com/tsubaki39/pyoko/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsubaki39/pyoko.git",
+    "directory": "bindings/web"
+  },
   "license": "MIT OR Apache-2.0",
   "sideEffects": false,
   "type": "module",
@@ -13,5 +32,19 @@
     "./worklet": "./pyoko-worklet.mjs",
     "./pyoko.wasm": "./pyoko.wasm"
   },
-  "types": "./pyoko.d.ts"
+  "types": "./pyoko.d.ts",
+  "files": [
+    "pyoko.mjs",
+    "pyoko-worklet.mjs",
+    "protocol.mjs",
+    "retargeter.mjs",
+    "pyoko.d.ts",
+    "pyoko.wasm",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

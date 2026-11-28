@@ -1,12 +1,19 @@
 [package]
 name = "bevy_pyoko"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
-description = "Bevy plugin for pyoko (Mandarin, Japanese, and English PCM-driven lip-sync and character performance)"
+version.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/bevy_pyoko"
+edition.workspace = true
+include = ["/Cargo.toml", "/README.md", "/LICENSE-*", "/src/**"]
+keywords.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+rust-version.workspace = true
+description = "Bevy plugin for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
 
 [dependencies]
 bevy_app = { version = "0.20", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
-pyoko = { path = "../.." }
+pyoko = { workspace = true }
 rtrb = "0.4"

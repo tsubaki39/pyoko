@@ -1,12 +1,13 @@
 # pyoko
 
+[![CI](https://github.com/tsubaki39/pyoko/actions/workflows/ci.yml/badge.svg)](https://github.com/tsubaki39/pyoko/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/pyoko.svg)](https://crates.io/crates/pyoko)
 [![Docs.rs](https://docs.rs/pyoko/badge.svg)](https://docs.rs/pyoko)
 [![npm](https://img.shields.io/npm/v/pyoko.svg)](https://www.npmjs.com/package/pyoko)
 [![Hugging Face](https://img.shields.io/badge/huggingface-pyoko--acoustic-orange.svg)](https://huggingface.co/tsubaki39/pyoko-acoustic)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-Pure-Rust, CPU-only lip-sync and character performance engine for Mandarin, Japanese, and English.
+Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English.
 
 Pyoko converts mono audio into real-time facial parameters, head motion, and discrete mouth, blink, and dialogue states with no ML runtime dependencies. It ships with a bundled ~1.17 MiB neural model (`Micro`) and a zero-weight `Dsp` baseline, plus built-in Live2D and VRM retargeting.
 

@@ -1,9 +1,12 @@
 [package]
 name = "pyoko-c"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
-description = "C ABI for pyoko (Mandarin, Japanese, and English PCM-driven lip-sync and character performance)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+description = "C ABI for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
 
 [features]
 default = ["bundled-weights"]
@@ -13,4 +16,4 @@ bundled-weights = ["pyoko/bundled-weights"]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-pyoko = { path = "../..", default-features = false, features = ["profiles"] }
+pyoko = { workspace = true, default-features = false, features = ["profiles"] }

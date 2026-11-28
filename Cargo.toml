@@ -4,10 +4,24 @@ exclude = ["bindings/wasm"]
 default-members = ["."]
 resolver = "3"
 
+[workspace.package]
+version = "0.1.0"
+categories = ["multimedia::audio", "game-development"]
+edition = "2024"
+keywords = ["lip-sync", "viseme", "live2d", "vrm", "audio"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tsubaki39/pyoko"
+rust-version = "1.88"
+
+[workspace.dependencies]
+pyoko = { version = "0.1.0", path = "." }
+
 [package]
 name = "pyoko"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+categories = ["multimedia::audio", "game-development", "wasm"]
+documentation = "https://docs.rs/pyoko"
+edition.workspace = true
 include = [
   "/Cargo.toml",
   "/README.md",
@@ -17,9 +31,12 @@ include = [
   "/examples/**",
   "/tests/**",
 ]
-license = "MIT OR Apache-2.0"
-rust-version = "1.88"
-description = "Pure-Rust causal PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English"
+keywords.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English"
 
 [features]
 default = ["bundled-weights"]
