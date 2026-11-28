@@ -18,73 +18,51 @@ datasets:
 tags: [rust, viseme, audio, vrm, live2d]
 ---
 
-# Pyoko acoustic frontend (`PYKO`)
+# Pyoko Acoustic Frontend (PYKO v1)
 
-A 70-D spectral/cepstral+velocity causal dilated SwiGLU-TCN with final LayerNorm
-(`PYKO` v1: `70 → 192`, 5 dilated causal SwiGLU residual blocks `[d = 1, 2, 4, 8, 16]`,
-`kernel = 3`, `630 ms` receptive field, `9` logits, 3-tick / `30 ms` lookahead) for
-the Pyoko Rust engine. Its little-endian `acoustic.pyk` (`PYKO` v1) file embeds ~1.12M
-(`1,123,593`) weights stored with symmetric group-32 `int8` quantization (`f16` scales,
-`1,201,470` bytes / `1,173.3 KB`) with zero runtime ML framework, zero per-tick heap
-allocations, and native WebAssembly (`pyoko.wasm`) support.
+`acoustic.pyk` is a ~1.17 MiB causal dilated SwiGLU-TCN for real-time lip-sync in Mandarin, Japanese, and English. It runs on CPU via the Pyoko Rust and WebAssembly runtimes with 30 ms lookahead and no ML framework dependencies.
 
-The shared `PcmAnalyzer` computes 32-band speech-gated EMA-CMVN Log-Mel shapes
-(`60–7600 Hz`, 1024-pt zero-padded FFT), 16 orthonormal DCT-II vocal-tract cepstral
-coefficients (`c1..c16`), 16 causal cepstral velocity deltas (`0.5 * (c[t] - c[t-2])`),
-and 6 dynamic scalars (`level`, `zcr`, `periodicity` up to `800 Hz`, `delta_level`,
-`high_ratio`, `drop`). The 9 outputs emit 5 vowel logits (A/I/U/E/O) plus learned
-`closure` (calibrated via Weighted BCE), `voice` (whisper/breathy speech aware),
-`accent`, and `breath`.
+| Property     | Value                                                            |
+| ------------ | ---------------------------------------------------------------- |
+| Architecture | 5-block causal SwiGLU-TCN (192 channels, 630 ms receptive field) |
+| Outputs      | 5 vowels (A, I, U, E, O), closure, voice, accent, breath         |
+| Format       | PYKO v1, group-32 int8 quantized (1.17 MiB)                      |
+| License      | MIT OR Apache-2.0                                                |
 
-The PyTorch recipe trains for 75 epochs with trailing-20-epoch Model EMA and
-symmetric group-32 `int8` STE-QAT on trilingual speech corpora with teacher soft
-distillation, trilingual CTC span purification (including narrowed right bounds on
-English closing diphthongs), balanced Weighted BCE on `closure` and `voice`,
-zero-phase training-only telephony/HPF audio augmentation, clean-feature-supervised
-tiered waveform noise mixing (`bilguun/musan-noise`), and online VTLP (`±5.5%`
-Mel warp) + soft SpecAugment attenuation + low-band mic rolloff / spectral tilt /
-feature noise augmentation:
+## Usage
 
-- **Mandarin**: [THCHS-30 Segment](https://huggingface.co/datasets/changelinglab/thchs30-segment)
-  (2 training shards, `Apache-2.0`), human-annotated toneful Pinyin speech from
-  100 training / 5 unseen test speakers in
-  [AISHELL-3](https://huggingface.co/datasets/AISHELL/AISHELL-3) (`Apache-2.0`),
-  expressive 7-emotion voice acting from
-  [ATH-MaaS/CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) (`Apache-2.0`,
-  speaker-disjoint holdout), and 15 shards of multi-speaker Mandarin from
-  [CV 17.0 zh-CN](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped)
-  (`CC0-1.0`, speaker-disjoint validation), aligned and distilled with
-  [facebook/wav2vec2-lv-60-espeak-cv-ft](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft)
-  (`Apache-2.0`) + `cn2an` + `pypinyin-g2pW`.
-- **Japanese**: [Common Voice 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0)
-  (`CC0-1.0`, training-only with 600 reserved rows), 24 shards of speaker-disjoint
-  [Common Voice 17.0 JA](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-ja-client_id-grouped)
-  (`CC0-1.0`), plus 15 shards of
-  [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA)
-  (`CC-BY-4.0`, persona-disjoint holdout) aligned and distilled with
-  [japanese-hubert-base-phoneme-ctc-v2](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2)
-  (`Apache-2.0`) + `pyopenjtalk-plus`.
-- **English**: [LibriSpeech ASR](https://huggingface.co/datasets/openslr/librispeech_asr)
-  (`CC-BY-4.0`, `train.clean.100` + `train.other.500`, `validation.clean/other` holdout),
-  32 shards of speaker-disjoint [Common Voice 1.0 EN](https://huggingface.co/datasets/masuidrive/cv-corpus-1.0-en-client_id-grouped)
-  (`CC0-1.0`), 109 multi-accent speakers from
-  [VCTK 16kHz](https://huggingface.co/datasets/saeedzou/vctk-16khz) (`CC-BY-4.0`,
-  speaker-disjoint validation), and stylized character voice acting from
-  [LAION Character Voices](https://huggingface.co/datasets/laion/character-voices)
-  (`CC-BY-4.0`, archetype-disjoint holdout), aligned and distilled with
-  [Peacockery/hubert-base-phoneme-en](https://huggingface.co/Peacockery/hubert-base-phoneme-en)
-  (`Apache-2.0`) + [cmudict-espeak-ipa](https://huggingface.co/datasets/acojaco/cmudict-espeak-ipa)
-  (`BSD-2-Clause`, `AH1/AH2 -> a`, `AH0 -> e`).
-- **Noise augmentation & negatives**: [musan-noise](https://huggingface.co/datasets/bilguun/musan-noise)
-  (`free-sound` Public Domain and `sound-bible` Public Domain / `CC-BY-3.0`)
-  supplies `1,500` hard-negative-enriched training segments and `150` uniform
-  held-out non-speech segments (`musan_noise_neg`) plus training-only tiered SNR
-  waveform mixing (`12–28 dB`), with held-out paths excluded by `crc32` path split.
-- **Cross-domain benchmarks**: `validation` splits (`cmn_hans_cn`, `ja_jp`, `en_us`)
-  from [Google FLEURS](https://huggingface.co/datasets/google/fleurs) (`CC-BY-4.0`)
-  are preserved strictly as zero-training held-out evaluation sets in `metrics.json`,
-  alongside per-corpus `macro_vowel_f1`, `false_voice_rate`, and
-  `voiced_vowel_recall`.
+Bundled automatically in default Rust and WASM builds, or loaded from bytes at runtime:
 
-The model is offered under MIT OR Apache-2.0. Audio data and alignment teachers
-are distributed by their respective authors.
+```rust
+let micro = pyoko::Micro::from_bytes(include_bytes!("acoustic.pyk"))?;
+let engine = pyoko::Engine::with_frontend(48_000, micro, pyoko::Persona::Balanced)?;
+```
+
+Also supported via the offline CLI (`--weights`), C ABI (`pyoko_create_with_weights`), and Web SDK (`{ weights }`).
+
+## Evaluation
+
+Evaluated on speaker/persona-disjoint validation splits and zero-training `google/fleurs` holdouts against weak CTC-teacher and phone-span targets (`Dsp` is the zero-weight baseline):
+
+| Benchmark Track                                         | Vowel Acc (Micro / Dsp) | Macro F1   | Voice Acc        |
+| ------------------------------------------------------- | ----------------------- | ---------- | ---------------- |
+| Mandarin (thchs30, aishell3_zh, csemotions_zh, cv17_zh) | 80.2–91.9% / 46.4–54.1% | 78.2–91.1% | 95.0–96.9%       |
+| Japanese (cv17_ja, aituber_ja)                          | 86.3–89.5% / 40.2–51.7% | 84.9–88.7% | 97.6–97.9%       |
+| English (librispeech, cv1, vctk, character)             | 69.8–82.8% / 43.5–48.8% | 68.1–81.8% | 95.2–96.4%       |
+| FLEURS Zero-Shot (zh, ja, en)                           | 67.2–80.9% / 45.1–54.8% | 64.8–79.4% | 78.2–96.4%       |
+| Noise Negatives (musan_noise_neg)                       | —                       | —          | 95.7% (4.3% FVR) |
+
+Full per-corpus results, confusion matrices, and pinned dataset revisions are in [metrics.json](metrics.json).
+
+## Training Data
+
+Trained with CTC forced alignment, teacher distillation, and `musan-noise` mixing, using `pyoko-c` for Rust feature parity:
+
+- Mandarin: [thchs30-segment](https://huggingface.co/datasets/changelinglab/thchs30-segment), [AISHELL-3](https://huggingface.co/datasets/AISHELL/AISHELL-3), [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) (Apache-2.0), [CV 17.0 zh-CN](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-zh-CN-client_id-grouped) (CC0-1.0), aligned with [wav2vec2-lv-60-espeak-cv-ft](https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft) and [g2pW](https://huggingface.co/YC-Chen/g2pW)
+- Japanese: [CV 8.0 JA](https://huggingface.co/datasets/japanese-asr/ja_asr.common_voice_8_0), [CV 17.0 JA](https://huggingface.co/datasets/masuidrive/cv-corpus-17.0-ja-client_id-grouped) (CC0-1.0), [AItuber-Persona-Voices-JA](https://huggingface.co/datasets/kizuna-intelligence/AItuber-Persona-Voices-JA) (CC-BY-4.0), aligned with [japanese-hubert-base-phoneme-ctc-v2](https://huggingface.co/prj-beatrice/japanese-hubert-base-phoneme-ctc-v2) and `pyopenjtalk-plus`
+- English: [LibriSpeech](https://huggingface.co/datasets/openslr/librispeech_asr), [VCTK](https://huggingface.co/datasets/saeedzou/vctk-16khz), [LAION Character Voices](https://huggingface.co/datasets/laion/character-voices) (CC-BY-4.0), [CV 1.0 EN](https://huggingface.co/datasets/masuidrive/cv-corpus-1.0-en-client_id-grouped) (CC0-1.0), aligned with [hubert-base-phoneme-en](https://huggingface.co/Peacockery/hubert-base-phoneme-en) and [cmudict-espeak-ipa](https://huggingface.co/datasets/acojaco/cmudict-espeak-ipa) (BSD-2-Clause)
+- Noise & Holdouts: [musan-noise](https://huggingface.co/datasets/bilguun/musan-noise) (Public Domain / CC-BY-3.0), [Google FLEURS](https://huggingface.co/datasets/google/fleurs) (CC-BY-4.0)
+
+## Limitations & License
+
+`acoustic.pyk` is designed for single-speaker mono speech, not multi-speaker mixes or transcription. The weights are licensed under MIT OR Apache-2.0; upstream datasets and alignment teachers retain their respective licenses.
