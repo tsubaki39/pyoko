@@ -21,7 +21,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires Rust 1.88+.
+Requires Rust 1.95+.
 
 ```sh
 cargo add pyoko

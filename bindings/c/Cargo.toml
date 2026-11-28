@@ -16,4 +16,4 @@ bundled-weights = ["pyoko/bundled-weights"]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-pyoko = { workspace = true, default-features = false, features = ["profiles"] }
+pyoko = { workspace = true, features = ["profiles"] }

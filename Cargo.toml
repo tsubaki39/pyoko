@@ -11,10 +11,10 @@ edition = "2024"
 keywords = ["lip-sync", "viseme", "live2d", "vrm", "audio"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tsubaki39/pyoko"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [workspace.dependencies]
-pyoko = { version = "0.1.0", path = "." }
+pyoko = { version = "0.1.0", path = ".", default-features = false }
 
 [package]
 name = "pyoko"
