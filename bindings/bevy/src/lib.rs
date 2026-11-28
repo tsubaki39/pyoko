@@ -7,6 +7,15 @@ use bevy_ecs::{prelude::*, schedule::SystemSet};
 use pyoko::{Engine, Frame, FramePair, Frontend};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+/// The underlying Pyoko engine and its full API.
+pub use pyoko;
+
+/// Common imports for Bevy applications using Pyoko.
+pub mod prelude {
+    pub use crate::pyoko::{Engine, Parameter};
+    pub use crate::{AudioInput, PerformanceFrames, PyokoPlugin, ReceivePerformance, connect};
+}
+
 /// Moves with the PCM producer and owns the same engine available to native callers.
 pub struct AudioInput<F> {
     pub engine: Engine<F>,

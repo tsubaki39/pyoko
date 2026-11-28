@@ -13,16 +13,15 @@ cargo add bevy_pyoko
 ```
 
 ```rust
-use pyoko::Engine;
+use bevy_pyoko::prelude::*;
 
-let engine = Engine::new(48_000)?;
-let (mut audio, frames) = bevy_pyoko::connect(engine, 64);
-app.insert_resource(frames).add_plugins(bevy_pyoko::PyokoPlugin);
+let (audio, frames) = connect(Engine::new(48_000)?, 64);
+app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Push mono `f32` PCM from your audio thread with `audio.push(&pcm)` and read `Res<PerformanceFrames>` in `PreUpdate`.
+Move `audio` into your PCM callback and bind it as mutable to push mono `f32` samples with `audio.push(&pcm)`. Read `Res<PerformanceFrames>` in `Update`. For a `PreUpdate` reader, schedule it with `.after(ReceivePerformance)`.
 
-See the [pyoko repository](https://github.com/tsubaki39/pyoko) for engine configuration, retargeting profiles (`Live2D` / `VRM`), and custom weights.
+The full engine API is available through `bevy_pyoko::pyoko`. See the [pyoko repository](https://github.com/tsubaki39/pyoko) for engine configuration, retargeting profiles (`Live2D` / `VRM`), and custom weights.
 
 ## License
 

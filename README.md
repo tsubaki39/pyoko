@@ -78,11 +78,13 @@ cargo add bevy_pyoko
 ```
 
 ```rust
-let (mut audio, frames) = bevy_pyoko::connect(engine, 64);
-app.insert_resource(frames).add_plugins(bevy_pyoko::PyokoPlugin);
+use bevy_pyoko::prelude::*;
+
+let (audio, frames) = connect(Engine::new(48_000)?, 64);
+app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Push audio from your audio thread with `audio.push(&pcm)` and read `Res<PerformanceFrames>` in `PreUpdate`.
+Move `audio` into your PCM callback and bind it as mutable to push mono `f32` samples with `audio.push(&pcm)`. Read `Res<PerformanceFrames>` in `Update`. For a `PreUpdate` reader, schedule it with `.after(ReceivePerformance)`.
 
 ### C / C++
 
