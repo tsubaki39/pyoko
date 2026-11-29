@@ -1,5 +1,5 @@
 target/
-/.venv/
+/training/.venv/
 /training/data/
 /training/runs/
 /bindings/web/pyoko.wasm

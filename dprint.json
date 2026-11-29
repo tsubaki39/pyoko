@@ -19,7 +19,7 @@
     "**/node_modules",
     "**/*-lock.json",
     "target",
-    ".venv",
+    "training/.venv",
     ".agents",
     "training/data",
     "training/runs",

@@ -1,5 +1,5 @@
 [project]
-name = "pyoko"
+name = "pyoko-training"
 version = "0.1.0"
 description = "Training pipeline for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
 license = "MIT OR Apache-2.0"

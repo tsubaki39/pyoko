@@ -671,7 +671,7 @@ wheels = [
 ]
 
 [[package]]
-name = "pyoko"
+name = "pyoko-training"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -15,7 +15,7 @@ default:
 setup:
     rustup target add wasm32-unknown-unknown
     cargo binstall -y cbindgen dprint deno
-    uv sync --locked
+    uv sync --project training --locked
 
 # ─── Verify ──────────────────────────────────────────────────
 
@@ -24,14 +24,14 @@ fmt:
     cargo fmt --all
     cargo fmt --manifest-path {{ wasm_manifest }} --all
     dprint fmt
-    uv run --locked ruff format training
+    uv run --directory training --locked ruff format .
 
 [group('verify')]
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path {{ wasm_manifest }} --all -- --check
     dprint check
-    uv run --locked ruff format --check training
+    uv run --directory training --locked ruff format --check .
 
 [group('verify')]
 lint:
@@ -39,7 +39,7 @@ lint:
     cargo clippy --manifest-path {{ wasm_manifest }} --target wasm32-unknown-unknown --all-targets -- -D warnings
     cbindgen --config bindings/c/cbindgen.toml --crate pyoko-c --output bindings/c/pyoko.h --verify
     cargo doc --workspace --no-deps --all-features
-    uv run --locked ruff check training
+    uv run --directory training --locked ruff check .
     deno check --config bindings/web/deno.json bindings/web
 
 [group('verify')]
@@ -61,7 +61,7 @@ test-web: build-wasm
 
 [group('test')]
 test-py:
-    uv run --locked python -m unittest discover -s training/tests -t training
+    uv run --project training --locked python -m unittest discover -s training/tests -t training
 
 [group('test')]
 bench:
@@ -99,20 +99,20 @@ cli *args="":
 
 [group('train')]
 sync:
-    uv sync --locked
+    uv sync --project training --locked
 
 [group('train')]
 fetch *args="":
-    uv run --locked training/hub.py fetch {{ args }}
+    uv run --project training --locked training/hub.py fetch {{ args }}
 
 [group('train')]
 align *args="":
-    uv run --locked training/align.py {{ args }}
+    uv run --project training --locked training/align.py {{ args }}
 
 [group('train')]
 train *args="":
-    uv run --locked training/train.py {{ args }}
+    uv run --project training --locked training/train.py {{ args }}
 
 [group('train')]
 publish *args="":
-    uv run --locked training/hub.py publish {{ args }}
+    uv run --project training --locked training/hub.py publish {{ args }}
