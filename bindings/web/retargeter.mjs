@@ -182,7 +182,10 @@ function compileProfile(spec) {
   const indexById = new Map();
   const mappings = spec.mappings.map((raw, idx) => {
     assertKnownKeys(raw, MAPPING_KEYS, "mapping");
-    const { id, track, terms, offset, min, max } = raw;
+    const { id, track, terms } = raw;
+    const offset = profileNumber(raw.offset);
+    const min = profileNumber(raw.min);
+    const max = profileNumber(raw.max);
     if (typeof id !== "string" || id.length === 0 || indexById.has(id)) {
       throw new RangeError(
         `Invalid Pyoko profile: invalid or duplicate destination '${String(id)}'`,
@@ -193,7 +196,7 @@ function compileProfile(spec) {
     }
     if (
       !Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(offset) || min > max
-      || !Number.isFinite(max - min)
+      || !Number.isFinite(Math.fround(max - min))
     ) {
       throw new RangeError(`Invalid Pyoko profile: invalid range for destination '${id}'`);
     }
@@ -207,23 +210,24 @@ function compileProfile(spec) {
           `Invalid Pyoko profile: unknown source parameter '${String(term.source)}'`,
         );
       }
-      if (!Number.isFinite(term.scale)) {
+      const scale = profileNumber(term.scale);
+      if (!Number.isFinite(scale)) {
         throw new RangeError(`Invalid Pyoko profile: non-finite scale on '${id}'`);
       }
-      return { source: term.source, scale: Math.fround(term.scale) };
+      return { source: term.source, scale };
     });
     indexById.set(id, idx);
     return {
       id,
       trackBit: Tracks[track],
       terms: compiledTerms,
-      offset: Math.fround(offset),
-      min: Math.fround(min),
-      max: Math.fround(max),
+      offset,
+      min,
+      max,
     };
   });
 
-  const couplings = (spec.couplings ?? []).map((c) => {
+  const couplings = profileList(spec, "couplings").map((c) => {
     assertKnownKeys(c, COUPLING_KEYS, "coupling");
     if (typeof c.target !== "string" || !indexById.has(c.target)) {
       throw new RangeError(
@@ -233,20 +237,22 @@ function compileProfile(spec) {
     if (typeof c.driver !== "string" || !Object.hasOwn(PARAMETER_MINS, c.driver)) {
       throw new RangeError(`Invalid Pyoko profile: unknown coupling driver '${String(c.driver)}'`);
     }
-    if (!Number.isFinite(c.strength) || c.strength < 0 || c.strength > 1) {
+    const strength = profileNumber(c.strength);
+    if (!Number.isFinite(strength) || strength < 0 || strength > 1) {
       throw new RangeError(`Invalid Pyoko profile: invalid coupling strength for '${c.target}'`);
     }
     return {
       index: indexById.get(c.target),
       driver: c.driver,
-      strength: Math.fround(c.strength),
+      strength,
     };
   });
 
-  const sumLimits = (spec.sum_limits ?? []).map((g) => {
+  const sumLimits = profileList(spec, "sum_limits").map((g) => {
     assertKnownKeys(g, SUM_LIMIT_KEYS, "sum_limit");
+    const limit = profileNumber(g.limit);
     if (
-      !Number.isFinite(g.limit) || g.limit < 0 || !Array.isArray(g.targets)
+      !Number.isFinite(limit) || limit < 0 || !Array.isArray(g.targets)
       || g.targets.length === 0
     ) {
       throw new RangeError("Invalid Pyoko profile: invalid destination sum limit");
@@ -265,10 +271,23 @@ function compileProfile(spec) {
       seen.add(idx);
       return idx;
     });
-    return { indices, limit: Math.fround(g.limit) };
+    return { indices, limit };
   });
 
   return { mappings, couplings, sumLimits };
+}
+
+function profileNumber(value) {
+  return typeof value === "number" ? Math.fround(value) : NaN;
+}
+
+function profileList(spec, key) {
+  const value = spec[key];
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new TypeError(`Invalid Pyoko profile: ${key} must be an array`);
+  }
+  return value;
 }
 
 /** Pure-JS canonical parameter retargeter matching Rust `pyoko::profile::Profile`. */
@@ -340,7 +359,9 @@ export class Profile {
       const m = this.#mappings[index];
       if ((mask & m.trackBit) === 0) continue;
       const level = Math.max(0, source(driver));
-      const ceiling = Math.fround(m.max - (m.max - m.min) * strength * level);
+      const range = Math.fround(m.max - m.min);
+      const reduction = Math.fround(Math.fround(range * strength) * level);
+      const ceiling = Math.fround(m.max - reduction);
       result[index] = Math.min(result[index], Math.max(ceiling, m.min));
     }
 
@@ -358,7 +379,7 @@ export class Profile {
         for (let k = 0; k < indices.length; k++) {
           const idx = indices[k];
           if ((mask & this.#mappings[idx].trackBit) !== 0) {
-            result[idx] -= Math.max(0, result[idx]) * (1 - scale);
+            result[idx] -= Math.fround(Math.max(0, result[idx]) * Math.fround(1 - scale));
           }
         }
       }

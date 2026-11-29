@@ -1,6 +1,6 @@
 {
   "name": "pyoko-web",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "WebAssembly AudioWorklet and CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English",
   "keywords": [
     "lip-sync",

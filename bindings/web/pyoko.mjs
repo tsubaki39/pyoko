@@ -6,6 +6,7 @@ import {
   Frontend,
   MouthNames,
   Persona,
+  PROTOCOL_VERSION,
   resolveEnum,
   WORKLET_LAYOUT,
   writeFrameWordSlice,
@@ -109,8 +110,13 @@ function awaitWorkletReady(node) {
         new Error(ev?.message ?? "Pyoko AudioWorklet processor initialization failed"),
       );
     node.port.onmessage = ({ data }) => {
-      if (data?.kind === "ready") finish(resolve);
-      else if (data?.kind === "error") {
+      if (data?.kind === "ready") {
+        if (data.protocolVersion !== PROTOCOL_VERSION) {
+          finish(reject, new Error("Incompatible Pyoko AudioWorklet protocol"));
+        } else {
+          finish(resolve, data.lookaheadTicks);
+        }
+      } else if (data?.kind === "error") {
         finish(reject, new Error(data.message ?? "Pyoko AudioWorklet initialization failed"));
       }
     };
@@ -129,6 +135,33 @@ function resolveSettings({ inputGain = 1, mouthSmoothing = 0 } = {}) {
 
 function encodeEmotion({ warmth = 0, tension = 0, surprise = 0 } = {}) {
   return { warmth: clampUnit(warmth), tension: clampUnit(tension), surprise: clampUnit(surprise) };
+}
+
+function resolveTick(tick) {
+  if (tick === undefined) return 0;
+  if (!Number.isSafeInteger(tick) || tick < 1) {
+    throw new RangeError("Pyoko control tick must be a positive safe integer");
+  }
+  return tick;
+}
+
+function padPartialTick({ partialTick = "pad" } = {}) {
+  if (partialTick === "pad") return true;
+  if (partialTick === "discard") return false;
+  throw new RangeError("Pyoko partialTick must be 'pad' or 'discard'");
+}
+
+function controlError(status) {
+  switch (status) {
+    case -2:
+      return new RangeError("The Pyoko control tick has already been emitted");
+    case -3:
+      return new Error("The Pyoko stream control queue is full");
+    case -4:
+      return new Error("The Pyoko PCM stream has finished");
+    default:
+      return new Error("Invalid Pyoko stream control");
+  }
 }
 
 async function resolveEngineOptions({ frontend = "micro", persona = "balanced", weights } = {}) {
@@ -152,23 +185,35 @@ class LipSync extends EventTarget {
   #portStarted = false;
   #resolveDispose = null;
   #disposePromise = null;
+  #settleFinish = null;
+  #finishPromise = null;
+  #finished = false;
+  #renderDelay;
   #sources = new Map();
   #sink = null;
   #tuning;
 
-  constructor(context, node, mailbox, tuning) {
+  constructor(context, node, mailbox, tuning, lookaheadTicks) {
     super();
     this.#context = context;
     this.#node = node;
     this.#mailbox = mailbox;
     this.#tuning = tuning;
+    this.#renderDelay = (lookaheadTicks + 1) / 100;
     node.port.onmessage = ({ data }) => {
       if (data?.kind === "disposed") {
         this.#resolveDispose?.();
         return;
       }
       if (!data || this.#disposePromise) return;
-      if (data.kind === "frames") {
+      if (data.kind === "finished") {
+        this.#finished = data.ok;
+        this.#settleFinish?.(data.ok ? undefined : new Error("Pyoko worklet finish failed"));
+      } else if (data.kind === "controlerror") {
+        this.dispatchEvent(new CustomEvent("controlerror", {
+          detail: { tick: data.tick || undefined, message: controlError(data.status).message },
+        }));
+      } else if (data.kind === "frames") {
         this.#pair.set(data.words.subarray(0, PAIR_WORDS));
         this.#portOriginLow = data.words[PAIR_WORDS];
         this.#portOriginHigh = data.words[PAIR_WORDS + 1];
@@ -191,16 +236,23 @@ class LipSync extends EventTarget {
         }
       }
     };
-    node.onprocessorerror = () => this.dispatchEvent(new Event("processorerror"));
+    node.onprocessorerror = () => {
+      this.#settleFinish?.(new Error("Pyoko AudioWorklet processor failed"));
+      this.dispatchEvent(new Event("processorerror"));
+    };
   }
 
   get disposed() {
     return this.#disposePromise !== null;
   }
 
+  get finished() {
+    return this.#finished;
+  }
+
   /** Attach a silent analysis branch and return a function that detaches it. */
   attach(input) {
-    this.#ensureActive();
+    this.#ensureOpen();
     if (this.#sources.has(input)) return this.#sources.get(input);
     const source = typeof MediaStream !== "undefined" && input instanceof MediaStream
       ? this.#context.createMediaStreamSource(input)
@@ -238,29 +290,34 @@ class LipSync extends EventTarget {
     return detach;
   }
 
-  setDialogue(mode) {
-    this.#sendDialogue(mode);
+  setDialogue(mode, tick) {
+    this.#sendDialogue(mode, tick);
   }
 
-  setPartnerSpeaking(speaking) {
-    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped");
+  setPartnerSpeaking(speaking, tick) {
+    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped", tick);
   }
 
-  #sendDialogue(event) {
-    this.#ensureActive();
+  #sendDialogue(event, tick) {
+    this.#ensureOpen();
     this.#node.port.postMessage({
       kind: "event",
       event: resolveEnum(event, DialogueEvent, "dialogue"),
+      tick: resolveTick(tick),
     });
   }
 
-  setEmotion(emotion) {
-    this.#ensureActive();
-    this.#node.port.postMessage({ kind: "emotion", ...encodeEmotion(emotion) });
+  setEmotion(emotion, tick) {
+    this.#ensureOpen();
+    this.#node.port.postMessage({
+      kind: "emotion",
+      ...encodeEmotion(emotion),
+      tick: resolveTick(tick),
+    });
   }
 
   configure(options) {
-    this.#ensureActive();
+    this.#ensureOpen();
     const settings = resolveSettings({ ...this.#tuning, ...options });
     this.#node.port.postMessage({ kind: "configure", ...settings });
     this.#tuning = settings;
@@ -269,7 +326,7 @@ class LipSync extends EventTarget {
   /** Read at the audio clock, optionally reusing a caller-owned frame. */
   read(frame = createFrame()) {
     this.#ensureActive();
-    return this.#pullFrames(undefined, frame);
+    return this.#pullFrames(this.#finished ? Infinity : undefined, frame);
   }
 
   sample(seconds, frame = createFrame()) {
@@ -280,8 +337,36 @@ class LipSync extends EventTarget {
     return this.#pullFrames(seconds, frame);
   }
 
+  finish(options) {
+    this.#ensureActive();
+    if (this.#finishPromise) return this.#finishPromise;
+    if (this.#context.state === "closed") {
+      return Promise.reject(new Error("Cannot finish Pyoko on a closed AudioContext"));
+    }
+    const pad = padPartialTick(options);
+    this.#finishPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => this.#settleFinish?.(new Error("Timed out waiting for Pyoko AudioWorklet to finish")),
+        2000,
+      );
+      this.#settleFinish = (error) => {
+        clearTimeout(timer);
+        this.#settleFinish = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      try {
+        this.#node.port.postMessage({ kind: "finish", padPartialTick: pad });
+      } catch (error) {
+        this.#settleFinish(error);
+      }
+    });
+    return this.#finishPromise;
+  }
+
   dispose() {
     if (this.#disposePromise) return this.#disposePromise;
+    this.#settleFinish?.(new Error("Pyoko lip sync was disposed before finishing"));
     const acknowledgement = this.#context.state === "closed"
       ? Promise.resolve()
       : new Promise((resolve) => {
@@ -316,6 +401,11 @@ class LipSync extends EventTarget {
     if (this.disposed) throw new Error("Pyoko lip sync has been disposed");
   }
 
+  #ensureOpen() {
+    this.#ensureActive();
+    if (this.#finishPromise) throw new Error("Pyoko lip sync stream has finished or is finishing");
+  }
+
   #pullFrames(audioRelativeSeconds, targetFrame) {
     if (this.#mailbox) {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -336,7 +426,10 @@ class LipSync extends EventTarget {
             + (Atomics.load(this.#mailbox, ORIGIN_WORD + 1) >>> 0) * 0x100000000
           : 0;
         audioRelativeSeconds = started
-          ? Math.max(0, this.#context.currentTime - origin / this.#context.sampleRate - 0.01)
+          ? Math.max(
+            0,
+            this.#context.currentTime - origin / this.#context.sampleRate - this.#renderDelay,
+          )
           : 0;
       }
     } else if (audioRelativeSeconds === undefined) {
@@ -344,7 +437,10 @@ class LipSync extends EventTarget {
         ? (this.#portOriginLow >>> 0) + (this.#portOriginHigh >>> 0) * 0x100000000
         : 0;
       audioRelativeSeconds = this.#portStarted
-        ? Math.max(0, this.#context.currentTime - origin / this.#context.sampleRate - 0.01)
+        ? Math.max(
+          0,
+          this.#context.currentTime - origin / this.#context.sampleRate - this.#renderDelay,
+        )
         : 0;
     }
     return writePairToFrame(this.#pair, this.#values, audioRelativeSeconds, targetFrame);
@@ -382,23 +478,39 @@ class PcmAnalyzer {
     return this.#handle === 0;
   }
 
-  setDialogue(mode) {
-    this.#sendDialogue(mode);
+  get finished() {
+    return this.#finished;
   }
 
-  setPartnerSpeaking(speaking) {
-    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped");
+  setDialogue(mode, tick) {
+    this.#sendDialogue(mode, tick);
   }
 
-  #sendDialogue(event) {
+  setPartnerSpeaking(speaking, tick) {
+    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped", tick);
+  }
+
+  #sendDialogue(event, tick) {
     this.#ensureOpen();
-    this.#api.engine_event(this.#handle, resolveEnum(event, DialogueEvent, "dialogue"));
+    const status = this.#api.engine_event(
+      this.#handle,
+      resolveEnum(event, DialogueEvent, "dialogue"),
+      resolveTick(tick),
+    );
+    if (status !== 0) throw controlError(status);
   }
 
-  setEmotion(emotion) {
+  setEmotion(emotion, tick) {
     this.#ensureOpen();
     const { warmth, tension, surprise } = encodeEmotion(emotion);
-    this.#api.engine_emotion(this.#handle, warmth, tension, surprise);
+    const status = this.#api.engine_emotion(
+      this.#handle,
+      warmth,
+      tension,
+      surprise,
+      resolveTick(tick),
+    );
+    if (status !== 0) throw controlError(status);
   }
 
   configure(options) {
@@ -431,10 +543,15 @@ class PcmAnalyzer {
     return frames;
   }
 
-  finish() {
+  finish(options) {
     this.#ensureActive();
     if (this.#finished) return [];
-    const emitted = this.#api.engine_flush_batch(this.#handle, this.#outPtr, this.#outCapFrames);
+    const emitted = this.#api.engine_finish_batch(
+      this.#handle,
+      padPartialTick(options),
+      this.#outPtr,
+      this.#outCapFrames,
+    );
     if (emitted < 0) throw new Error("Pyoko PCM finish failed");
     this.#finished = true;
     const frames = [];
@@ -501,12 +618,24 @@ export async function createLipSync(context, {
     channelCount: 1,
     channelCountMode: "explicit",
     outputChannelCount: [1],
-    processorOptions: { module, mailbox: shared, ...options, ...settings },
+    processorOptions: {
+      module,
+      mailbox: shared,
+      protocolVersion: PROTOCOL_VERSION,
+      ...options,
+      ...settings,
+    },
   });
 
   try {
-    await awaitWorkletReady(node);
-    return new LipSync(context, node, shared ? new Int32Array(shared) : null, settings);
+    const lookaheadTicks = await awaitWorkletReady(node);
+    return new LipSync(
+      context,
+      node,
+      shared ? new Int32Array(shared) : null,
+      settings,
+      lookaheadTicks,
+    );
   } catch (err) {
     node.disconnect();
     node.port.close();
@@ -528,6 +657,9 @@ export async function createPcmAnalyzer({
     resolveEngineOptions(engineOptions),
   ]);
   const { exports: api } = await WebAssembly.instantiate(module);
+  if (api.engine_protocol_version?.() !== PROTOCOL_VERSION) {
+    throw new Error("Incompatible Pyoko WASM protocol");
+  }
   const handle = createWasmEngineHandle(api, { sampleRate, ...options });
   if (!handle) {
     throw new Error(
@@ -571,7 +703,7 @@ export async function analyzeAudio(audio, options) {
       }
       frames.push(...analyzer.push(pcm));
     }
-    frames.push(...analyzer.finish());
+    frames.push(...analyzer.finish(options));
     return frames;
   } finally {
     analyzer.dispose();

@@ -18,7 +18,7 @@ import {
   VRM0_PROFILE,
   VRM1_PROFILE,
 } from "pyoko-web";
-import { WORKLET_LAYOUT } from "./protocol.mjs";
+import { PROTOCOL_VERSION, WORKLET_LAYOUT } from "./protocol.mjs";
 
 const WEIGHTS_PATH = new URL("../../assets/acoustic.pyk", import.meta.url);
 
@@ -69,6 +69,28 @@ Deno.test("bundled WASM resolves and the standalone worklet has no imports", asy
   assert(await loadWasm() instanceof WebAssembly.Module);
   const worklet = await Deno.readTextFile(new URL("./pyoko-worklet.mjs", import.meta.url));
   assertNotMatch(worklet, /^\s*import\b/m);
+  const unrelated = await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  await assertRejects(
+    () => createPcmAnalyzer({ sampleRate: 16_000, wasm: unrelated }),
+    Error,
+    "Incompatible Pyoko WASM protocol",
+  );
+});
+
+Deno.test("profile JSON uses the shared validation contract", async () => {
+  const cases = JSON.parse(
+    await Deno.readTextFile(new URL("../../tests/fixtures/profile-contract.json", import.meta.url)),
+  );
+  const frame = createFrame();
+  Object.assign(frame.weights, { a: 1, lip_seal: 0.5 });
+  for (const { name, profile, expected } of cases) {
+    const json = JSON.stringify(profile);
+    if (expected) {
+      assertEquals(Object.values(Profile.fromJson(json).map(frame)), expected, name);
+    } else {
+      assertThrows(() => Profile.fromJson(json), Error, "Invalid Pyoko profile");
+    }
+  }
 });
 
 Deno.test("analyzeAudio uses a 48 kHz buffer's rate on every call and downmixes channels", async () => {
@@ -137,6 +159,31 @@ Deno.test("gain and smoothing updates operate independently on analysis", async 
   assertThrows(() => tuned.configure({ inputGain: -1 }), RangeError);
 });
 
+Deno.test("control timing and partial tick policy agree across PCM frontends", async () => {
+  for (const frontend of ["micro", "dsp"]) {
+    using analyzer = await createPcmAnalyzer({ sampleRate: 16_000, frontend });
+    const frames = analyzer.push(new Float32Array(1_600));
+    analyzer.setDialogue("listen", 12);
+    analyzer.setDialogue("think");
+    assertThrows(() => analyzer.setDialogue("think", 1), RangeError, "already been emitted");
+    frames.push(...analyzer.push(new Float32Array(80)), ...analyzer.finish());
+    assertEquals(frames.map((f) => f.dialogue), [
+      ...Array(10).fill("listening"),
+      "thinking",
+    ]);
+    assert(analyzer.finished);
+  }
+  const pcm = new Float32Array(80);
+  const audio = {
+    sampleRate: 16_000,
+    length: pcm.length,
+    numberOfChannels: 1,
+    getChannelData: () => pcm,
+  };
+  assertEquals((await analyzeAudio(audio)).map((frame) => frame.tick), [1]);
+  assertEquals(await analyzeAudio(audio, { partialTick: "discard" }), []);
+});
+
 Deno.test("createLipSync attaches a silent branch, supports sampling and detaches only owned edges", async () => {
   const connections = [];
   const messages = [];
@@ -172,10 +219,16 @@ Deno.test("createLipSync attaches a silent branch, supports sampling and detache
           messages.push(message);
           if (message.kind === "dispose") {
             queueMicrotask(() => node.port.onmessage?.({ data: { kind: "disposed" } }));
+          } else if (message.kind === "finish") {
+            queueMicrotask(() => node.port.onmessage?.({ data: { kind: "finished", ok: true } }));
           }
         },
       };
-      queueMicrotask(() => this.port.onmessage({ data: { kind: "ready" } }));
+      queueMicrotask(() =>
+        this.port.onmessage({
+          data: { kind: "ready", protocolVersion: PROTOCOL_VERSION, lookaheadTicks: 0 },
+        })
+      );
     }
   };
   try {
@@ -198,7 +251,7 @@ Deno.test("createLipSync attaches a silent branch, supports sampling and detache
     lipSync.setDialogue("speak");
     assertEquals(messages, [
       { kind: "configure", inputGain: 2, mouthSmoothing: 0.2 },
-      { kind: "event", event: 3 },
+      { kind: "event", event: 3, tick: 0 },
     ]);
 
     const { FRAME_WORDS, PAIR_WORDS, VALUES_WORD, MOUTH_WORD } = WORKLET_LAYOUT;
@@ -234,6 +287,11 @@ Deno.test("createLipSync attaches a silent branch, supports sampling and detache
     detach();
     assertEquals(connections.at(-1), ["disconnect", "input", node]);
     lipSync.attach(input);
+    await lipSync.finish({ partialTick: "discard" });
+    assertEquals(messages.at(-1), { kind: "finish", padPartialTick: false });
+    assert(lipSync.finished);
+    assertEquals(lipSync.read().tick, 2);
+    assertThrows(() => lipSync.attach(input), Error, "finished");
     const disposing = lipSync.dispose();
     assertStrictEquals(lipSync.dispose(), disposing);
     await disposing;
@@ -271,7 +329,12 @@ Deno.test("worklet initializes WASM, publishes input level and renders a silent 
   try {
     Object.assign(globalThis, globals);
     await import("pyoko-web/worklet");
-    const processorOptions = { module, frontend: 1, persona: 0 };
+    const processorOptions = { module, frontend: 1, persona: 0, protocolVersion: PROTOCOL_VERSION };
+    assertThrows(
+      () => new Processor({ processorOptions: { ...processorOptions, protocolVersion: 0 } }),
+      Error,
+      "Incompatible Pyoko AudioWorklet protocol",
+    );
     assertThrows(
       () =>
         new Processor({
@@ -281,17 +344,33 @@ Deno.test("worklet initializes WASM, publishes input level and renders a silent 
       "PYKO weights payload",
     );
     const processor = new Processor({ processorOptions });
-    assertEquals(posted.at(-1), { kind: "ready" });
+    assertEquals(posted.at(-1), {
+      kind: "ready",
+      protocolVersion: PROTOCOL_VERSION,
+      lookaheadTicks: 0,
+    });
     const input = tone(320, 16_000);
     const output = new Float32Array(input.length);
     assert(processor.process([[input]], [[output]]));
     assertEquals(output, new Float32Array(input.length));
     const update = posted.find(({ kind }) => kind === "frames");
-    const { PAIR_WORDS } = WORKLET_LAYOUT;
+    const { FRAME_WORDS, PAIR_WORDS } = WORKLET_LAYOUT;
     assertEquals(update.words[PAIR_WORDS], 100);
     assert(new Float32Array(update.words.buffer)[PAIR_WORDS - 1] > 0.6);
     processor.port.onmessage({ data: { kind: "dispose" } });
     assertEquals(posted.at(-1), { kind: "disposed" });
+
+    globalThis.sampleRate = 8_000;
+    const slow = new Processor({ processorOptions });
+    const quantum = new Float32Array(128);
+    assert(slow.process([[quantum]], [[quantum]]));
+    slow.port.onmessage({ data: { kind: "event", tick: 0, event: 2 } });
+    assert(slow.process([[quantum]], [[quantum]]));
+    assertEquals(posted.filter(({ kind }) => kind === "state").at(-1).tick, 2);
+    slow.port.onmessage({ data: { kind: "finish", padPartialTick: true } });
+    assertEquals(posted.at(-1), { kind: "finished", ok: true });
+    assertEquals(posted.filter(({ kind }) => kind === "frames").at(-1).words[FRAME_WORDS], 4);
+    slow.port.onmessage({ data: { kind: "dispose" } });
   } finally {
     for (const name of Object.keys(globals)) {
       if (original[name]) Object.defineProperty(globalThis, name, original[name]);

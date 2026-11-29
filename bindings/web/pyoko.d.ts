@@ -72,29 +72,39 @@ export interface PcmOptions extends AnalysisOptions {
   sampleRate: number;
 }
 
+export interface FinishOptions {
+  /** Pad the final partial audio tick with silence. Defaults to "pad". */
+  partialTick?: "pad" | "discard";
+}
+
 export interface LipSyncEvents {
   mouthchange: CustomEvent<{ tick: number; mouth: MouthShape }>;
   dialoguechange: CustomEvent<{ tick: number; dialogue: DialogueState }>;
   blink: CustomEvent<{ tick: number; eyesClosed: boolean }>;
+  controlerror: CustomEvent<{ tick?: number; message: string }>;
   processorerror: Event;
 }
 
 interface PerformanceControls {
-  setDialogue(mode: DialogueMode): void;
-  setPartnerSpeaking(speaking: boolean): void;
-  setEmotion(emotion?: Emotion): void;
+  /** The optional 100 Hz audio tick must not have been emitted. The default is the next input tick. */
+  setDialogue(mode: DialogueMode, tick?: number): void;
+  setPartnerSpeaking(speaking: boolean, tick?: number): void;
+  setEmotion(emotion?: Emotion, tick?: number): void;
   /** Update only the supplied tuning fields. */
   configure(tuning: Tuning): void;
 }
 
 export interface LipSync extends EventTarget, PerformanceControls, AsyncDisposable {
   readonly disposed: boolean;
+  readonly finished: boolean;
   /** Attach silent analysis. The returned function detaches this input. */
   attach(source: AudioNode | MediaStream): () => void;
-  /** Read at the audio clock. The supplied frame, if any, is overwritten and returned. */
+  /** Read one tick plus model lookahead behind the audio clock. Reuses the supplied frame. */
   read(frame?: Frame): Frame;
   /** Sample at analysis-relative seconds, clamped to the last two available ticks. */
   sample(seconds: number, frame?: Frame): Frame;
+  /** End analysis and keep the final frame available. Asynchronous control failures emit controlerror. */
+  finish(options?: FinishOptions): Promise<void>;
   dispose(): Promise<void>;
   addEventListener<K extends keyof LipSyncEvents>(
     type: K,
@@ -121,16 +131,20 @@ export interface LipSync extends EventTarget, PerformanceControls, AsyncDisposab
 export interface PcmAnalyzer extends PerformanceControls, Disposable {
   readonly sampleRate: number;
   readonly disposed: boolean;
+  readonly finished: boolean;
   push(pcm: Float32Array): Frame[];
   /** Drain pending frames and end the stream. */
-  finish(): Frame[];
+  finish(options?: FinishOptions): Frame[];
   dispose(): void;
 }
 
 export function loadWasm(source?: WasmSource): Promise<WebAssembly.Module>;
 export function createLipSync(context: AudioContext, options?: LipSyncOptions): Promise<LipSync>;
 export function createPcmAnalyzer(options: PcmOptions): Promise<PcmAnalyzer>;
-export function analyzeAudio(audio: AudioBuffer, options?: AnalysisOptions): Promise<Frame[]>;
+export function analyzeAudio(
+  audio: AudioBuffer,
+  options?: AnalysisOptions & FinishOptions,
+): Promise<Frame[]>;
 
 export type Track = "mouth" | "face" | "body";
 

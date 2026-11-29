@@ -1,6 +1,6 @@
 use pyoko::{
-    AcousticFrame, Dialogue, DialogueEvent, Dsp, Engine, Frame, Micro, Mouth, Parameter,
-    Performance, Persona,
+    AcousticFrame, ControlError, Dialogue, DialogueEvent, Dsp, Engine, Frame, Frontend, Micro,
+    Mouth, Parameter, PartialTick, Performance, Persona, StreamFinished,
     profile::{Profile, Track, TrackMask},
 };
 use std::{
@@ -57,7 +57,7 @@ fn streams_at_audio_clock_without_allocating() {
         let pcm = signal(rate);
         let mut whole = Engine::new(rate).unwrap();
         let mut expected = Vec::with_capacity(100);
-        whole.push(&pcm, |frame| expected.push(frame));
+        whole.push(&pcm, |frame| expected.push(frame)).unwrap();
         whole.flush(|frame| expected.push(frame));
         assert_eq!(expected.len(), 100);
         let mut chunked = Engine::new(rate).unwrap();
@@ -66,10 +66,12 @@ fn streams_at_audio_clock_without_allocating() {
         let mut actual = Vec::with_capacity(100);
         ALLOCATIONS.set(Some(0));
         for batch in pcm.chunks(137) {
-            chunked.push(batch, |frame| {
-                profile.apply(frame, TrackMask::ALL, &mut output);
-                actual.push(frame);
-            });
+            chunked
+                .push(batch, |frame| {
+                    profile.apply(frame, TrackMask::ALL, &mut output);
+                    actual.push(frame);
+                })
+                .unwrap();
         }
         chunked.flush(|frame| {
             profile.apply(frame, TrackMask::ALL, &mut output);
@@ -87,11 +89,82 @@ fn streams_at_audio_clock_without_allocating() {
     ALLOCATIONS.set(Some(0));
     dsp.push(&pcm, |frame| {
         dsp_open |= frame.get(Parameter::JawOpen) > 0.15
-    });
+    })
+    .unwrap();
     let allocations = ALLOCATIONS.replace(None);
     assert_eq!(allocations, Some(0));
     assert!(dsp_open);
     assert!(Engine::new(7_999).is_err());
+}
+
+#[test]
+fn controls_follow_input_ticks_and_finish_handles_partial_audio() {
+    fn check(mut engine: Engine<impl Frontend>) {
+        let mut frames = Vec::new();
+        engine.push(&[0.0; 1_600], |f| frames.push(f)).unwrap();
+        engine.event_at(12, DialogueEvent::Listen).unwrap();
+        engine.event(DialogueEvent::Think).unwrap();
+        engine.push(&[0.0; 80], |f| frames.push(f)).unwrap();
+        engine.finish(PartialTick::Pad, |f| frames.push(f));
+        assert_eq!(frames.len(), 11);
+        assert!(
+            frames[..10]
+                .iter()
+                .all(|f| f.sprite.dialogue == Dialogue::Listening)
+        );
+        assert_eq!(frames[10].sprite.dialogue, Dialogue::Thinking);
+        assert_eq!(engine.push(&[], |_| unreachable!()), Err(StreamFinished));
+        assert_eq!(
+            engine.event(DialogueEvent::Speak),
+            Err(StreamFinished.into())
+        );
+        engine.finish(PartialTick::Pad, |_| unreachable!());
+    }
+    check(Engine::with_frontend(16_000, Dsp, Persona::Balanced).unwrap());
+    check(Engine::new(16_000).unwrap());
+
+    let mut engine = Engine::with_frontend(22_050, Dsp, Persona::Balanced).unwrap();
+    engine.push(&[0.0; 221], |_| {}).unwrap();
+    assert_eq!(
+        engine.event_at(1, DialogueEvent::Think),
+        Err(ControlError::Late)
+    );
+    engine.finish(PartialTick::Pad, |_| {
+        panic!("sample 221 already ends tick 1")
+    });
+    assert_eq!(engine.frames().current.tick, 1);
+
+    let mut engine = Engine::new(16_000).unwrap();
+    engine.push(&[0.0; 240], |_| unreachable!()).unwrap();
+    engine.finish(PartialTick::Discard, |_| {});
+    assert_eq!(engine.frames().current.tick, 1);
+}
+
+#[cfg(feature = "profiles")]
+#[test]
+fn profile_json_uses_the_shared_validation_contract() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/profile-contract.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let profile = Profile::from_json(&serde_json::to_vec(&case["profile"]).unwrap());
+        let Some(expected) = case["expected"].as_array() else {
+            assert!(profile.is_err(), "{}", case["name"]);
+            continue;
+        };
+        let profile = profile.unwrap();
+        let mut frame = Frame::default();
+        frame.values[Parameter::A as usize] = 1.0;
+        frame.values[Parameter::LipSeal as usize] = 0.5;
+        let mut output = vec![0.0; profile.mappings().len()];
+        assert!(profile.apply(frame, TrackMask::ALL, &mut output));
+        assert_eq!(
+            output,
+            expected
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

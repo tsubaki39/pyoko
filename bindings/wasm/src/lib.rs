@@ -4,7 +4,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::{cell::Cell, rc::Rc};
 
 use pyoko_core::{
-    AcousticFrame, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Parameter, Persona,
+    AcousticFrame, ControlError, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro,
+    Parameter, PartialTick, Persona, StreamFinished,
     frontend::{FEATURE_COUNT, MAX_LOOKAHEAD, SCALAR_COUNT},
     rig::{PARAMETER_COUNT, TICK_SECONDS},
 };
@@ -12,6 +13,11 @@ use pyoko_core::{
 pub const WORKLET_CAPACITY: usize = 4096;
 pub const FRAME_WORDS: usize = 2 + PARAMETER_COUNT + 3 + 1;
 pub const PAIR_WORDS: usize = FRAME_WORDS * 2;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_protocol_version() -> u32 {
+    1
+}
 
 enum Estimator {
     Micro(Box<Micro>),
@@ -136,7 +142,7 @@ unsafe fn collect_batch(
     output: &mut FrameOutput,
     out_frames: *mut u32,
     max_frames: usize,
-    drive: impl FnOnce(&mut Engine<WasmFrontend>, &mut dyn FnMut(Frame)),
+    drive: impl FnOnce(&mut Engine<WasmFrontend>, &mut dyn FnMut(Frame)) -> Result<(), StreamFinished>,
 ) -> i32 {
     if max_frames > isize::MAX as usize / (FRAME_WORDS * size_of::<u32>())
         || (max_frames != 0 && out_frames.is_null())
@@ -150,7 +156,7 @@ unsafe fn collect_batch(
     };
     let mut written = 0_usize;
     let mut overflow = false;
-    drive(engine, &mut |frame| {
+    let result = drive(engine, &mut |frame| {
         output.push(frame);
         if let Some(slot) = out.get_mut(written * FRAME_WORDS..(written + 1) * FRAME_WORDS) {
             slot.copy_from_slice(&output.words[FRAME_WORDS..]);
@@ -159,7 +165,11 @@ unsafe fn collect_batch(
             overflow = true;
         }
     });
-    if overflow { -1 } else { written as i32 }
+    if overflow || result.is_err() {
+        -1
+    } else {
+        written as i32
+    }
 }
 
 #[inline]
@@ -250,6 +260,13 @@ pub unsafe extern "C" fn engine_out_ptr(handle: *const WasmEngine) -> *const u32
     unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.output.words.as_ptr())
 }
 
+/// # Safety
+/// The handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engine_lookahead_ticks(handle: *const WasmEngine) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.engine.lookahead_ticks() as u32)
+}
+
 /// Pushes `len` mono PCM samples from the staging buffer for AudioWorklet quanta.
 /// Returns `-1` on invalid arguments, `0` when no new tick completed, `1` when `out` updated.
 /// # Safety
@@ -267,11 +284,15 @@ pub unsafe extern "C" fn engine_push(handle: *mut WasmEngine, len: usize) -> i32
     }
     handle.apply_input_gain(len);
     let mut updated = false;
-    handle.engine.push(&handle.pcm[..len], |frame| {
+    let result = handle.engine.push(&handle.pcm[..len], |frame| {
         handle.output.push(frame);
         updated = true;
     });
-    i32::from(updated)
+    if result.is_ok() {
+        i32::from(updated)
+    } else {
+        -1
+    }
 }
 
 /// Flushes lookahead frames at stream end for AudioWorklet quanta.
@@ -319,20 +340,19 @@ pub unsafe extern "C" fn engine_push_batch(
             &mut handle.output,
             out_frames,
             max_frames,
-            |engine, mut emit| {
-                engine.push(pcm, &mut emit);
-            },
+            |engine, mut emit| engine.push(pcm, &mut emit),
         )
     }
 }
 
-/// Flushes buffered lookahead frames sequentially into `out_frames`.
+/// Ends the stream and writes remaining frames sequentially into `out_frames`.
 /// Returns emitted frame count (`>= 0`) or `-1` on invalid args or overflow.
 /// # Safety
 /// `handle` must be exclusively owned and `out_frames` must be writable for `max_frames * FRAME_WORDS` words.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_flush_batch(
+pub unsafe extern "C" fn engine_finish_batch(
     handle: *mut WasmEngine,
+    pad_partial_tick: bool,
     out_frames: *mut u32,
     max_frames: usize,
 ) -> i32 {
@@ -346,7 +366,13 @@ pub unsafe extern "C" fn engine_flush_batch(
             out_frames,
             max_frames,
             |engine, mut emit| {
-                engine.flush(&mut emit);
+                let partial = if pad_partial_tick {
+                    PartialTick::Pad
+                } else {
+                    PartialTick::Discard
+                };
+                engine.finish(partial, &mut emit);
+                Ok(())
             },
         )
     }
@@ -373,15 +399,21 @@ pub unsafe extern "C" fn engine_configure(
 /// # Safety
 /// Handle must be valid and exclusively owned.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_event(handle: *mut WasmEngine, event: u32) -> i32 {
+pub unsafe extern "C" fn engine_event(handle: *mut WasmEngine, event: u32, tick: f64) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
     let Ok(event) = DialogueEvent::try_from(event) else {
         return -1;
     };
-    handle.engine.performance_mut().event(event);
-    0
+    let Some(tick) = control_tick(tick) else {
+        return -1;
+    };
+    control_status(if tick == 0 {
+        handle.engine.event(event)
+    } else {
+        handle.engine.event_at(tick, event)
+    })
 }
 
 /// # Safety
@@ -392,16 +424,37 @@ pub unsafe extern "C" fn engine_emotion(
     warmth: f32,
     tension: f32,
     surprise: f32,
+    tick: f64,
 ) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    handle.engine.performance_mut().set_emotion(Emotion {
+    let Some(tick) = control_tick(tick) else {
+        return -1;
+    };
+    let emotion = Emotion {
         warmth,
         tension,
         surprise,
-    });
-    0
+    };
+    control_status(if tick == 0 {
+        handle.engine.set_emotion(emotion)
+    } else {
+        handle.engine.set_emotion_at(tick, emotion)
+    })
+}
+
+fn control_tick(tick: f64) -> Option<u64> {
+    (tick.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&tick)).then_some(tick as u64)
+}
+
+fn control_status(result: Result<(), ControlError>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(ControlError::Late) => -2,
+        Err(ControlError::Full) => -3,
+        Err(ControlError::Finished(_)) => -4,
+    }
 }
 
 #[cfg(test)]
@@ -421,9 +474,9 @@ mod tests {
         unsafe {
             assert_eq!(engine_push(engine, WORKLET_CAPACITY + 1), -1);
             assert_eq!(engine_push(engine, 0), 0);
-            assert_eq!(engine_event(engine, 99), -1);
-            assert_eq!(engine_event(engine, 3), 0);
-            assert_eq!(engine_emotion(engine, 0.4, 0.1, 0.2), 0);
+            assert_eq!(engine_event(engine, 99, 0.0), -1);
+            assert_eq!(engine_event(engine, 3, 0.0), 0);
+            assert_eq!(engine_emotion(engine, 0.4, 0.1, 0.2, 0.0), 0);
 
             let pcm = std::slice::from_raw_parts_mut(engine_pcm_ptr(engine), 640);
             pcm.fill(0.15);
@@ -451,7 +504,7 @@ mod tests {
             let mut batch_buf = vec![0_u32; 8 * FRAME_WORDS];
             let push_frames = engine_push_batch(micro, 800, batch_buf.as_mut_ptr(), 8);
             assert_eq!(push_frames, 2); // 50 ms -> 5 ticks minus 3-tick lookahead
-            let flush_frames = engine_flush_batch(micro, batch_buf.as_mut_ptr(), 8);
+            let flush_frames = engine_finish_batch(micro, true, batch_buf.as_mut_ptr(), 8);
             assert_eq!(flush_frames, 3);
             engine_destroy(micro);
         }

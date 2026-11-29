@@ -57,7 +57,7 @@ test-rust:
 
 [group('test')]
 test-web: build-wasm
-    deno test --config bindings/web/deno.json --allow-read=bindings,assets bindings/web/profile.test.mjs
+    deno test --config bindings/web/deno.json --allow-read=bindings,assets,tests bindings/web/profile.test.mjs
 
 [group('test')]
 test-py:

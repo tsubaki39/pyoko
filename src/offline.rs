@@ -3,7 +3,9 @@
 mod export;
 
 use crate::{
-    Acoustic, AcousticFrame, DialogueEvent, Frame, Frontend, Parameter, Performance, Persona,
+    Acoustic, AcousticFrame, DialogueEvent, Frame, Frontend, Parameter, PartialTick, Performance,
+    Persona,
+    frontend::{complete_ticks, samples_for_tick},
     rig::{TICK_HZ, TICK_SECONDS},
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ pub struct CompileOptions {
     pub persona: Persona,
     pub lookahead_ticks: u8,
     pub tail_ticks: u16,
+    pub partial_tick: PartialTick,
 }
 
 impl Default for CompileOptions {
@@ -22,6 +25,7 @@ impl Default for CompileOptions {
             persona: Persona::Balanced,
             lookahead_ticks: 1,
             tail_ticks: 18,
+            partial_tick: PartialTick::Pad,
         }
     }
 }
@@ -170,23 +174,20 @@ pub fn compile<F: Frontend>(
     }
     let source_seconds = pcm.len() as f64 / f64::from(sample_rate);
     alignment.validate(source_seconds)?;
-    let tail = usize::from(options.tail_ticks);
-    let count =
-        (pcm.len() as u64 * u64::from(TICK_HZ)).div_ceil(u64::from(sample_rate)) as usize + tail;
-    let samples = (count as u64 * u64::from(sample_rate)).div_ceil(u64::from(TICK_HZ)) as usize;
-    let mut measured = Vec::with_capacity(count);
+    let complete = complete_ticks(pcm.len() as u64, sample_rate);
+    let boundary = samples_for_tick(complete, sample_rate) as usize;
+    let pcm = match options.partial_tick {
+        PartialTick::Pad => pcm,
+        PartialTick::Discard => &pcm[..boundary],
+    };
+    let mut measured = Vec::with_capacity(
+        complete as usize + usize::from(boundary != pcm.len()) + usize::from(options.tail_ticks),
+    );
     acoustic.push(pcm, |f| measured.push(f));
-    let zeros = [0.0; 1024];
-    let mut padding = samples.saturating_sub(pcm.len());
-    while padding != 0 {
-        let take = padding.min(zeros.len());
-        acoustic.push(&zeros[..take], |f| measured.push(f));
-        padding -= take;
-    }
+    acoustic.pad_to_tick(options.tail_ticks, |f| measured.push(f));
     acoustic.flush(|f| measured.push(f));
-    debug_assert_eq!(measured.len(), count);
     let mut performance = Performance::new(options.persona);
-    let mut frames = Vec::with_capacity(count + 1);
+    let mut frames = Vec::with_capacity(measured.len() + 1);
     frames.push(Frame::default());
     let mut events = alignment.events.iter().peekable();
     let mut cues = alignment.cues.iter().peekable();

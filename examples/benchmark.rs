@@ -18,15 +18,19 @@ fn main() {
 fn run(name: &str, frontend: impl Frontend, pcm: &[f32], rate: u32) {
     let mut engine = Engine::with_frontend(rate, frontend, Persona::Balanced).unwrap();
     let mut elapsed = Vec::with_capacity(5_000);
-    engine.push(pcm, |frame| {
-        std::hint::black_box(frame);
-    });
+    engine
+        .push(pcm, |frame| {
+            std::hint::black_box(frame);
+        })
+        .unwrap();
     for _ in 0..50 {
         for tick in pcm.chunks_exact(rate as usize / pyoko::rig::TICK_HZ as usize) {
             let start = Instant::now();
-            engine.push(tick, |frame| {
-                std::hint::black_box(frame);
-            });
+            engine
+                .push(tick, |frame| {
+                    std::hint::black_box(frame);
+                })
+                .unwrap();
             elapsed.push(start.elapsed().as_secs_f64() * 1e6);
         }
     }

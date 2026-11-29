@@ -1,0 +1,46 @@
+[
+  {
+    "name": "coupled and limited mouth weights",
+    "profile": {
+      "mappings": [
+        {
+          "id": "mouth",
+          "track": "mouth",
+          "terms": [{ "source": "a", "scale": 1 }],
+          "offset": 0,
+          "min": 0,
+          "max": 1
+        },
+        { "id": "other", "track": "mouth", "terms": [], "offset": 0.5, "min": 0, "max": 1 }
+      ],
+      "couplings": [{ "target": "mouth", "driver": "lip_seal", "strength": 1 }],
+      "sum_limits": [{ "targets": ["mouth", "other"], "limit": 0.5 }]
+    },
+    "expected": [0.25, 0.25]
+  },
+  {
+    "name": "overflowing scale",
+    "profile": {
+      "mappings": [
+        {
+          "id": "mouth",
+          "track": "mouth",
+          "terms": [{ "source": "a", "scale": 1e39 }],
+          "offset": 0,
+          "min": 0,
+          "max": 1
+        }
+      ]
+    }
+  },
+  {
+    "name": "overflowing range",
+    "profile": {
+      "mappings": [
+        { "id": "mouth", "track": "mouth", "terms": [], "offset": 0, "min": -3e38, "max": 3e38 }
+      ]
+    }
+  },
+  { "name": "null couplings", "profile": { "mappings": [], "couplings": null } },
+  { "name": "null sum limits", "profile": { "mappings": [], "sum_limits": null } }
+]

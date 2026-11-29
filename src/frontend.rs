@@ -1,5 +1,6 @@
 //! Shared causal feature extraction and interchangeable acoustic estimators.
 
+use crate::rig::TICK_HZ;
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use half::f16;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
@@ -66,6 +67,35 @@ impl Frontend for Box<dyn Frontend + Send + Sync> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("sample rate {0} Hz is outside 8,000–192,000 Hz")]
 pub struct SampleRateError(pub u32);
+
+impl SampleRateError {
+    pub fn check(sample_rate: u32) -> Result<(), Self> {
+        if (8_000..=192_000).contains(&sample_rate) {
+            Ok(())
+        } else {
+            Err(Self(sample_rate))
+        }
+    }
+}
+
+/// Handling of the final incomplete 10 ms audio tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "offline", derive(clap::ValueEnum))]
+pub enum PartialTick {
+    /// Pad the tick to its boundary with silence.
+    #[default]
+    Pad,
+    /// Emit only complete ticks.
+    Discard,
+}
+
+pub(crate) fn complete_ticks(samples: u64, rate: u32) -> u64 {
+    samples * u64::from(TICK_HZ) / u64::from(rate)
+}
+
+pub(crate) fn samples_for_tick(tick: u64, rate: u32) -> u64 {
+    (tick * u64::from(rate)).div_ceil(u64::from(TICK_HZ))
+}
 
 struct SpectralBasis {
     mel_bins: [(usize, usize); BANDS],
@@ -147,6 +177,7 @@ pub struct Acoustic<F> {
     frontend: F,
     last_features: [f32; FEATURE_COUNT],
     pushed_frames: usize,
+    input_samples: u64,
 }
 
 impl<F: Frontend> Acoustic<F> {
@@ -156,10 +187,12 @@ impl<F: Frontend> Acoustic<F> {
             frontend,
             last_features: [0.0; FEATURE_COUNT],
             pushed_frames: 0,
+            input_samples: 0,
         })
     }
 
     pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(AcousticFrame)) {
+        self.input_samples += pcm.len() as u64;
         let lookahead = self.frontend.lookahead();
         let frontend = &mut self.frontend;
         let last = &mut self.last_features;
@@ -172,6 +205,30 @@ impl<F: Frontend> Acoustic<F> {
                 emit(frame);
             }
         });
+    }
+
+    pub(crate) fn lookahead_ticks(&self) -> usize {
+        self.frontend.lookahead()
+    }
+
+    pub(crate) fn input_ticks(&self) -> u64 {
+        complete_ticks(self.input_samples, self.analyzer.input_rate)
+    }
+
+    pub(crate) fn pad_to_tick(&mut self, extra_ticks: u16, mut emit: impl FnMut(AcousticFrame)) {
+        let rate = self.analyzer.input_rate;
+        // For rates not divisible by TICK_HZ, a complete tick ends at the next sample.
+        let rounded_down = samples_for_tick(self.input_ticks(), rate);
+        let ticks = self.input_ticks()
+            + u64::from(self.input_samples != rounded_down)
+            + u64::from(extra_ticks);
+        let mut remaining = samples_for_tick(ticks, rate) - self.input_samples;
+        let silence = [0.0; 1024];
+        while remaining != 0 {
+            let count = remaining.min(silence.len() as u64) as usize;
+            self.push(&silence[..count], &mut emit);
+            remaining -= count as u64;
+        }
     }
 
     /// Flushes any pending lookahead frames at the end of a stream.
@@ -220,9 +277,7 @@ pub struct PcmAnalyzer {
 
 impl PcmAnalyzer {
     pub fn new(sample_rate: u32) -> Result<Self, SampleRateError> {
-        if !(8_000..=192_000).contains(&sample_rate) {
-            return Err(SampleRateError(sample_rate));
-        }
+        SampleRateError::check(sample_rate)?;
         let basis = spectral_basis();
         let tau = std::f32::consts::TAU;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);

@@ -1,6 +1,6 @@
 use super::{Clip, CompileError, thin, validate_tolerance};
 use crate::{
-    profile::{Profile, TrackMask},
+    profile::{Profile, ProfileSpec, TrackMask},
     rig::TICK_HZ,
 };
 use glam::{Quat, Vec4};
@@ -225,6 +225,11 @@ impl Clip {
         tolerance: f32,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         validate_tolerance(tolerance)?;
+        if profile.mappings() == ProfileSpec::vrm0().mappings {
+            return Err(
+                CompileError("VRMA requires a VRM 1.0 profile; use the vrm1 preset").into(),
+            );
+        }
         let (head, mut expressions): (Vec<_>, Vec<_>) = self
             .tracks(profile, mask)?
             .into_iter()

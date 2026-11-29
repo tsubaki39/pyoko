@@ -33,7 +33,7 @@ impl TrackMask {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "profiles", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "profiles", serde(deny_unknown_fields))]
 pub struct Term {
@@ -41,7 +41,7 @@ pub struct Term {
     pub scale: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "profiles", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "profiles", serde(deny_unknown_fields))]
 pub struct Mapping {

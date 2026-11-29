@@ -31,3 +31,7 @@ typedef enum {
     PYOKO_TRACK_MOUTH = 1, PYOKO_TRACK_FACE = 2, PYOKO_TRACK_BODY = 4, PYOKO_TRACK_ALL = 7
 } PyokoTrack;
 """
+
+[enum]
+rename_variants = "ScreamingSnakeCase"
+prefix_with_name = true

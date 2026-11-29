@@ -1,6 +1,6 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use pyoko::{
-    Dsp, Frontend, Micro, Persona,
+    Dsp, Frontend, Micro, PartialTick, Persona,
     offline::{Alignment, CompileOptions, compile, read_wav},
     profile::{Profile, ProfileSpec, Track, TrackMask},
 };
@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(about = "Compile PCM-driven character performances")]
+#[command(version, about = "Compile PCM-driven character performances")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -40,6 +40,9 @@ struct CompileArgs {
     lookahead_ticks: u8,
     #[arg(long, default_value_t = CompileOptions::default().tail_ticks)]
     tail_ticks: u16,
+    /// Pad or discard an incomplete final 10 ms audio tick.
+    #[arg(long, value_enum, default_value_t = CompileOptions::default().partial_tick)]
+    partial_tick: PartialTick,
     #[arg(long, default_value_t = 0.012)]
     tolerance: f32,
     #[arg(long)]
@@ -48,6 +51,9 @@ struct CompileArgs {
     profile: Option<PathBuf>,
     #[arg(long, value_enum, value_delimiter = ',', action = clap::ArgAction::Set)]
     tracks: Vec<Track>,
+    /// Emit JSON start, success and failure events to stderr during compilation.
+    #[arg(long)]
+    machine_readable: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -83,9 +89,25 @@ impl Format {
 }
 
 fn main() {
-    if let Err(error) = run(Cli::parse()) {
-        eprintln!("pyoko: {error}");
+    let cli = Cli::parse();
+    let machine_readable =
+        matches!(&cli.command, Some(Command::Compile(args)) if args.machine_readable);
+    if machine_readable {
+        eprintln!("{}", serde_json::json!({"type": "start"}));
+    }
+    if let Err(error) = run(cli) {
+        if machine_readable {
+            eprintln!(
+                "{}",
+                serde_json::json!({"type": "failure", "reason": error.to_string()})
+            );
+        } else {
+            eprintln!("pyoko: {error}");
+        }
         std::process::exit(1);
+    }
+    if machine_readable {
+        eprintln!("{}", serde_json::json!({"type": "success"}));
     }
 }
 
@@ -118,10 +140,12 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
         persona,
         lookahead_ticks,
         tail_ticks,
+        partial_tick,
         tolerance,
         alignment,
         profile,
         tracks,
+        machine_readable: _,
     } = args;
 
     let format = Format::from_path(&output)?;
@@ -163,6 +187,7 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
             persona,
             lookahead_ticks,
             tail_ticks,
+            partial_tick,
         },
         alignment,
     )?;

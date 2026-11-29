@@ -34,6 +34,26 @@ typedef enum {
 
 #define PYOKO_FEATURE_COUNT 70
 
+enum PyokoStatus
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  PYOKO_STATUS_OK = 0,
+  PYOKO_STATUS_INVALID_SAMPLE_RATE = 1,
+  PYOKO_STATUS_INVALID_FRONTEND = 2,
+  PYOKO_STATUS_INVALID_PERSONA = 3,
+  PYOKO_STATUS_MISSING_WEIGHTS = 4,
+  PYOKO_STATUS_INVALID_WEIGHTS = 5,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PyokoStatus PyokoStatus;
+#else
+typedef uint32_t PyokoStatus;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 typedef struct Pyoko Pyoko;
 
 typedef struct PyokoProfile PyokoProfile;
@@ -52,7 +72,22 @@ typedef void (*PyokoEmit)(void *user, const struct PyokoFrame *frame);
 extern "C" {
 #endif // __cplusplus
 
+/*
+ Returns the native ABI version. Additive symbols preserve version 1.
+ */
+uint32_t pyoko_abi_version(void);
+
 struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t persona);
+
+/*
+ Writes a status on success or failure when `status` is non-null.
+ # Safety
+ A non-null status pointer must be aligned and writable.
+ */
+struct Pyoko *pyoko_create_checked(uint32_t sample_rate,
+                                   uint32_t frontend,
+                                   uint32_t persona,
+                                   PyokoStatus *status);
 
 /*
  # Safety
@@ -62,6 +97,18 @@ struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
                                         const uint8_t *weights,
                                         size_t len,
                                         uint32_t persona);
+
+/*
+ Writes a status on success or failure when `status` is non-null.
+ # Safety
+ For nonzero len, weights must point to len readable bytes of a PYKO model.
+ A non-null status pointer must be aligned, writable, and disjoint from the weights.
+ */
+struct Pyoko *pyoko_create_with_weights_checked(uint32_t sample_rate,
+                                                const uint8_t *weights,
+                                                size_t len,
+                                                uint32_t persona,
+                                                PyokoStatus *status);
 
 /*
  # Safety
@@ -78,22 +125,52 @@ void pyoko_destroy(struct Pyoko *handle);
 int32_t pyoko_push(struct Pyoko *handle, const float *data, size_t len, PyokoEmit emit, void *user);
 
 /*
+ Drains lookahead for complete ticks and leaves the stream open.
  # Safety
  The handle must be valid and exclusively accessible. Callback safety follows `pyoko_push`.
  */
 int32_t pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
 
 /*
+ Ends the stream. If `pad_partial_tick` is true, pads an incomplete tick with silence.
+ Repeated calls emit nothing. Create a new handle to start another stream.
+ # Safety
+ The handle and callback must follow the safety rules of pyoko_flush.
+ */
+int32_t pyoko_finish(struct Pyoko *handle, bool pad_partial_tick, PyokoEmit emit, void *user);
+
+/*
+ Schedules an event for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
 int32_t pyoko_event(struct Pyoko *handle, uint32_t event);
 
 /*
+ Schedules an event at a 100 Hz audio tick. Zero selects the next input tick.
+ Returns -1 if the tick was emitted, the queue is full, or the stream has ended.
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+int32_t pyoko_event_at(struct Pyoko *handle, uint64_t tick, uint32_t event);
+
+/*
+ Schedules emotion for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
 int32_t pyoko_emotion(struct Pyoko *handle, float warmth, float tension, float surprise);
+
+/*
+ Schedules emotion at a 100 Hz audio tick. Zero selects the next input tick.
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+int32_t pyoko_emotion_at(struct Pyoko *handle,
+                         uint64_t tick,
+                         float warmth,
+                         float tension,
+                         float surprise);
 
 /*
  # Safety

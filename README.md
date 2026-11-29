@@ -9,7 +9,7 @@
 
 Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English.
 
-Pyoko converts mono audio into real-time facial parameters, head motion, and discrete mouth, blink, and dialogue states with no ML runtime dependencies. It ships with a bundled ~1.17 MiB neural model (`Micro`) and a zero-weight `Dsp` baseline, plus built-in Live2D and VRM retargeting.
+Pyoko converts mono audio into real-time facial parameters, head motion, and discrete mouth, blink, and dialogue states with no ML runtime dependencies. It ships with a bundled ~1.17 MiB neural model (`Micro`) and a weight-free `Dsp` baseline, plus built-in Live2D and VRM retargeting.
 
 ## Rust Quick Start
 
@@ -22,21 +22,24 @@ cargo add pyoko
 The default `bundled-weights` feature embeds the acoustic model. Enable `profiles` for JSON rig profiles or `offline` for file export.
 
 ```rust
-use pyoko::{Engine, Parameter};
+use pyoko::{
+    Engine, PartialTick,
+    profile::{Profile, TrackMask},
+};
 
 let mut engine = Engine::new(48_000)?;
-engine.push(&pcm, |frame| {
-    let jaw = frame.get(Parameter::JawOpen);
-});
+let profile = Profile::live2d();
+let mut values = vec![0.0; profile.mappings().len()];
+let mut apply = |frame| {
+    profile.apply(frame, TrackMask::ALL, &mut values);
+    // Send the values to your rig in profile.mappings() order.
+};
 
-// Sample slightly behind the audio clock for smooth rendering.
-let pair = engine.frames();
-let frame = pair.sample(pair.current.seconds() - 0.005);
+engine.push(&pcm, &mut apply)?;
+engine.finish(PartialTick::Pad, apply);
 ```
 
-`push` accepts mono `f32` PCM at 8–192 kHz in any chunk size without allocating, and `flush` drains the remaining 30 ms of lookahead frames at the end of a stream. Keep feeding silent PCM while idle so blinking and breathing continue.
-
-Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()`, `Profile::vrm0()`, or `Profile::vrm1()`.
+`push` accepts mono `f32` PCM at 8–192 kHz. Call `finish` to emit the remaining frames. For VRM, use `Profile::vrm0()` or `Profile::vrm1()`.
 
 ## Offline CLI
 
@@ -52,20 +55,7 @@ Compile WAV audio to Live2D `.motion3.json`, `.vrma`, or JSON IR:
 pyoko compile voice.wav take.vrma
 ```
 
-Run `pyoko compile --help` for options such as `--alignment`, `--profile`, and `--tracks`.
-
-When passing `--alignment`, supply timed viseme cues or dialogue events as JSON:
-
-```json
-{
-  "transcript": "あ",
-  "cues": [{ "start": 0.12, "end": 0.45, "text": "あ", "viseme": "a" }],
-  "events": [
-    { "at": 0.0, "event": "speak" },
-    { "at": 0.48, "event": "interrupt" }
-  ]
-}
-```
+Run `pyoko compile --help` for options, including `--alignment` for timed cues. To generate cues from a transcript, see [Development & Training](#development--training).
 
 ## Bindings
 
@@ -85,13 +75,15 @@ const profile = Profile.live2d();
 const frame = createFrame();
 
 function render() {
-  profile.apply(lipSync.read(frame), setParam);
+  profile.apply(lipSync.read(frame), (id, value) => {
+    // Apply value to the parameter named id on your model.
+  });
   requestAnimationFrame(render);
 }
 requestAnimationFrame(render);
 ```
 
-Uses `SharedArrayBuffer` when cross-origin isolated, falling back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `analyzeAudio`.
+Use `analyzeAudio` for batch analysis.
 
 ### Bevy
 
@@ -108,7 +100,7 @@ let (mut audio, frames) = connect(Engine::new(48_000)?, 64);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Move `audio` into your PCM callback and feed mono `f32` samples with `audio.push(&pcm)`. Read `Res<PerformanceFrames>` in `Update`, or schedule a `PreUpdate` reader with `.after(ReceivePerformance)`.
+Feed PCM with `audio.push(&pcm)` and read `Res<PerformanceFrames>` in `Update`.
 
 ### C / C++
 

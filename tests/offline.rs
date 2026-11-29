@@ -1,7 +1,7 @@
 #![cfg(feature = "offline")]
 
 use pyoko::{
-    Dialogue, DialogueEvent, Dsp, Engine, Mouth, Persona,
+    Dialogue, DialogueEvent, Dsp, Engine, Mouth, PartialTick, Persona,
     offline::{Alignment, CompileOptions, Cue, TimedEvent, Viseme, compile},
     profile::{Profile, Track, TrackMask},
 };
@@ -46,11 +46,12 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
         persona: Persona::Balanced,
         lookahead_ticks: 0,
         tail_ticks: 0,
+        partial_tick: PartialTick::Pad,
     };
     let clip = compile(&pcm, 22_050, Dsp, options, Alignment::default()).unwrap();
     let mut live = Engine::with_frontend(22_050, Dsp, Persona::Balanced).unwrap();
     let mut streamed = vec![live.frames().current];
-    live.push(&pcm, |frame| streamed.push(frame));
+    live.push(&pcm, |frame| streamed.push(frame)).unwrap();
     assert_eq!(clip.frames(), streamed);
     let ir = clip.ir(0.012).unwrap();
     assert!(ir.keyframes.len() < clip.frames().len());
@@ -69,6 +70,14 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
         segment_count + curves.len()
     );
     let vrma = clip.vrma(&Profile::vrm1(), TrackMask::ALL, 0.012).unwrap();
+    for profile in [
+        Profile::vrm0(),
+        Profile::from_json(&serde_json::to_vec(&pyoko::profile::ProfileSpec::vrm0()).unwrap())
+            .unwrap(),
+    ] {
+        let error = clip.vrma(&profile, TrackMask::ALL, 0.012).unwrap_err();
+        assert!(error.to_string().contains("use the vrm1 preset"));
+    }
     assert_eq!(&vrma[..4], b"glTF");
     assert_eq!(
         u32::from_le_bytes(vrma[8..12].try_into().unwrap()) as usize,
@@ -83,6 +92,29 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
     assert_eq!(
         json["animations"][0]["channels"].as_array().unwrap().len(),
         9
+    );
+}
+
+#[test]
+fn cli_reports_compilation_failure_as_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pyoko"))
+        .args(["compile", "unused.wav", "invalid.ext", "--machine-readable"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let values: Vec<serde_json::Value> = String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(values[0]["type"], "start");
+    assert_eq!(values[1]["type"], "failure");
+    assert!(
+        values[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("output must end")
     );
 }
 

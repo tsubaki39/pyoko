@@ -52,6 +52,7 @@ export const DialogueNames = Object.freeze([
   "recovering",
 ]);
 export const Tracks = Object.freeze({ mouth: 1, face: 2, body: 4, all: 7 });
+export const PROTOCOL_VERSION = 1;
 
 const VALUES_WORD = 2;
 const MOUTH_WORD = VALUES_WORD + Parameters.length;
