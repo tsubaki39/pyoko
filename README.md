@@ -11,15 +11,7 @@ Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Man
 
 Pyoko converts mono audio into real-time facial parameters, head motion, and discrete mouth, blink, and dialogue states with no ML runtime dependencies. It ships with a bundled ~1.17 MiB neural model (`Micro`) and a zero-weight `Dsp` baseline, plus built-in Live2D and VRM retargeting.
 
-```mermaid
-flowchart LR
-  PCM["Mono PCM"] --> Analyzer["Feature Extractor"]
-  Analyzer --> Frontend["Micro / Dsp"]
-  Frontend --> Perf["Performance Rig"]
-  Perf --> Out["Live2D / VRM / Frames"]
-```
-
-## Quick Start
+## Rust Quick Start
 
 Requires Rust 1.95+.
 
@@ -42,9 +34,38 @@ let pair = engine.frames();
 let frame = pair.sample(pair.current.seconds() - 0.005);
 ```
 
-`push` accepts mono f32 PCM at 8–192 kHz in any chunk size without allocating, and `flush` drains the remaining 30 ms lookahead frames at stream end. Keep feeding silent PCM when idle so blinking and breathing keep moving.
+`push` accepts mono `f32` PCM at 8–192 kHz in any chunk size without allocating, and `flush` drains the remaining 30 ms of lookahead frames at the end of a stream. Keep feeding silent PCM while idle so blinking and breathing continue.
 
 Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()` or `Profile::vrm()`.
+
+## Offline CLI
+
+Download `pyoko-cli` from [GitHub Releases](https://github.com/tsubaki39/pyoko/releases) or install it with Cargo:
+
+```sh
+cargo install pyoko --features offline
+```
+
+Compile WAV audio to Live2D `.motion3.json`, `.vrma`, or JSON IR:
+
+```sh
+pyoko compile voice.wav take.vrma
+```
+
+Run `pyoko compile --help` for options such as `--alignment`, `--profile`, and `--tracks`.
+
+When passing `--alignment`, supply timed viseme cues or dialogue events as JSON:
+
+```json
+{
+  "transcript": "あ",
+  "cues": [{ "start": 0.12, "end": 0.45, "text": "あ", "viseme": "a" }],
+  "events": [
+    { "at": 0.0, "event": "speak" },
+    { "at": 0.48, "event": "interrupt" }
+  ]
+}
+```
 
 ## Bindings
 
@@ -67,7 +88,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Uses `SharedArrayBuffer` when cross-origin isolated and falls back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `createOfflineAnalyzer`.
+Uses `SharedArrayBuffer` when cross-origin isolated, falling back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `createOfflineAnalyzer`.
 
 ### Bevy
 
@@ -80,55 +101,32 @@ cargo add bevy_pyoko
 ```rust
 use bevy_pyoko::prelude::*;
 
-let (audio, frames) = connect(Engine::new(48_000)?, 64);
+let (mut audio, frames) = connect(Engine::new(48_000)?, 64);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Move `audio` into your PCM callback and bind it as mutable to push mono `f32` samples with `audio.push(&pcm)`. Read `Res<PerformanceFrames>` in `Update`. For a `PreUpdate` reader, schedule it with `.after(ReceivePerformance)`.
+Move `audio` into your PCM callback and feed mono `f32` samples with `audio.push(&pcm)`. Read `Res<PerformanceFrames>` in `Update`, or schedule a `PreUpdate` reader with `.after(ReceivePerformance)`.
 
 ### C / C++
 
-Build `pyoko-c` from source (`cargo build -p pyoko-c --release`) and include [bindings/c/pyoko.h](bindings/c/pyoko.h).
+Download `pyoko-c` from [GitHub Releases](https://github.com/tsubaki39/pyoko/releases) and include `pyoko.h` from `include/`.
 
-## Offline CLI
+- On Linux and macOS, link the shared library with `-Llib -lpyoko_c` and add `lib/` to the runtime search path.
+- On Windows, link `lib/pyoko_c.dll.lib` and place `bin/pyoko_c.dll` beside your executable.
+- For static linking, use `libpyoko_c.a` on Linux or macOS and `pyoko_c.lib` on Windows. Append the flags from `native-static-libs.txt` and use `/MD` with MSVC.
 
-```sh
-cargo install pyoko --features offline
-pyoko compile voice.wav take.vrma
-```
-
-Exports WAV audio to Live2D `.motion3.json`, `.vrma`, or JSON IR. See `pyoko compile --help` for options like `--alignment`, `--profile`, and `--tracks`.
-
-When passing `--alignment`, supply timed viseme cues or dialogue events as JSON:
-
-```json
-{
-  "transcript": "あ",
-  "cues": [{ "start": 0.12, "end": 0.45, "text": "あ", "viseme": "a" }],
-  "events": [{ "at": 0.0, "event": "speak" }, { "at": 0.48, "event": "interrupt" }]
-}
-```
+To build from source, run `cargo build -p pyoko-c --release` and use [pyoko.h](bindings/c/pyoko.h).
 
 ## Development & Training
 
-Building WASM from source, regenerating `pyoko.h`, running full checks, or training models uses [just](https://github.com/casey/just), [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), and [uv](https://github.com/astral-sh/uv):
+Workspace tasks require [rustup](https://www.rust-lang.org/tools/install), [just](https://github.com/casey/just), [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), and [uv](https://github.com/astral-sh/uv). Common tasks (run `just --list` for all):
 
 ```sh
-cargo install just cargo-binstall
-just setup
-```
-
-Common workspace tasks (run `just --list` for all):
-
-```sh
+just setup        # install wasm32 target, dev tools, and Python deps
 just build-wasm   # build bindings/web/pyoko.wasm (or build-wasm-slim)
-just build-c      # build pyoko-c shared/static libraries
-just cbindgen     # regenerate bindings/c/pyoko.h
 just fetch        # download training datasets and alignment teachers
 just align        # generate --alignment JSON from a transcript
 just train        # train acoustic.pyk -> training/runs/acoustic/
-just check        # run formatters, linters, and all tests
-just bench        # run CPU latency benchmark
 ```
 
 Training recipes live in [training/recipes/](training/recipes/). See [assets/README.md](assets/README.md) and [assets/metrics.json](assets/metrics.json) for model details and evaluation metrics.
