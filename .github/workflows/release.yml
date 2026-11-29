@@ -87,11 +87,7 @@ jobs:
         with:
           arch: x64
       - name: Build, package, and smoke-test
-        shell: bash
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
-          RELEASE_VERSION: ${{ needs.check.outputs.version }}
-        run: python .github/scripts/package-native.py "$RELEASE_TARGET" "$RELEASE_VERSION" dist
+        run: python .github/scripts/package-native.py "${{ matrix.target }}" "${{ needs.check.outputs.version }}" dist
       - uses: actions/upload-artifact@v6
         with:
           name: native-${{ matrix.target }}
