@@ -26,7 +26,7 @@ jobs:
         with:
           tool: just, cbindgen, dprint
       - uses: denoland/setup-deno@v2
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.14"
           enable-cache: true
