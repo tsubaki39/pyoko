@@ -216,7 +216,7 @@ checksum = "845b9f43ea7e4be1a19b93673325d47c091df8e3a57a2cd30dd003d0972796be"
 
 [[package]]
 name = "bevy_pyoko"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "pyoko"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "biquad",
  "clap",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "pyoko-c"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pyoko",
 ]
