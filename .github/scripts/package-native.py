@@ -105,9 +105,17 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     cli, shared, static = TARGETS[args.target]
+    windows = args.target.endswith("-msvc")
     flags = ["--locked", "--release", "--target", args.target]
+    cli_flags = flags
+    if windows:
+        cli_flags = [
+            *flags,
+            "--config",
+            f'target.{args.target}.rustflags = ["-C", "target-feature=+crt-static"]',
+        ]
     subprocess.run(
-        ["cargo", "build", *flags, "-p", "pyoko", "--features", "offline", "--bin", "pyoko"],
+        ["cargo", "build", *cli_flags, "-p", "pyoko", "--features", "offline", "--bin", "pyoko"],
         check=True,
     )
     rustc_flags = ["--print=native-static-libs"]
@@ -125,7 +133,6 @@ def main():
         raise RuntimeError("Could not determine the system libraries needed for static linking.")
 
     build = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / args.target / "release"
-    windows = args.target.endswith("-msvc")
     ext = "zip" if windows else "tar.gz"
     suffix = f"{args.version}-{args.target}.{ext}"
     licenses = {name: Path(name) for name in ("LICENSE-APACHE", "LICENSE-MIT")}
