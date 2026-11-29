@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "pyoko"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "biquad",
  "half",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "pyoko-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pyoko",
 ]
