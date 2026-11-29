@@ -88,7 +88,7 @@ jobs:
           arch: x64
       - name: Build, package, and smoke-test
         run: python .github/scripts/package-native.py "${{ matrix.target }}" "${{ needs.check.outputs.version }}" dist
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.target }}
           path: dist/
