@@ -5,7 +5,7 @@ import {
   assertNotMatch,
   assertStrictEquals,
   assertThrows,
-} from "jsr:@std/assert@1.0.19";
+} from "@std/assert";
 import {
   createOfflineAnalyzer,
   createRetargeter,
