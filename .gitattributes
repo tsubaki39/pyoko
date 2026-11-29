@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.pyk binary
+training/** linguist-detectable=false
+.agents/** linguist-detectable=false
+bindings/c/pyoko.h linguist-generated=true
