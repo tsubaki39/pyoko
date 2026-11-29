@@ -8,8 +8,8 @@ use pyoko::{
 use std::process::Command;
 
 #[test]
-fn cli_prints_vrm0_and_accepts_the_vrm1_alias() {
-    let [vrm0, vrm, vrm1] = ["vrm0", "vrm", "vrm1"].map(|name| {
+fn cli_requires_an_explicit_vrm_version() {
+    let [vrm0, vrm1] = ["vrm0", "vrm1"].map(|name| {
         let output = Command::new(env!("CARGO_BIN_EXE_pyoko"))
             .args(["profile", name])
             .output()
@@ -25,7 +25,16 @@ fn cli_prints_vrm0_and_accepts_the_vrm1_alias() {
     assert_eq!(loaded.mappings().len(), 9);
     assert_eq!(loaded.mappings()[0].id, "a");
     assert_eq!(loaded.mappings()[6].id, "joy");
-    assert_eq!(vrm1, vrm);
+    let loaded = Profile::from_json(&vrm1).unwrap();
+    assert_eq!(loaded.mappings().len(), 10);
+    assert_eq!(loaded.mappings()[0].id, "aa");
+    assert_eq!(loaded.mappings()[6].id, "happy");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pyoko"))
+        .args(["profile", "vrm"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }
 
 #[test]
@@ -59,7 +68,7 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
         motion["Meta"]["TotalPointCount"],
         segment_count + curves.len()
     );
-    let vrma = clip.vrma(&Profile::vrm(), TrackMask::ALL, 0.012).unwrap();
+    let vrma = clip.vrma(&Profile::vrm1(), TrackMask::ALL, 0.012).unwrap();
     assert_eq!(&vrma[..4], b"glTF");
     assert_eq!(
         u32::from_le_bytes(vrma[8..12].try_into().unwrap()) as usize,

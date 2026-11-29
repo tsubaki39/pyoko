@@ -36,7 +36,7 @@ let frame = pair.sample(pair.current.seconds() - 0.005);
 
 `push` accepts mono `f32` PCM at 8–192 kHz in any chunk size without allocating, and `flush` drains the remaining 30 ms of lookahead frames at the end of a stream. Keep feeding silent PCM while idle so blinking and breathing continue.
 
-Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()`, `Profile::vrm0()`, or `Profile::vrm()` (alias `Profile::vrm1()`).
+Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()`, `Profile::vrm0()`, or `Profile::vrm1()`.
 
 ## Offline CLI
 
@@ -76,19 +76,22 @@ npm install pyoko-web
 ```
 
 ```js
-import { createPyoko } from "pyoko-web";
+import { createFrame, createLipSync, Profile } from "pyoko-web";
 
-const pyoko = await createPyoko(audioCtx, { profile: "live2d" });
-pyoko.connect(source, audioCtx.destination);
+const lipSync = await createLipSync(audioCtx);
+source.connect(audioCtx.destination);
+lipSync.attach(source);
+const profile = Profile.live2d();
+const frame = createFrame();
 
 function render() {
-  pyoko.applyProfile((id, value) => setParam(id, value));
+  profile.apply(lipSync.read(frame), setParam);
   requestAnimationFrame(render);
 }
 requestAnimationFrame(render);
 ```
 
-Uses `SharedArrayBuffer` when cross-origin isolated, falling back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `createOfflineAnalyzer`.
+Uses `SharedArrayBuffer` when cross-origin isolated, falling back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `analyzeAudio`.
 
 ### Bevy
 
@@ -130,6 +133,8 @@ just train        # train acoustic.pyk -> training/runs/acoustic/
 ```
 
 Training recipes live in [training/recipes/](training/recipes/). See [assets/README.md](assets/README.md) and [assets/metrics.json](assets/metrics.json) for model details and evaluation metrics.
+
+The locked `uv` environment targets CPU/XPU rather than CUDA out of the box. To train on an NVIDIA GPU, update the PyTorch index in [training/pyproject.toml](training/pyproject.toml) and re-lock with `uv`.
 
 ## License
 

@@ -1,3 +1,5 @@
+/// <reference lib="esnext.disposable" />
+
 export declare const Parameters: readonly [
   "jaw_open",
   "lip_seal",
@@ -16,199 +18,87 @@ export declare const Parameters: readonly [
   "eye_wide",
 ];
 
-export declare const Frontend: Readonly<{ micro: 0; dsp: 1 }>;
-export declare const Persona: Readonly<{ balanced: 0; lively: 1; reserved: 2 }>;
-export declare const DialogueEvent: Readonly<{
-  automatic: 0;
-  listen: 1;
-  think: 2;
-  speak: 3;
-  interrupt: 4;
-  partnerStarted: 5;
-  partnerStopped: 6;
-}>;
-export declare const MouthNames: readonly [
-  "closed",
-  "neutralOpen",
-  "a",
-  "i",
-  "u",
-  "e",
-  "o",
-];
-export declare const Mouth: Readonly<{
-  closed: 0;
-  neutralOpen: 1;
-  a: 2;
-  i: 3;
-  u: 4;
-  e: 5;
-  o: 6;
-}>;
-export declare const DialogueNames: readonly [
-  "listening",
-  "thinking",
-  "speaking",
-  "recovering",
-];
-export declare const Dialogue: Readonly<{
-  listening: 0;
-  thinking: 1;
-  speaking: 2;
-  recovering: 3;
-}>;
-export declare const Tracks: Readonly<{ mouth: 1; face: 2; body: 4; all: 7 }>;
-
-export type FrontendInput = "micro" | "dsp" | 0 | 1;
-export type PersonaInput = "balanced" | "lively" | "reserved" | 0 | 1 | 2;
-export type DialogueEventInput =
-  | "automatic"
-  | "listen"
-  | "think"
-  | "speak"
-  | "interrupt"
-  | "partnerStarted"
-  | "partnerStopped"
-  | 0
-  | 1
-  | 2
-  | 3
-  | 4
-  | 5
-  | 6;
-
-export type TrackName = "mouth" | "face" | "body" | "all";
-export type TrackMaskInput = number | TrackName | readonly TrackName[];
-export type ProfileTarget = "live2d" | "vrm0" | "vrm" | "vrm1" | ProfileSpec;
+export type ParameterName = (typeof Parameters)[number];
+export type MouthShape = "closed" | "neutralOpen" | "a" | "i" | "u" | "e" | "o";
+export type DialogueState = "listening" | "thinking" | "speaking" | "recovering";
+export type DialogueMode = "automatic" | "listen" | "think" | "speak" | "interrupt";
 export type WasmSource = string | URL | Response | BufferSource | WebAssembly.Module;
 
-export interface ProfileTermSpec {
-  source: (typeof Parameters)[number];
-  scale: number;
+export interface Frame {
+  /** Tick of the discrete state, at 100 Hz. */
+  tick: number;
+  /** Sample time in seconds relative to the start of analysis. */
+  seconds: number;
+  /** Normalized RMS level of the analysis input, including inputGain. */
+  volume: number;
+  /** Named animation weights. The two head axes are signed. */
+  weights: Record<ParameterName, number>;
+  mouth: MouthShape;
+  eyesClosed: boolean;
+  dialogue: DialogueState;
 }
 
-export interface ProfileMappingSpec {
-  id: string;
-  track: "mouth" | "face" | "body";
-  terms: ProfileTermSpec[];
-  offset: number;
-  min: number;
-  max: number;
+/** Allocate a caller-owned frame for reuse with read or sample. */
+export function createFrame(): Frame;
+
+export interface Tuning {
+  /** Linear gain applied to analysis input. Range 0–16. Defaults to 1. */
+  inputGain?: number;
+  /** Additional smoothing time constant for continuous mouth weights, in seconds. Range 0–1. Defaults to 0. */
+  mouthSmoothing?: number;
 }
 
-export interface ProfileCouplingSpec {
-  target: string;
-  driver: (typeof Parameters)[number];
-  strength: number;
-}
-
-export interface ProfileSumLimitSpec {
-  targets: string[];
-  limit: number;
-}
-
-export interface ProfileSpec {
-  mappings: ProfileMappingSpec[];
-  couplings?: ProfileCouplingSpec[];
-  sum_limits?: ProfileSumLimitSpec[];
-}
-
-export declare const LIVE2D_PROFILE: Readonly<ProfileSpec>;
-export declare const VRM0_PROFILE: Readonly<ProfileSpec>;
-export declare const VRM1_PROFILE: Readonly<ProfileSpec>;
-export declare const VRM_PROFILE: Readonly<ProfileSpec>;
-
-export interface EmotionInput {
+export interface Emotion {
   warmth?: number;
   tension?: number;
   surprise?: number;
 }
 
-export interface PyokoFrame {
-  tick: number;
-  readonly seconds: number;
-  values: Float32Array;
-  mouth: number;
-  readonly mouthName: (typeof MouthNames)[number];
-  eyesClosed: boolean;
-  dialogue: number;
-  readonly dialogueName: (typeof DialogueNames)[number];
-}
-
-export type FrameInput = Pick<PyokoFrame, "values"> | Float32Array;
-
-export type ParameterVisitor = (id: string, value: number, index: number) => void;
-
-export interface PyokoEventMap {
-  mouthchange: CustomEvent<{
-    tick: number;
-    mouth: number;
-    mouthName: (typeof MouthNames)[number];
-  }>;
-  dialoguechange: CustomEvent<{
-    tick: number;
-    dialogue: number;
-    dialogueName: (typeof DialogueNames)[number];
-  }>;
-  blink: CustomEvent<{
-    tick: number;
-    eyesClosed: boolean;
-  }>;
-}
-
-export declare class ProfileRetargeter {
-  constructor(spec?: ProfileTarget);
-  readonly ids: readonly string[];
-  readonly count: number;
-  readonly disposed: boolean;
-  apply(frameOrValues: FrameInput, tracks?: TrackMaskInput, out?: Float32Array): Float32Array;
-  applyEach(
-    frameOrValues: FrameInput,
-    visitor: ParameterVisitor,
-    tracks?: TrackMaskInput,
-  ): void;
-  toObject<T extends Record<string, number> = Record<string, number>>(
-    frameOrValues: FrameInput,
-    tracks?: TrackMaskInput,
-    target?: T,
-  ): T;
-  dispose(): void;
-  [Symbol.dispose](): void;
-}
-
-export interface CreatePyokoOptions {
+export interface AnalysisOptions {
+  frontend?: "micro" | "dsp";
+  persona?: "balanced" | "lively" | "reserved";
+  tuning?: Tuning;
   wasm?: WasmSource;
+  /** External PYKO model for the micro frontend. */
+  weights?: BufferSource | string | URL;
+}
+
+export interface LipSyncOptions extends AnalysisOptions {
   workletUrl?: string | URL;
-  frontend?: FrontendInput;
-  persona?: PersonaInput;
-  weights?: BufferSource | string | URL;
-  profile?: ProfileTarget;
-  /** Pass input PCM directly to output channels. @default true */
-  passthrough?: boolean;
 }
 
-export interface CreateOfflineAnalyzerOptions {
-  wasm?: WasmSource;
-  sampleRate?: number;
-  frontend?: FrontendInput;
-  persona?: PersonaInput;
-  weights?: BufferSource | string | URL;
+export interface PcmOptions extends AnalysisOptions {
+  /** Sample rate of supplied PCM, from 8,000 to 192,000 Hz. */
+  sampleRate: number;
 }
 
-export declare class PyokoEngine extends EventTarget {
-  private constructor();
-  readonly node: AudioWorkletNode;
-  readonly transport: "sab" | "port";
-  readonly profile: ProfileRetargeter | null;
+export interface LipSyncEvents {
+  mouthchange: CustomEvent<{ tick: number; mouth: MouthShape }>;
+  dialoguechange: CustomEvent<{ tick: number; dialogue: DialogueState }>;
+  blink: CustomEvent<{ tick: number; eyesClosed: boolean }>;
+  processorerror: Event;
+}
+
+interface PerformanceControls {
+  setDialogue(mode: DialogueMode): void;
+  setPartnerSpeaking(speaking: boolean): void;
+  setEmotion(emotion?: Emotion): void;
+  /** Update only the supplied tuning fields. */
+  configure(tuning: Tuning): void;
+}
+
+export interface LipSync extends EventTarget, PerformanceControls, AsyncDisposable {
   readonly disposed: boolean;
-  on<K extends keyof PyokoEventMap>(
+  /** Attach silent analysis. The returned function detaches this input. */
+  attach(source: AudioNode | MediaStream): () => void;
+  /** Read at the audio clock. The supplied frame, if any, is overwritten and returned. */
+  read(frame?: Frame): Frame;
+  /** Sample at analysis-relative seconds, clamped to the last two available ticks. */
+  sample(seconds: number, frame?: Frame): Frame;
+  dispose(): Promise<void>;
+  addEventListener<K extends keyof LipSyncEvents>(
     type: K,
-    listener: (event: PyokoEventMap[K]) => void,
-    options?: boolean | AddEventListenerOptions,
-  ): () => void;
-  addEventListener<K extends keyof PyokoEventMap>(
-    type: K,
-    listener: ((this: PyokoEngine, ev: PyokoEventMap[K]) => unknown) | EventListenerObject | null,
+    listener: ((this: LipSync, event: LipSyncEvents[K]) => unknown) | EventListenerObject | null,
     options?: boolean | AddEventListenerOptions,
   ): void;
   addEventListener(
@@ -216,58 +106,68 @@ export declare class PyokoEngine extends EventTarget {
     listener: EventListenerOrEventListenerObject | null,
     options?: boolean | AddEventListenerOptions,
   ): void;
-  createProfile(spec?: ProfileTarget): ProfileRetargeter;
-  useProfile(spec?: ProfileTarget): ProfileRetargeter;
-  connect(input: AudioNode | MediaStream, destination?: AudioNode): this;
-  event(event: DialogueEventInput): void;
-  speak(): void;
-  listen(): void;
-  think(): void;
-  interrupt(): void;
-  automatic(): void;
-  partner(speaking?: boolean): void;
-  setEmotion(emotion?: EmotionInput): void;
-  sample(audioRelativeSeconds?: number, outFrame?: PyokoFrame): PyokoFrame;
-  snapshot(audioRelativeSeconds?: number): PyokoFrame;
-  sampleProfile(
-    tracks?: TrackMaskInput,
-    audioRelativeSeconds?: number,
-    out?: Float32Array,
-  ): Float32Array;
-  applyProfile(
-    visitor: ParameterVisitor,
-    tracks?: TrackMaskInput,
-    audioRelativeSeconds?: number,
+  removeEventListener<K extends keyof LipSyncEvents>(
+    type: K,
+    listener: ((this: LipSync, event: LipSyncEvents[K]) => unknown) | EventListenerObject | null,
+    options?: boolean | EventListenerOptions,
   ): void;
-  dispose(): Promise<void>;
-  [Symbol.asyncDispose](): Promise<void>;
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ): void;
 }
 
-export declare class OfflineAnalyzer {
-  private constructor();
+export interface PcmAnalyzer extends PerformanceControls, Disposable {
   readonly sampleRate: number;
   readonly disposed: boolean;
-  event(event: DialogueEventInput): void;
-  speak(): void;
-  listen(): void;
-  think(): void;
-  interrupt(): void;
-  automatic(): void;
-  partner(speaking?: boolean): void;
-  setEmotion(emotion?: EmotionInput): void;
-  push(pcm: Float32Array, emit?: (frame: PyokoFrame) => void): PyokoFrame[];
-  flush(emit?: (frame: PyokoFrame) => void): PyokoFrame[];
-  analyze(pcmOrAudioBuffer: Float32Array | AudioBuffer): PyokoFrame[];
+  push(pcm: Float32Array): Frame[];
+  /** Drain pending frames and end the stream. */
+  finish(): Frame[];
   dispose(): void;
-  [Symbol.dispose](): void;
 }
 
-export function loadPyokoWasm(source?: WasmSource): Promise<WebAssembly.Module>;
-export function createRetargeter(spec?: ProfileTarget): ProfileRetargeter;
-export function createPyoko(
-  context: BaseAudioContext,
-  options?: CreatePyokoOptions,
-): Promise<PyokoEngine>;
-export function createOfflineAnalyzer(
-  options?: CreateOfflineAnalyzerOptions,
-): Promise<OfflineAnalyzer>;
+export function loadWasm(source?: WasmSource): Promise<WebAssembly.Module>;
+export function createLipSync(context: AudioContext, options?: LipSyncOptions): Promise<LipSync>;
+export function createPcmAnalyzer(options: PcmOptions): Promise<PcmAnalyzer>;
+export function analyzeAudio(audio: AudioBuffer, options?: AnalysisOptions): Promise<Frame[]>;
+
+export type Track = "mouth" | "face" | "body";
+
+export interface ProfileSpec {
+  readonly mappings: readonly {
+    readonly id: string;
+    readonly track: Track;
+    readonly terms: readonly { readonly source: ParameterName; readonly scale: number }[];
+    readonly offset: number;
+    readonly min: number;
+    readonly max: number;
+  }[];
+  readonly couplings?: readonly {
+    readonly target: string;
+    readonly driver: ParameterName;
+    readonly strength: number;
+  }[];
+  readonly sum_limits?: readonly { readonly targets: readonly string[]; readonly limit: number }[];
+}
+
+export declare const LIVE2D_PROFILE: ProfileSpec;
+export declare const VRM0_PROFILE: ProfileSpec;
+export declare const VRM1_PROFILE: ProfileSpec;
+
+export interface ProfileOptions {
+  tracks?: "all" | Track | readonly Track[];
+}
+
+export declare class Profile {
+  private constructor();
+  static prepare(spec: ProfileSpec, options?: ProfileOptions): Profile;
+  static fromJson(json: string, options?: ProfileOptions): Profile;
+  static live2d(options?: ProfileOptions): Profile;
+  static vrm0(options?: ProfileOptions): Profile;
+  static vrm1(options?: ProfileOptions): Profile;
+  /** Destination IDs belonging to the selected tracks, in profile order. */
+  readonly ids: readonly string[];
+  apply(frame: Pick<Frame, "weights">, write: (id: string, value: number) => void): void;
+  map(frame: Pick<Frame, "weights">, into?: Record<string, number>): Record<string, number>;
+}

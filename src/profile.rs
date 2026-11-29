@@ -213,19 +213,14 @@ impl Profile {
         Self::prepare(ProfileSpec::live2d()).expect("valid Cubism defaults")
     }
 
-    /// Prepares the VRM 1.0 retargeting preset.
-    pub fn vrm() -> Self {
-        Self::prepare(ProfileSpec::vrm()).expect("valid VRM defaults")
-    }
-
     /// Prepares the VRM 0.x retargeting preset.
     pub fn vrm0() -> Self {
         Self::prepare(ProfileSpec::vrm0()).expect("valid VRM 0.x defaults")
     }
 
-    /// Alias for [`Self::vrm`].
+    /// Prepares the VRM 1.0 retargeting preset.
     pub fn vrm1() -> Self {
-        Self::vrm()
+        Self::prepare(ProfileSpec::vrm1()).expect("valid VRM 1.0 defaults")
     }
 }
 
@@ -290,19 +285,14 @@ impl ProfileSpec {
         }
     }
 
-    /// Returns the VRM 1.0 retargeting preset.
-    pub fn vrm() -> Self {
-        Self::vrm_with(["aa", "ih", "ou", "ee", "oh"], "happy", true)
-    }
-
     /// Returns the VRM 0.x retargeting preset.
     pub fn vrm0() -> Self {
         Self::vrm_with(["a", "i", "u", "e", "o"], "joy", false)
     }
 
-    /// Alias for [`Self::vrm`].
+    /// Returns the VRM 1.0 retargeting preset.
     pub fn vrm1() -> Self {
-        Self::vrm()
+        Self::vrm_with(["aa", "ih", "ou", "ee", "oh"], "happy", true)
     }
 
     fn vrm_with(ids: [&str; 5], smile_id: &str, include_surprise: bool) -> Self {

@@ -1,33 +1,46 @@
 //! Standalone WebAssembly AudioWorklet and offline PCM runtime for pyoko.
 
 use std::alloc::{Layout, alloc, dealloc};
+use std::{cell::Cell, rc::Rc};
 
 use pyoko_core::{
-    AcousticFrame, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Persona,
-    frontend::FEATURE_COUNT, rig::PARAMETER_COUNT,
+    AcousticFrame, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro, Parameter, Persona,
+    frontend::{FEATURE_COUNT, MAX_LOOKAHEAD, SCALAR_COUNT},
+    rig::{PARAMETER_COUNT, TICK_SECONDS},
 };
 
 pub const WORKLET_CAPACITY: usize = 4096;
-pub const FRAME_WORDS: usize = 2 + PARAMETER_COUNT + 3;
+pub const FRAME_WORDS: usize = 2 + PARAMETER_COUNT + 3 + 1;
 pub const PAIR_WORDS: usize = FRAME_WORDS * 2;
 
-enum WasmFrontend {
+enum Estimator {
     Micro(Box<Micro>),
     Dsp(Dsp),
 }
 
+struct WasmFrontend {
+    estimator: Estimator,
+    level: Rc<Cell<f32>>,
+    levels: [f32; MAX_LOOKAHEAD + 1],
+    cursor: usize,
+}
+
 impl Frontend for WasmFrontend {
     fn lookahead(&self) -> usize {
-        match self {
-            Self::Micro(micro) => micro.lookahead(),
-            Self::Dsp(dsp) => dsp.lookahead(),
+        match &self.estimator {
+            Estimator::Micro(micro) => micro.lookahead(),
+            Estimator::Dsp(dsp) => dsp.lookahead(),
         }
     }
 
     fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        match self {
-            Self::Micro(micro) => micro.infer(features),
-            Self::Dsp(dsp) => dsp.infer(features),
+        let window = self.lookahead() + 1;
+        self.levels[self.cursor] = features[FEATURE_COUNT - SCALAR_COUNT];
+        self.cursor = (self.cursor + 1) % window;
+        self.level.set(self.levels[self.cursor]);
+        match &mut self.estimator {
+            Estimator::Micro(micro) => micro.infer(features),
+            Estimator::Dsp(dsp) => dsp.infer(features),
         }
     }
 }
@@ -35,10 +48,17 @@ impl Frontend for WasmFrontend {
 pub struct WasmEngine {
     engine: Engine<WasmFrontend>,
     pcm: [f32; WORKLET_CAPACITY],
-    out: [u32; PAIR_WORDS],
+    input_gain: f32,
+    output: FrameOutput,
 }
 
-fn pack_frame(frame: Frame, out: &mut [u32]) {
+struct FrameOutput {
+    words: [u32; PAIR_WORDS],
+    level: Rc<Cell<f32>>,
+    smoothing_alpha: f32,
+}
+
+fn pack_frame(frame: Frame, level: f32, out: &mut [u32]) {
     out[0] = frame.tick as u32;
     out[1] = (frame.tick >> 32) as u32;
     for (dst, value) in out[2..2 + PARAMETER_COUNT].iter_mut().zip(frame.values) {
@@ -47,36 +67,73 @@ fn pack_frame(frame: Frame, out: &mut [u32]) {
     out[2 + PARAMETER_COUNT] = frame.sprite.mouth as u32;
     out[3 + PARAMETER_COUNT] = u32::from(frame.sprite.eyes_closed);
     out[4 + PARAMETER_COUNT] = frame.sprite.dialogue as u32;
+    out[FRAME_WORDS - 1] = level.to_bits();
+}
+
+impl FrameOutput {
+    fn push(&mut self, frame: Frame) {
+        let (previous, current) = self.words.split_at_mut(FRAME_WORDS);
+        previous.copy_from_slice(current);
+        pack_frame(frame, self.level.get(), current);
+        if self.smoothing_alpha < 1.0 {
+            for parameter in [Parameter::JawOpen, Parameter::LipSeal]
+                .into_iter()
+                .chain(Parameter::VOWELS)
+            {
+                let index = parameter as usize + 2;
+                let old = f32::from_bits(previous[index]);
+                let new = f32::from_bits(current[index]);
+                current[index] = (old + self.smoothing_alpha * (new - old)).to_bits();
+            }
+        }
+    }
 }
 
 impl WasmEngine {
-    fn create(sample_rate: u32, frontend: WasmFrontend, persona: u32) -> *mut Self {
+    fn create(sample_rate: u32, estimator: Estimator, persona: u32) -> *mut Self {
         let Ok(persona) = Persona::try_from(persona) else {
             return std::ptr::null_mut();
+        };
+        let level = Rc::new(Cell::new(0.0));
+        let frontend = WasmFrontend {
+            estimator,
+            level: Rc::clone(&level),
+            levels: [0.0; MAX_LOOKAHEAD + 1],
+            cursor: 0,
         };
         Engine::with_frontend(sample_rate, frontend, persona).map_or(
             std::ptr::null_mut(),
             |engine| {
-                let mut instance = Self {
+                let mut output = FrameOutput {
+                    words: [0; PAIR_WORDS],
+                    level,
+                    smoothing_alpha: 1.0,
+                };
+                let pair = engine.frames();
+                pack_frame(pair.previous, 0.0, &mut output.words[..FRAME_WORDS]);
+                pack_frame(pair.current, 0.0, &mut output.words[FRAME_WORDS..]);
+                Box::into_raw(Box::new(Self {
                     engine,
                     pcm: [0.0; WORKLET_CAPACITY],
-                    out: [0; PAIR_WORDS],
-                };
-                instance.sync_out();
-                Box::into_raw(Box::new(instance))
+                    input_gain: 1.0,
+                    output,
+                }))
             },
         )
     }
 
-    fn sync_out(&mut self) {
-        let pair = self.engine.frames();
-        pack_frame(pair.previous, &mut self.out[..FRAME_WORDS]);
-        pack_frame(pair.current, &mut self.out[FRAME_WORDS..]);
+    fn apply_input_gain(&mut self, len: usize) {
+        if self.input_gain != 1.0 {
+            for sample in &mut self.pcm[..len] {
+                *sample *= self.input_gain;
+            }
+        }
     }
 }
 
 unsafe fn collect_batch(
     engine: &mut Engine<WasmFrontend>,
+    output: &mut FrameOutput,
     out_frames: *mut u32,
     max_frames: usize,
     drive: impl FnOnce(&mut Engine<WasmFrontend>, &mut dyn FnMut(Frame)),
@@ -94,8 +151,9 @@ unsafe fn collect_batch(
     let mut written = 0_usize;
     let mut overflow = false;
     drive(engine, &mut |frame| {
+        output.push(frame);
         if let Some(slot) = out.get_mut(written * FRAME_WORDS..(written + 1) * FRAME_WORDS) {
-            pack_frame(frame, slot);
+            slot.copy_from_slice(&output.words[FRAME_WORDS..]);
             written += 1;
         } else {
             overflow = true;
@@ -137,14 +195,14 @@ pub extern "C" fn engine_create(sample_rate: u32, frontend: u32, persona: u32) -
         0 => {
             #[cfg(feature = "bundled-weights")]
             {
-                WasmFrontend::Micro(Box::default())
+                Estimator::Micro(Box::default())
             }
             #[cfg(not(feature = "bundled-weights"))]
             {
                 return std::ptr::null_mut();
             }
         }
-        1 => WasmFrontend::Dsp(Dsp),
+        1 => Estimator::Dsp(Dsp),
         _ => return std::ptr::null_mut(),
     };
     WasmEngine::create(sample_rate, frontend, persona)
@@ -166,7 +224,7 @@ pub unsafe extern "C" fn engine_create_with_weights(
     let Ok(micro) = Micro::from_bytes(bytes) else {
         return std::ptr::null_mut();
     };
-    WasmEngine::create(sample_rate, WasmFrontend::Micro(Box::new(micro)), persona)
+    WasmEngine::create(sample_rate, Estimator::Micro(Box::new(micro)), persona)
 }
 
 /// # Safety
@@ -189,7 +247,7 @@ pub unsafe extern "C" fn engine_pcm_ptr(handle: *mut WasmEngine) -> *mut f32 {
 /// Handle must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn engine_out_ptr(handle: *const WasmEngine) -> *const u32 {
-    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.out.as_ptr())
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.output.words.as_ptr())
 }
 
 /// Pushes `len` mono PCM samples from the staging buffer for AudioWorklet quanta.
@@ -207,14 +265,13 @@ pub unsafe extern "C" fn engine_push(handle: *mut WasmEngine, len: usize) -> i32
     if len == 0 {
         return 0;
     }
+    handle.apply_input_gain(len);
     let mut updated = false;
-    handle.engine.push(&handle.pcm[..len], |_| updated = true);
-    if updated {
-        handle.sync_out();
-        1
-    } else {
-        0
-    }
+    handle.engine.push(&handle.pcm[..len], |frame| {
+        handle.output.push(frame);
+        updated = true;
+    });
+    i32::from(updated)
 }
 
 /// Flushes lookahead frames at stream end for AudioWorklet quanta.
@@ -227,13 +284,11 @@ pub unsafe extern "C" fn engine_flush(handle: *mut WasmEngine) -> i32 {
         return -1;
     };
     let mut updated = false;
-    handle.engine.flush(|_| updated = true);
-    if updated {
-        handle.sync_out();
-        1
-    } else {
-        0
-    }
+    handle.engine.flush(|frame| {
+        handle.output.push(frame);
+        updated = true;
+    });
+    i32::from(updated)
 }
 
 /// Pushes `len` mono PCM samples and writes every emitted 10 ms frame sequentially into `out_frames`.
@@ -256,19 +311,19 @@ pub unsafe extern "C" fn engine_push_batch(
     if len == 0 {
         return 0;
     }
+    handle.apply_input_gain(len);
     let pcm = &handle.pcm[..len];
-    let written = unsafe {
+    unsafe {
         collect_batch(
             &mut handle.engine,
+            &mut handle.output,
             out_frames,
             max_frames,
             |engine, mut emit| {
                 engine.push(pcm, &mut emit);
             },
         )
-    };
-    handle.sync_out();
-    written
+    }
 }
 
 /// Flushes buffered lookahead frames sequentially into `out_frames`.
@@ -284,18 +339,35 @@ pub unsafe extern "C" fn engine_flush_batch(
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    let written = unsafe {
+    unsafe {
         collect_batch(
             &mut handle.engine,
+            &mut handle.output,
             out_frames,
             max_frames,
             |engine, mut emit| {
                 engine.flush(&mut emit);
             },
         )
-    };
-    handle.sync_out();
-    written
+    }
+}
+
+/// # Safety
+/// Handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engine_configure(
+    handle: *mut WasmEngine,
+    input_gain: f32,
+    mouth_smoothing: f32,
+) {
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        handle.input_gain = input_gain;
+        handle.output.smoothing_alpha = if mouth_smoothing > 0.0 {
+            1.0 - (-(TICK_SECONDS as f32) / mouth_smoothing).exp()
+        } else {
+            1.0
+        };
+    }
 }
 
 /// # Safety

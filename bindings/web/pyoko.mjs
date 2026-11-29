@@ -1,47 +1,19 @@
 import {
   clampUnit,
-  createFrameView,
-  Dialogue,
+  createFrame,
   DialogueEvent,
   DialogueNames,
   Frontend,
-  Mouth,
   MouthNames,
-  Parameters,
   Persona,
   resolveEnum,
-  resolveTracks,
-  Tracks,
   WORKLET_LAYOUT,
   writeFrameWordSlice,
   writePairToFrame,
 } from "./protocol.mjs";
-import {
-  createRetargeter,
-  LIVE2D_PROFILE,
-  ProfileRetargeter,
-  VRM0_PROFILE,
-  VRM1_PROFILE,
-  VRM_PROFILE,
-} from "./retargeter.mjs";
 
-export {
-  createRetargeter,
-  Dialogue,
-  DialogueEvent,
-  DialogueNames,
-  Frontend,
-  LIVE2D_PROFILE,
-  Mouth,
-  MouthNames,
-  Parameters,
-  Persona,
-  ProfileRetargeter,
-  Tracks,
-  VRM0_PROFILE,
-  VRM1_PROFILE,
-  VRM_PROFILE,
-};
+export { createFrame, Parameters } from "./protocol.mjs";
+export { LIVE2D_PROFILE, Profile, VRM0_PROFILE, VRM1_PROFILE } from "./retargeter.mjs";
 
 const {
   FRAME_WORDS,
@@ -58,7 +30,7 @@ const DEFAULT_WORKLET_URL = new URL("./pyoko-worklet.mjs", import.meta.url);
 const moduleCache = new Map();
 
 /** Fetch and compile `pyoko.wasm` cleanly with URL-keyed deduplication. */
-export function loadPyokoWasm(source = DEFAULT_WASM_URL) {
+export function loadWasm(source = DEFAULT_WASM_URL) {
   if (source instanceof WebAssembly.Module) return Promise.resolve(source);
   if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
     return WebAssembly.compile(source);
@@ -97,22 +69,20 @@ async function resolveWeights(weights) {
 }
 
 function validateSampleRate(rate) {
-  if (!Number.isFinite(rate) || rate < 8_000 || rate > 192_000) {
+  if (!Number.isInteger(rate) || rate < 8_000 || rate > 192_000) {
     throw new RangeError(`Pyoko supports 8,000–192,000 Hz audio (got ${rate})`);
   }
 }
 
 function createWasmEngineHandle(api, { sampleRate, frontend, persona, weightsBytes }) {
-  const frontendId = resolveEnum(frontend, Frontend, "frontend");
-  const personaId = resolveEnum(persona, Persona, "persona");
   if (!weightsBytes) {
-    return api.engine_create(sampleRate, frontendId, personaId);
+    return api.engine_create(sampleRate, frontend, persona);
   }
   const ptr = api.wasm_alloc(weightsBytes.length);
   if (!ptr) throw new Error("Failed to allocate WASM staging buffer for model weights");
   try {
     new Uint8Array(api.memory.buffer, ptr, weightsBytes.length).set(weightsBytes);
-    return api.engine_create_with_weights(sampleRate, ptr, weightsBytes.length, personaId);
+    return api.engine_create_with_weights(sampleRate, ptr, weightsBytes.length, persona);
   } finally {
     api.wasm_free(ptr, weightsBytes.length);
   }
@@ -147,44 +117,57 @@ function awaitWorkletReady(node) {
   });
 }
 
-/**
- * Real-time Web Audio worklet engine extending `EventTarget`.
- * Emits `mouthchange`, `dialoguechange`, and `blink` events on discrete transitions while
- * providing lock-free interpolated sampling for `requestAnimationFrame` render loops.
- */
-export class PyokoEngine extends EventTarget {
+function resolveSettings({ inputGain = 1, mouthSmoothing = 0 } = {}) {
+  if (!Number.isFinite(inputGain) || inputGain < 0 || inputGain > 16) {
+    throw new RangeError("Pyoko inputGain must be between 0 and 16");
+  }
+  if (!Number.isFinite(mouthSmoothing) || mouthSmoothing < 0 || mouthSmoothing > 1) {
+    throw new RangeError("Pyoko mouthSmoothing must be between 0 and 1 seconds");
+  }
+  return { inputGain, mouthSmoothing };
+}
+
+function encodeEmotion({ warmth = 0, tension = 0, surprise = 0 } = {}) {
+  return { warmth: clampUnit(warmth), tension: clampUnit(tension), surprise: clampUnit(surprise) };
+}
+
+async function resolveEngineOptions({ frontend = "micro", persona = "balanced", weights } = {}) {
+  const frontendId = resolveEnum(frontend, Frontend, "frontend");
+  const personaId = resolveEnum(persona, Persona, "persona");
+  if (weights !== undefined && frontendId !== Frontend.micro) {
+    throw new RangeError("Pyoko model weights require the micro frontend");
+  }
+  return { frontend: frontendId, persona: personaId, weightsBytes: await resolveWeights(weights) };
+}
+
+class LipSync extends EventTarget {
   #context;
   #node;
-  #transport;
   #mailbox;
-  #staging;
-  #pair;
-  #values;
+  #staging = new Int32Array(PAIR_WORDS);
+  #pair = new Int32Array(PAIR_WORDS);
+  #values = new Float32Array(this.#pair.buffer);
   #portOriginLow = 0;
   #portOriginHigh = 0;
   #portStarted = false;
   #resolveDispose = null;
   #disposePromise = null;
-  #profile = null;
-  #ownedNodes = [];
-  #silentSink = null;
-  #frameView = createFrameView();
+  #sources = new Map();
+  #sink = null;
+  #tuning;
 
-  constructor({ context, node, mailbox, initialProfile }) {
+  constructor(context, node, mailbox, tuning) {
     super();
     this.#context = context;
     this.#node = node;
     this.#mailbox = mailbox;
-    this.#transport = mailbox ? "sab" : "port";
-    this.#staging = new Int32Array(PAIR_WORDS);
-    this.#pair = new Int32Array(PAIR_WORDS);
-    this.#values = new Float32Array(this.#pair.buffer);
-    if (initialProfile !== undefined) {
-      this.#profile = createRetargeter(initialProfile);
-    }
-
+    this.#tuning = tuning;
     node.port.onmessage = ({ data }) => {
-      if (!data) return;
+      if (data?.kind === "disposed") {
+        this.#resolveDispose?.();
+        return;
+      }
+      if (!data || this.#disposePromise) return;
       if (data.kind === "frames") {
         this.#pair.set(data.words.subarray(0, PAIR_WORDS));
         this.#portOriginLow = data.words[PAIR_WORDS];
@@ -195,162 +178,133 @@ export class PyokoEngine extends EventTarget {
           data;
         if (mouthChanged) {
           this.dispatchEvent(new CustomEvent("mouthchange", {
-            detail: { tick, mouth, mouthName: MouthNames[mouth] ?? "closed" },
+            detail: { tick, mouth: MouthNames[mouth] ?? "closed" },
           }));
         }
         if (dialogueChanged) {
           this.dispatchEvent(new CustomEvent("dialoguechange", {
-            detail: { tick, dialogue, dialogueName: DialogueNames[dialogue] ?? "listening" },
+            detail: { tick, dialogue: DialogueNames[dialogue] ?? "listening" },
           }));
         }
         if (eyesChanged) {
-          this.dispatchEvent(new CustomEvent("blink", {
-            detail: { tick, eyesClosed },
-          }));
+          this.dispatchEvent(new CustomEvent("blink", { detail: { tick, eyesClosed } }));
         }
-      } else if (data.kind === "disposed" && this.#resolveDispose) {
-        this.#resolveDispose();
-        this.#resolveDispose = null;
       }
     };
-  }
-
-  get node() {
-    return this.#node;
-  }
-
-  get transport() {
-    return this.#transport;
-  }
-
-  get profile() {
-    return this.#profile;
+    node.onprocessorerror = () => this.dispatchEvent(new Event("processorerror"));
   }
 
   get disposed() {
     return this.#disposePromise !== null;
   }
 
-  on(type, listener, options) {
-    this.addEventListener(type, listener, options);
-    return () => this.removeEventListener(type, listener, options);
-  }
-
-  createProfile(spec = "live2d") {
-    return createRetargeter(spec);
-  }
-
-  useProfile(spec = "live2d") {
-    const next = createRetargeter(spec);
-    this.#profile?.dispose();
-    this.#profile = next;
-    return next;
-  }
-
-  connect(input, destination) {
+  /** Attach a silent analysis branch and return a function that detaches it. */
+  attach(input) {
     this.#ensureActive();
-    if (typeof MediaStream !== "undefined" && input instanceof MediaStream) {
-      const source = this.#context.createMediaStreamSource(input);
-      this.#ownedNodes.push(source);
-      source.connect(this.#node);
-    } else if (input && typeof input.connect === "function") {
-      input.connect(this.#node);
-    } else {
-      throw new TypeError("Expected an AudioNode or MediaStream");
+    if (this.#sources.has(input)) return this.#sources.get(input);
+    const source = typeof MediaStream !== "undefined" && input instanceof MediaStream
+      ? this.#context.createMediaStreamSource(input)
+      : input;
+    if (
+      !source || typeof source.connect !== "function" || typeof source.disconnect !== "function"
+    ) {
+      throw new TypeError("Pyoko attach expects an AudioNode or MediaStream");
     }
-    if (destination) {
-      this.#node.connect(destination);
-    } else if (this.#context.destination && typeof this.#context.createGain === "function") {
-      if (!this.#silentSink) {
+
+    source.connect(this.#node);
+    const detach = () => {
+      if (this.#sources.get(input) !== detach) return;
+      try {
+        source.disconnect(this.#node);
+      } catch (err) {
+        if (err?.name !== "InvalidAccessError") throw err;
+      }
+      this.#sources.delete(input);
+    };
+    this.#sources.set(input, detach);
+    if (!this.#sink) {
+      try {
         const sink = this.#context.createGain();
         sink.gain.value = 0;
-        sink.connect(this.#context.destination);
         this.#node.connect(sink);
-        this.#ownedNodes.push(sink);
-        this.#silentSink = sink;
+        sink.connect(this.#context.destination);
+        this.#sink = sink;
+      } catch (err) {
+        this.#node.disconnect();
+        detach();
+        throw err;
       }
     }
-    return this;
+    return detach;
   }
 
-  event(event) {
+  setDialogue(mode) {
+    this.#sendDialogue(mode);
+  }
+
+  setPartnerSpeaking(speaking) {
+    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped");
+  }
+
+  #sendDialogue(event) {
     this.#ensureActive();
     this.#node.port.postMessage({
       kind: "event",
-      event: resolveEnum(event, DialogueEvent, "event"),
+      event: resolveEnum(event, DialogueEvent, "dialogue"),
     });
   }
 
-  speak() {
-    this.event(DialogueEvent.speak);
-  }
-
-  listen() {
-    this.event(DialogueEvent.listen);
-  }
-
-  think() {
-    this.event(DialogueEvent.think);
-  }
-
-  interrupt() {
-    this.event(DialogueEvent.interrupt);
-  }
-
-  automatic() {
-    this.event(DialogueEvent.automatic);
-  }
-
-  partner(speaking = true) {
-    this.event(speaking ? DialogueEvent.partnerStarted : DialogueEvent.partnerStopped);
-  }
-
-  setEmotion({ warmth = 0, tension = 0, surprise = 0 } = {}) {
+  setEmotion(emotion) {
     this.#ensureActive();
-    this.#node.port.postMessage({
-      kind: "emotion",
-      warmth: clampUnit(warmth),
-      tension: clampUnit(tension),
-      surprise: clampUnit(surprise),
-    });
+    this.#node.port.postMessage({ kind: "emotion", ...encodeEmotion(emotion) });
   }
 
-  sample(audioRelativeSeconds, outFrame = this.#frameView) {
-    return this.#pullFrames(audioRelativeSeconds, outFrame);
+  configure(options) {
+    this.#ensureActive();
+    const settings = resolveSettings({ ...this.#tuning, ...options });
+    this.#node.port.postMessage({ kind: "configure", ...settings });
+    this.#tuning = settings;
   }
 
-  snapshot(audioRelativeSeconds) {
-    return this.#pullFrames(audioRelativeSeconds, createFrameView());
+  /** Read at the audio clock, optionally reusing a caller-owned frame. */
+  read(frame = createFrame()) {
+    this.#ensureActive();
+    return this.#pullFrames(undefined, frame);
   }
 
-  sampleProfile(tracks = Tracks.all, audioRelativeSeconds, out) {
-    const profile = this.#requireProfile();
-    return profile.apply(this.sample(audioRelativeSeconds), resolveTracks(tracks), out);
-  }
-
-  applyProfile(visitor, tracks = Tracks.all, audioRelativeSeconds) {
-    const profile = this.#requireProfile();
-    profile.applyEach(this.sample(audioRelativeSeconds), visitor, resolveTracks(tracks));
+  sample(seconds, frame = createFrame()) {
+    this.#ensureActive();
+    if (!Number.isFinite(seconds)) {
+      throw new RangeError("Pyoko frame time must be finite");
+    }
+    return this.#pullFrames(seconds, frame);
   }
 
   dispose() {
     if (this.#disposePromise) return this.#disposePromise;
-    if (this.#context?.state === "closed") {
-      this.#disposePromise = Promise.resolve();
-      this.#cleanup();
-      return this.#disposePromise;
-    }
-    this.#disposePromise = new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.#resolveDispose = null;
-        resolve();
-      }, 250);
-      this.#resolveDispose = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      this.#node.port.postMessage({ kind: "dispose" });
-    }).finally(() => this.#cleanup());
+    const acknowledgement = this.#context.state === "closed"
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.#resolveDispose = null;
+          resolve();
+        }, 250);
+        this.#resolveDispose = () => {
+          clearTimeout(timer);
+          this.#resolveDispose = null;
+          resolve();
+        };
+        this.#node.port.postMessage({ kind: "dispose" });
+      });
+    this.#disposePromise = acknowledgement.finally(() => {
+      for (const detach of this.#sources.values()) detach();
+      this.#node.disconnect();
+      this.#sink?.disconnect();
+      this.#sink = null;
+      this.#node.onprocessorerror = null;
+      this.#node.port.onmessage = null;
+      this.#node.port.close();
+    });
     return this.#disposePromise;
   }
 
@@ -358,26 +312,8 @@ export class PyokoEngine extends EventTarget {
     return this.dispose();
   }
 
-  #cleanup() {
-    for (const owned of this.#ownedNodes) {
-      owned.disconnect();
-    }
-    this.#ownedNodes.length = 0;
-    this.#silentSink = null;
-    this.#node.disconnect();
-    this.#profile?.dispose();
-    this.#profile = null;
-  }
-
   #ensureActive() {
-    if (this.#disposePromise) throw new Error("Pyoko engine has been disposed");
-  }
-
-  #requireProfile() {
-    if (!this.#profile) {
-      throw new Error("No profile attached to Pyoko engine; pass `profile` or call `useProfile`");
-    }
-    return this.#profile;
+    if (this.disposed) throw new Error("Pyoko lip sync has been disposed");
   }
 
   #pullFrames(audioRelativeSeconds, targetFrame) {
@@ -415,16 +351,15 @@ export class PyokoEngine extends EventTarget {
   }
 }
 
-/**
- * Offline / TTS batch PCM analyzer backed by standalone `pyoko.wasm`.
- */
-export class OfflineAnalyzer {
+class PcmAnalyzer {
   #api;
   #handle;
   #sampleRate;
   #outPtr;
   #outCapFrames;
   #pcmPtr;
+  #finished = false;
+  #tuning;
 
   constructor(api, handle, sampleRate) {
     this.#api = api;
@@ -447,133 +382,74 @@ export class OfflineAnalyzer {
     return this.#handle === 0;
   }
 
-  event(event) {
-    this.#ensureActive();
-    if (this.#api.engine_event(this.#handle, resolveEnum(event, DialogueEvent, "event")) !== 0) {
-      throw new Error("Pyoko offline event failed");
+  setDialogue(mode) {
+    this.#sendDialogue(mode);
+  }
+
+  setPartnerSpeaking(speaking) {
+    this.#sendDialogue(speaking ? "partnerStarted" : "partnerStopped");
+  }
+
+  #sendDialogue(event) {
+    this.#ensureOpen();
+    this.#api.engine_event(this.#handle, resolveEnum(event, DialogueEvent, "dialogue"));
+  }
+
+  setEmotion(emotion) {
+    this.#ensureOpen();
+    const { warmth, tension, surprise } = encodeEmotion(emotion);
+    this.#api.engine_emotion(this.#handle, warmth, tension, surprise);
+  }
+
+  configure(options) {
+    this.#ensureOpen();
+    const settings = resolveSettings({ ...this.#tuning, ...options });
+    const { inputGain, mouthSmoothing } = settings;
+    this.#api.engine_configure(this.#handle, inputGain, mouthSmoothing);
+    this.#tuning = settings;
+  }
+
+  push(pcm) {
+    this.#ensureOpen();
+    if (!(pcm instanceof Float32Array)) {
+      throw new TypeError("Pyoko push expects mono PCM in a Float32Array");
     }
-  }
-
-  speak() {
-    this.event(DialogueEvent.speak);
-  }
-
-  listen() {
-    this.event(DialogueEvent.listen);
-  }
-
-  think() {
-    this.event(DialogueEvent.think);
-  }
-
-  interrupt() {
-    this.event(DialogueEvent.interrupt);
-  }
-
-  automatic() {
-    this.event(DialogueEvent.automatic);
-  }
-
-  partner(speaking = true) {
-    this.event(speaking ? DialogueEvent.partnerStarted : DialogueEvent.partnerStopped);
-  }
-
-  setEmotion({ warmth = 0, tension = 0, surprise = 0 } = {}) {
-    this.#ensureActive();
-    this.#api.engine_emotion(
-      this.#handle,
-      clampUnit(warmth),
-      clampUnit(tension),
-      clampUnit(surprise),
-    );
-  }
-
-  push(pcm, emit) {
-    this.#ensureActive();
-    const samples = pcm instanceof Float32Array ? pcm : new Float32Array(pcm);
-    const collected = emit ? null : [];
-    const sink = emit ?? ((frame) => collected.push(frame));
-    for (let offset = 0; offset < samples.length; offset += CAPACITY) {
-      const count = Math.min(CAPACITY, samples.length - offset);
-      const buffer = this.#api.memory.buffer;
-      const pcmView = new Float32Array(buffer, this.#pcmPtr, CAPACITY);
-      if (offset === 0 && samples.length <= CAPACITY) {
-        pcmView.set(samples);
-      } else {
-        pcmView.set(samples.subarray(offset, offset + count));
-      }
+    const frames = [];
+    for (let offset = 0; offset < pcm.length; offset += CAPACITY) {
+      const count = Math.min(CAPACITY, pcm.length - offset);
+      const pcmView = new Float32Array(this.#api.memory.buffer, this.#pcmPtr, count);
+      pcmView.set(pcm.subarray(offset, offset + count));
       const emitted = this.#api.engine_push_batch(
         this.#handle,
         count,
         this.#outPtr,
         this.#outCapFrames,
       );
-      if (emitted < 0) throw new Error("Pyoko offline push failed");
-      this.#drain(emitted, sink);
+      if (emitted < 0) throw new Error("Pyoko PCM push failed");
+      this.#drain(emitted, frames);
     }
-    return collected ?? [];
+    return frames;
   }
 
-  flush(emit) {
+  finish() {
     this.#ensureActive();
-    const collected = emit ? null : [];
-    const sink = emit ?? ((frame) => collected.push(frame));
-    const emitted = this.#api.engine_flush_batch(
-      this.#handle,
-      this.#outPtr,
-      this.#outCapFrames,
-    );
-    if (emitted < 0) throw new Error("Pyoko offline flush failed");
-    this.#drain(emitted, sink);
-    return collected ?? [];
-  }
-
-  analyze(pcmOrAudioBuffer) {
-    this.#ensureActive();
-    let mono;
-    if (
-      pcmOrAudioBuffer instanceof Float32Array || Array.isArray(pcmOrAudioBuffer)
-      || ArrayBuffer.isView(pcmOrAudioBuffer)
-    ) {
-      mono = pcmOrAudioBuffer instanceof Float32Array
-        ? pcmOrAudioBuffer
-        : new Float32Array(pcmOrAudioBuffer);
-    } else if (
-      pcmOrAudioBuffer
-      && typeof pcmOrAudioBuffer.numberOfChannels === "number"
-      && typeof pcmOrAudioBuffer.getChannelData === "function"
-    ) {
-      const channels = pcmOrAudioBuffer.numberOfChannels;
-      if (channels === 1) {
-        mono = pcmOrAudioBuffer.getChannelData(0);
-      } else {
-        mono = new Float32Array(pcmOrAudioBuffer.length);
-        for (let c = 0; c < channels; c++) {
-          const data = pcmOrAudioBuffer.getChannelData(c);
-          for (let i = 0; i < mono.length; i++) mono[i] += data[i];
-        }
-        const inv = 1 / channels;
-        for (let i = 0; i < mono.length; i++) mono[i] *= inv;
-      }
-    } else {
-      throw new TypeError("analyze expects a Float32Array or Web Audio AudioBuffer");
-    }
+    if (this.#finished) return [];
+    const emitted = this.#api.engine_flush_batch(this.#handle, this.#outPtr, this.#outCapFrames);
+    if (emitted < 0) throw new Error("Pyoko PCM finish failed");
+    this.#finished = true;
     const frames = [];
-    this.push(mono, (frame) => frames.push(frame));
-    this.flush((frame) => frames.push(frame));
+    this.#drain(emitted, frames);
     return frames;
   }
 
   dispose() {
-    if (!this.#handle) return;
+    if (this.disposed) return;
     this.#api.wasm_free(
       this.#outPtr,
       this.#outCapFrames * FRAME_WORDS * Int32Array.BYTES_PER_ELEMENT,
     );
     this.#api.engine_destroy(this.#handle);
     this.#handle = 0;
-    this.#outPtr = 0;
-    this.#pcmPtr = 0;
   }
 
   [Symbol.dispose]() {
@@ -581,97 +457,123 @@ export class OfflineAnalyzer {
   }
 
   #ensureActive() {
-    if (!this.#handle) throw new Error("Pyoko offline analyzer has been disposed");
+    if (this.disposed) throw new Error("Pyoko PCM analyzer has been disposed");
   }
 
-  #drain(count, sink) {
+  #ensureOpen() {
+    this.#ensureActive();
+    if (this.#finished) throw new Error("Pyoko PCM stream has already finished");
+  }
+
+  #drain(count, frames) {
     if (count === 0) return;
     const buffer = this.#api.memory.buffer;
-    const byteLen = count * FRAME_WORDS * Int32Array.BYTES_PER_ELEMENT;
-    const words = new Int32Array(buffer, this.#outPtr, byteLen / 4);
-    const floats = new Float32Array(buffer, this.#outPtr, byteLen / 4);
+    const words = new Int32Array(buffer, this.#outPtr, count * FRAME_WORDS);
+    const floats = new Float32Array(buffer, this.#outPtr, count * FRAME_WORDS);
     for (let i = 0; i < count; i++) {
-      sink(writeFrameWordSlice(words, floats, i * FRAME_WORDS, createFrameView()));
+      frames.push(writeFrameWordSlice(words, floats, i * FRAME_WORDS, createFrame()));
     }
   }
 }
 
-/** Instantiate Pyoko's real-time AudioWorklet engine on `context`. */
-export async function createPyoko(context, {
+/** Create a silent real-time lip-sync analyzer for a browser AudioContext. */
+export async function createLipSync(context, {
   wasm = DEFAULT_WASM_URL,
   workletUrl = DEFAULT_WORKLET_URL,
-  frontend = "micro",
-  persona = "balanced",
-  weights,
-  profile,
-  passthrough = true,
+  tuning,
+  ...engineOptions
 } = {}) {
-  if (!context || context.state === "closed") {
-    throw new Error("Cannot create Pyoko on a missing or closed AudioContext");
+  if (!context?.audioWorklet || context.state === "closed") {
+    throw new Error("Pyoko requires an open AudioContext with AudioWorklet support");
   }
-  const rate = context.sampleRate;
-  validateSampleRate(rate);
-  const frontendId = resolveEnum(frontend, Frontend, "frontend");
-  const personaId = resolveEnum(persona, Persona, "persona");
-  const [module, weightsBytes] = await Promise.all([
-    loadPyokoWasm(wasm),
-    resolveWeights(weights),
+  validateSampleRate(context.sampleRate);
+  const settings = resolveSettings(tuning);
+  const [module, options] = await Promise.all([
+    loadWasm(wasm),
+    resolveEngineOptions(engineOptions),
     context.audioWorklet.addModule(workletUrl),
   ]);
 
-  const useSab = typeof SharedArrayBuffer !== "undefined";
-  const shared = useSab
+  const shared = typeof SharedArrayBuffer !== "undefined"
     ? new SharedArrayBuffer((STARTED_WORD + 1) * Int32Array.BYTES_PER_ELEMENT)
     : null;
-  const mailbox = shared ? new Int32Array(shared) : null;
-  const processorWeights = weightsBytes ? weightsBytes.slice() : undefined;
-
   const node = new AudioWorkletNode(context, "pyoko", {
     channelCount: 1,
     channelCountMode: "explicit",
     outputChannelCount: [1],
-    processorOptions: {
-      module,
-      weightsBytes: processorWeights,
-      mailbox: shared,
-      frontend: frontendId,
-      persona: personaId,
-      passthrough,
-    },
+    processorOptions: { module, mailbox: shared, ...options, ...settings },
   });
 
   try {
     await awaitWorkletReady(node);
+    return new LipSync(context, node, shared ? new Int32Array(shared) : null, settings);
   } catch (err) {
     node.disconnect();
+    node.port.close();
     throw err;
   }
-
-  return new PyokoEngine({ context, node, mailbox, initialProfile: profile });
 }
 
-/** Instantiate an offline / TTS batch lip-sync analyzer backed by `pyoko.wasm`. */
-export async function createOfflineAnalyzer({
+/** Create a streaming analyzer for mono PCM with an explicit sample rate. */
+export async function createPcmAnalyzer({
+  sampleRate,
   wasm = DEFAULT_WASM_URL,
-  sampleRate = 16_000,
-  frontend = "micro",
-  persona = "balanced",
-  weights,
+  tuning,
+  ...engineOptions
 } = {}) {
   validateSampleRate(sampleRate);
-  const [module, weightsBytes] = await Promise.all([
-    loadPyokoWasm(wasm),
-    resolveWeights(weights),
+  const settings = resolveSettings(tuning);
+  const [module, options] = await Promise.all([
+    loadWasm(wasm),
+    resolveEngineOptions(engineOptions),
   ]);
-  const instance = await WebAssembly.instantiate(module);
-  const api = instance.exports;
-  const handle = createWasmEngineHandle(api, { sampleRate, frontend, persona, weightsBytes });
+  const { exports: api } = await WebAssembly.instantiate(module);
+  const handle = createWasmEngineHandle(api, { sampleRate, ...options });
   if (!handle) {
     throw new Error(
-      weightsBytes
-        ? "Invalid Pyoko sample rate, persona, or PYKO weights payload"
-        : "Invalid Pyoko sample rate, frontend, or persona (or weights not bundled in WASM)",
+      options.weightsBytes
+        ? "Invalid PYKO weights payload"
+        : "Pyoko engine creation failed (or weights not bundled in WASM)",
     );
   }
-  return new OfflineAnalyzer(api, handle, sampleRate);
+  const analyzer = new PcmAnalyzer(api, handle, sampleRate);
+  analyzer.configure(settings);
+  return analyzer;
+}
+
+/** Analyze one AudioBuffer from time zero using the buffer's own sample rate. */
+export async function analyzeAudio(audio, options) {
+  if (
+    !audio || typeof audio.getChannelData !== "function"
+    || !Number.isInteger(audio.numberOfChannels)
+    || audio.numberOfChannels < 1
+  ) {
+    throw new TypeError("Pyoko analyzeAudio expects an AudioBuffer");
+  }
+  const analyzer = await createPcmAnalyzer({ ...options, sampleRate: audio.sampleRate });
+  try {
+    const channels = Array.from(
+      { length: audio.numberOfChannels },
+      (_, i) => audio.getChannelData(i),
+    );
+    const frames = [];
+    const mixed = channels.length > 1 ? new Float32Array(CAPACITY) : null;
+    for (let offset = 0; offset < audio.length; offset += CAPACITY) {
+      const end = Math.min(offset + CAPACITY, audio.length);
+      let pcm = channels[0].subarray(offset, end);
+      if (mixed) {
+        pcm = mixed.subarray(0, end - offset);
+        for (let i = 0; i < pcm.length; i++) {
+          let sum = 0;
+          for (const channel of channels) sum += channel[offset + i];
+          pcm[i] = sum / channels.length;
+        }
+      }
+      frames.push(...analyzer.push(pcm));
+    }
+    frames.push(...analyzer.finish());
+    return frames;
+  } finally {
+    analyzer.dispose();
+  }
 }

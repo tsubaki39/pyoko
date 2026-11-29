@@ -1,4 +1,4 @@
-import { PARAMETER_INDEX, PARAMETER_MINS, Parameters, resolveTracks, Tracks } from "./protocol.mjs";
+import { PARAMETER_MINS, resolveTracks, Tracks } from "./protocol.mjs";
 
 const MAPPING_KEYS = new Set(["id", "track", "terms", "offset", "min", "max"]);
 const TERM_KEYS = new Set(["source", "scale"]);
@@ -156,8 +156,7 @@ function vrmProfile(vowels, smileId, includeSurprise) {
 }
 
 export const VRM0_PROFILE = vrmProfile(CANONICAL_VOWELS, "joy", false);
-export const VRM_PROFILE = vrmProfile(["aa", "ih", "ou", "ee", "oh"], "happy", true);
-export const VRM1_PROFILE = VRM_PROFILE;
+export const VRM1_PROFILE = vrmProfile(["aa", "ih", "ou", "ee", "oh"], "happy", true);
 
 function assertKnownKeys(obj, allowed, kind) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
@@ -203,7 +202,7 @@ function compileProfile(spec) {
     }
     const compiledTerms = terms.map((term) => {
       assertKnownKeys(term, TERM_KEYS, "term");
-      if (typeof term.source !== "string" || !(term.source in PARAMETER_INDEX)) {
+      if (typeof term.source !== "string" || !Object.hasOwn(PARAMETER_MINS, term.source)) {
         throw new RangeError(
           `Invalid Pyoko profile: unknown source parameter '${String(term.source)}'`,
         );
@@ -211,7 +210,7 @@ function compileProfile(spec) {
       if (!Number.isFinite(term.scale)) {
         throw new RangeError(`Invalid Pyoko profile: non-finite scale on '${id}'`);
       }
-      return { sourceIdx: PARAMETER_INDEX[term.source], scale: Math.fround(term.scale) };
+      return { source: term.source, scale: Math.fround(term.scale) };
     });
     indexById.set(id, idx);
     return {
@@ -231,7 +230,7 @@ function compileProfile(spec) {
         `Invalid Pyoko profile: unknown coupling destination '${String(c.target)}'`,
       );
     }
-    if (typeof c.driver !== "string" || !(c.driver in PARAMETER_INDEX)) {
+    if (typeof c.driver !== "string" || !Object.hasOwn(PARAMETER_MINS, c.driver)) {
       throw new RangeError(`Invalid Pyoko profile: unknown coupling driver '${String(c.driver)}'`);
     }
     if (!Number.isFinite(c.strength) || c.strength < 0 || c.strength > 1) {
@@ -239,7 +238,7 @@ function compileProfile(spec) {
     }
     return {
       index: indexById.get(c.target),
-      driverIdx: PARAMETER_INDEX[c.driver],
+      driver: c.driver,
       strength: Math.fround(c.strength),
     };
   });
@@ -273,57 +272,56 @@ function compileProfile(spec) {
 }
 
 /** Pure-JS canonical parameter retargeter matching Rust `pyoko::profile::Profile`. */
-export class ProfileRetargeter {
+export class Profile {
   #ids;
   #mappings;
   #couplings;
   #sumLimits;
   #result;
-  #disposed = false;
+  #mask;
 
-  constructor(spec = "live2d") {
-    let resolved;
-    if (typeof spec === "string") {
-      if (spec === "live2d") resolved = LIVE2D_PROFILE;
-      else if (spec === "vrm0") resolved = VRM0_PROFILE;
-      else if (spec === "vrm" || spec === "vrm1") resolved = VRM_PROFILE;
-      else throw new RangeError(`Unknown built-in profile: ${spec}`);
-    } else {
-      resolved = spec;
-    }
-    const compiled = compileProfile(resolved);
+  constructor(compiled, tracks) {
     this.#mappings = compiled.mappings;
     this.#couplings = compiled.couplings;
     this.#sumLimits = compiled.sumLimits;
-    this.#ids = Object.freeze(compiled.mappings.map((m) => m.id));
+    this.#mask = resolveTracks(tracks);
+    this.#ids = Object.freeze(
+      compiled.mappings.filter((m) => m.trackBit & this.#mask).map((m) => m.id),
+    );
     this.#result = new Float32Array(compiled.mappings.length);
+  }
+
+  static prepare(spec, { tracks = "all" } = {}) {
+    return new Profile(compileProfile(spec), tracks);
+  }
+
+  static fromJson(json, options) {
+    return Profile.prepare(JSON.parse(json), options);
+  }
+
+  static live2d(options) {
+    return Profile.prepare(LIVE2D_PROFILE, options);
+  }
+
+  static vrm0(options) {
+    return Profile.prepare(VRM0_PROFILE, options);
+  }
+
+  static vrm1(options) {
+    return Profile.prepare(VRM1_PROFILE, options);
   }
 
   get ids() {
     return this.#ids;
   }
 
-  get count() {
-    return this.#ids.length;
-  }
-
-  get disposed() {
-    return this.#disposed;
-  }
-
-  apply(frameOrValues, tracks = Tracks.all, out) {
-    if (this.#disposed) {
-      throw new Error("Pyoko retargeter has been disposed");
-    }
-    const raw = frameOrValues instanceof Float32Array ? frameOrValues : frameOrValues?.values;
-    if (!raw || raw.length !== Parameters.length) {
-      throw new RangeError(`Expected ${Parameters.length} canonical parameter values`);
-    }
-    const mask = resolveTracks(tracks);
+  #evaluate(frame) {
+    const { weights } = frame;
+    const mask = this.#mask;
     const result = this.#result;
-    const source = (idx) => {
-      const v = raw[idx];
-      return Number.isFinite(v) ? clamp(Math.fround(v), PARAMETER_MINS[idx], 1) : 0;
+    const source = (name) => {
+      const v = weights[name];
+      return Number.isFinite(v) ? clamp(Math.fround(v), PARAMETER_MINS[name], 1) : 0;
     };
 
     for (let i = 0; i < this.#mappings.length; i++) {
@@ -332,17 +330,17 @@ export class ProfileRetargeter {
       let sum = m.offset;
       for (let t = 0; t < m.terms.length; t++) {
         const term = m.terms[t];
-        sum += term.scale * source(term.sourceIdx);
+        sum += term.scale * source(term.source);
       }
       result[i] = clamp(Math.fround(sum), m.min, m.max);
     }
 
     for (let i = 0; i < this.#couplings.length; i++) {
-      const { index, driverIdx, strength } = this.#couplings[i];
+      const { index, driver, strength } = this.#couplings[i];
       const m = this.#mappings[index];
       if ((mask & m.trackBit) === 0) continue;
-      const driver = Math.max(0, source(driverIdx));
-      const ceiling = Math.fround(m.max - (m.max - m.min) * strength * driver);
+      const level = Math.max(0, source(driver));
+      const ceiling = Math.fround(m.max - (m.max - m.min) * strength * level);
       result[index] = Math.min(result[index], Math.max(ceiling, m.min));
     }
 
@@ -365,38 +363,33 @@ export class ProfileRetargeter {
         }
       }
     }
-
-    if (out) {
-      out.set(result);
-      return out;
-    }
-    return result;
   }
 
-  applyEach(frameOrValues, visitor, tracks = Tracks.all) {
-    const values = this.apply(frameOrValues, tracks);
-    for (let i = 0; i < this.#ids.length; i++) {
-      visitor(this.#ids[i], values[i], i);
+  apply(frame, write) {
+    this.#evaluate(frame);
+    for (let i = 0; i < this.#mappings.length; i++) {
+      const { id, trackBit } = this.#mappings[i];
+      if (trackBit & this.#mask) write(id, this.#result[i]);
     }
   }
 
-  toObject(frameOrValues, tracks = Tracks.all, target = {}) {
-    const values = this.apply(frameOrValues, tracks);
-    for (let i = 0; i < this.#ids.length; i++) {
-      target[this.#ids[i]] = values[i];
+  map(frame, into = {}) {
+    this.#evaluate(frame);
+    for (let i = 0; i < this.#mappings.length; i++) {
+      const { id, trackBit } = this.#mappings[i];
+      if (trackBit & this.#mask) {
+        if (id === "__proto__") {
+          Object.defineProperty(into, id, {
+            value: this.#result[i],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          into[id] = this.#result[i];
+        }
+      }
     }
-    return target;
+    return into;
   }
-
-  dispose() {
-    this.#disposed = true;
-  }
-
-  [Symbol.dispose]() {
-    this.dispose();
-  }
-}
-
-export function createRetargeter(spec = "live2d") {
-  return new ProfileRetargeter(spec);
 }

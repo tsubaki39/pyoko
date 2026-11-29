@@ -54,9 +54,8 @@ struct CompileArgs {
 enum ProfileKind {
     Live2d,
     Vrm0,
-    /// VRM 1.0 preset (also accepted as vrm1).
-    #[value(alias = "vrm1")]
-    Vrm,
+    /// VRM 1.0 preset.
+    Vrm1,
 }
 
 enum Format {
@@ -96,8 +95,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Some(Command::Profile { kind }) => {
             let spec = match kind {
                 ProfileKind::Live2d => ProfileSpec::live2d(),
-                ProfileKind::Vrm => ProfileSpec::vrm(),
                 ProfileKind::Vrm0 => ProfileSpec::vrm0(),
+                ProfileKind::Vrm1 => ProfileSpec::vrm1(),
             };
             println!("{}", serde_json::to_string_pretty(&spec)?);
             Ok(())
@@ -173,7 +172,7 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
             mask,
             tolerance,
         )?)?,
-        Format::Vrma => clip.vrma(&profile.unwrap_or_else(Profile::vrm), mask, tolerance)?,
+        Format::Vrma => clip.vrma(&profile.unwrap_or_else(Profile::vrm1), mask, tolerance)?,
         Format::Ir => serde_json::to_vec_pretty(&clip.ir(tolerance)?)?,
     };
     fs::write(output, bytes)?;

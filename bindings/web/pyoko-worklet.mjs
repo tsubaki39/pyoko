@@ -1,9 +1,9 @@
 const MOUTH_WORD = 17;
-const FRAME_WORDS = 20;
-const PAIR_WORDS = 40;
+const FRAME_WORDS = 21;
+const PAIR_WORDS = FRAME_WORDS * 2;
 const PAIR_START = 1;
-const ORIGIN_WORD = 41;
-const STARTED_WORD = 43;
+const ORIGIN_WORD = PAIR_START + PAIR_WORDS;
+const STARTED_WORD = ORIGIN_WORD + 2;
 const CAPACITY = 4096;
 
 function createHandle(api, { frontend, persona, weightsBytes }) {
@@ -28,7 +28,15 @@ class PyokoProcessor extends AudioWorkletProcessor {
     super();
     this.handle = 0;
     try {
-      const { module, weightsBytes, mailbox, frontend, persona, passthrough } = options;
+      const {
+        module,
+        weightsBytes,
+        mailbox,
+        frontend,
+        persona,
+        inputGain = 1,
+        mouthSmoothing = 0,
+      } = options;
       this.api = new WebAssembly.Instance(module).exports;
       this.handle = createHandle(this.api, { frontend, persona, weightsBytes });
       if (!this.handle) {
@@ -38,12 +46,12 @@ class PyokoProcessor extends AudioWorkletProcessor {
             : "Invalid Pyoko sample rate, frontend, or persona (or weights not bundled in WASM)",
         );
       }
+      this.api.engine_configure(this.handle, inputGain, mouthSmoothing);
       this.cachedBuffer = null;
       this.pcm = null;
       this.frames = null;
       this.syncViews();
       this.mailbox = mailbox ? new Int32Array(mailbox) : null;
-      this.passthrough = passthrough !== undefined ? Boolean(passthrough) : true;
       this.started = false;
       this.originLow = 0;
       this.originHigh = 0;
@@ -57,11 +65,9 @@ class PyokoProcessor extends AudioWorkletProcessor {
           this.api.engine_event(this.handle, data.event);
         } else if (data.kind === "emotion") {
           this.api.engine_emotion(this.handle, data.warmth, data.tension, data.surprise);
+        } else if (data.kind === "configure") {
+          this.api.engine_configure(this.handle, data.inputGain, data.mouthSmoothing);
         } else if (data.kind === "dispose") {
-          if (this.api.engine_flush(this.handle) === 1) {
-            this.syncViews();
-            this.publishUpdate();
-          }
           this.api.engine_destroy(this.handle);
           this.handle = 0;
           this.port.postMessage({ kind: "disposed" });
@@ -160,9 +166,6 @@ class PyokoProcessor extends AudioWorkletProcessor {
       if (status === 1) updated = true;
     }
 
-    if (this.passthrough && channel && output) {
-      output.set(channel);
-    }
     if (updated) {
       this.syncViews();
       this.publishUpdate();

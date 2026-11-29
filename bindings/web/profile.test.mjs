@@ -3,412 +3,299 @@ import {
   assertAlmostEquals,
   assertEquals,
   assertNotMatch,
+  assertNotStrictEquals,
+  assertRejects,
   assertStrictEquals,
   assertThrows,
 } from "@std/assert";
 import {
-  createOfflineAnalyzer,
-  createRetargeter,
-  Dialogue,
-  DialogueEvent,
-  DialogueNames,
-  Frontend,
-  loadPyokoWasm,
-  Mouth,
-  MouthNames,
-  Parameters,
-  Persona,
-  PyokoEngine,
-  Tracks,
+  analyzeAudio,
+  createFrame,
+  createLipSync,
+  createPcmAnalyzer,
+  loadWasm,
+  Profile,
   VRM0_PROFILE,
   VRM1_PROFILE,
-  VRM_PROFILE,
 } from "pyoko-web";
+import { WORKLET_LAYOUT } from "./protocol.mjs";
 
-const WASM_PATH = new URL(
-  "../wasm/target/wasm32-unknown-unknown/release/pyoko.wasm",
-  import.meta.url,
-);
-const PYKO_WEIGHTS_PATH = new URL("../../assets/acoustic.pyk", import.meta.url);
+const WEIGHTS_PATH = new URL("../../assets/acoustic.pyk", import.meta.url);
 
-async function withWorkletProcessor(specifier, sampleRate, run) {
-  const module = await loadPyokoWasm();
-  const posted = [];
-  let Processor;
-  const globals = {
-    AudioWorkletProcessor: class {
-      port = {
-        onmessage: null,
-        postMessage(message) {
-          posted.push(message);
-        },
-      };
-    },
-    registerProcessor(_name, constructor) {
-      Processor = constructor;
-    },
-    sampleRate,
-    currentFrame: 0,
-  };
-  const original = Object.getOwnPropertyDescriptors(globalThis);
-  try {
-    Object.assign(globalThis, globals);
-    await import(specifier);
-    assert(Processor);
-    const processorOptions = { module, frontend: Frontend.dsp, persona: Persona.balanced };
-    await run({ Processor, posted, processorOptions });
-  } finally {
-    for (const name of Object.keys(globals)) {
-      if (Object.hasOwn(original, name)) {
-        Object.defineProperty(globalThis, name, original[name]);
-      } else {
-        delete globalThis[name];
-      }
-    }
-  }
+function tone(length, sampleRate, amplitude = 0.2) {
+  return Float32Array.from(
+    { length },
+    (_, i) => amplitude * Math.sin((2 * Math.PI * 200 * i) / sampleRate),
+  );
 }
 
-Deno.test("pure-JS ProfileRetargeter needs zero WASM instance and enforces validation & masking", () => {
-  assertThrows(() => createRetargeter({ mappings: null }), Error, "Invalid Pyoko profile");
-  assertThrows(() => createRetargeter("unknown"), Error, "Unknown built-in profile");
+Deno.test("profiles write only selected tracks and accept the same named frames as the analyzers", () => {
+  assertThrows(() => Profile.prepare({ mappings: null }), Error, "Invalid Pyoko profile");
   assertThrows(
-    () => createRetargeter({ mappings: [], extra: true }),
+    () => Profile.prepare({ mappings: [], extra: true }),
     Error,
     "unknown profile field",
   );
 
-  const profile = createRetargeter({
-    mappings: [
-      {
-        id: "閉口",
-        track: "mouth",
-        terms: [{ source: "lip_seal", scale: 2 }],
-        min: 0,
-        max: 1,
-        offset: 0,
-      },
-      {
-        id: "smile",
-        track: "face",
-        terms: [{ source: "smile", scale: 1 }],
-        min: 0,
-        max: 1,
-        offset: 0,
-      },
-    ],
-  });
-  assertEquals(profile.ids, ["閉口", "smile"]);
-  assertStrictEquals(profile.count, 2);
-  assertStrictEquals(profile.disposed, false);
+  const frame = createFrame();
+  Object.assign(frame.weights, { a: 1, i: 1, u: 1, e: 1, o: 1, blink: 0.625, head_yaw: -0.25 });
+  const mouth = Profile.vrm1({ tracks: "mouth" });
+  assertEquals(mouth.ids, ["aa", "ih", "ou", "ee", "oh"]);
+  const written = [];
+  mouth.apply(frame, (id, value) => written.push([id, value]));
+  assertEquals(written.map(([id]) => id), mouth.ids);
+  assertAlmostEquals(written.reduce((sum, [_, value]) => sum + value, 0), 1, 1e-6);
 
-  const values = new Float32Array(Parameters.length);
-  values[Parameters.indexOf("lip_seal")] = 0.5;
-  values[Parameters.indexOf("smile")] = 0.25;
+  const target = { untouched: 0.25 };
+  frame.weights.lip_seal = 1;
+  assertStrictEquals(mouth.map(frame, target), target);
+  assertEquals(target, { untouched: 0.25, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 });
 
-  const result = profile.apply(values);
-  assertStrictEquals(result[0], 1);
-  assertStrictEquals(result[1], 0.25);
-
-  const visited = [];
-  profile.applyEach({ values }, (id, v) => visited.push([id, v]), ["mouth"]);
-  assertEquals(visited, [["閉口", 1], ["smile", 0.25]]);
-
-  values.fill(0);
-  assertEquals(profile.toObject(values, "mouth"), { "閉口": 0, smile: 0.25 });
-
-  // Built-in VRM vowel sum_limit and lip_seal coupling parity.
-  const vrm = createRetargeter("vrm");
-  const live2d = createRetargeter("live2d");
-  assertStrictEquals(vrm.ids[0], "aa");
-  assertStrictEquals(live2d.ids[0], "ParamMouthOpenY");
-  const full = new Float32Array(Parameters.length);
-  for (const name of ["a", "i", "u", "e", "o"]) full[Parameters.indexOf(name)] = 1;
-  const vrmOut = vrm.apply(full);
-  const sum = vrmOut.slice(0, 5).reduce((a, b) => a + b, 0);
-  assertAlmostEquals(sum, 1, 1e-6);
-  full[Parameters.indexOf("lip_seal")] = 1;
-  assertEquals([...vrm.apply(full).slice(0, 5)], [0, 0, 0, 0, 0]);
-
-  assertStrictEquals(MouthNames[Mouth.neutralOpen], "neutralOpen");
-  assertStrictEquals(DialogueNames[Dialogue.speaking], "speaking");
-
-  profile[Symbol.dispose]();
-  assertStrictEquals(profile.disposed, true);
-  assertThrows(() => profile.apply({ values }), Error, "disposed");
-  vrm.dispose();
-  live2d.dispose();
+  const vrm0 = Profile.vrm0();
+  const values = vrm0.map(frame);
+  assertStrictEquals(values.blink, 0.625);
+  assertStrictEquals(values["head.yaw"], -5.625);
+  assertEquals(Profile.prepare(VRM1_PROFILE, { tracks: "mouth" }).map(frame), mouth.map(frame));
+  assertEquals(Profile.fromJson(JSON.stringify(VRM0_PROFILE)).map(frame), values);
+  assertStrictEquals(Profile.vrm, undefined);
+  assertStrictEquals(Profile.live2d().map(createFrame()).ParamEyeLOpen, 1);
 });
 
-Deno.test("VRM 0.x retargets legacy preset names and vrm1 aliases vrm", () => {
-  const vrm0 = createRetargeter("vrm0");
-  assertEquals(vrm0.ids, ["a", "i", "u", "e", "o", "blink", "joy", "head.pitch", "head.yaw"]);
-  assertEquals(VRM0_PROFILE.mappings.map(({ id }) => id), vrm0.ids);
-  const vrm = createRetargeter("vrm");
-  const vrm1 = createRetargeter("vrm1");
-  assertEquals(vrm.ids, [
-    "aa",
-    "ih",
-    "ou",
-    "ee",
-    "oh",
-    "blink",
-    "happy",
-    "surprised",
-    "head.pitch",
-    "head.yaw",
-  ]);
-  assertEquals(vrm1.ids, vrm.ids);
-  assertStrictEquals(VRM1_PROFILE, VRM_PROFILE);
-
-  const values = new Float32Array(Parameters.length);
-  values.set([0.25, 0.5, 0.75, 1, 0.125], Parameters.indexOf("a"));
-  values[Parameters.indexOf("blink")] = 0.625;
-  values[Parameters.indexOf("smile")] = 0.375;
-  values[Parameters.indexOf("head_pitch")] = 0.5;
-  values[Parameters.indexOf("head_yaw")] = -0.25;
-
-  const mouth = vrm0.apply(values, Tracks.mouth);
-  for (const [index, numerator] of [10, 20, 30, 32, 5].entries()) {
-    assertAlmostEquals(mouth[index], numerator / 97, 1e-6);
-  }
-  assertEquals([...mouth.slice(5)], [0, 0, 0, 0]);
-
-  values[Parameters.indexOf("lip_seal")] = 1;
-  assertEquals([...vrm0.apply(values)], [0, 0, 0, 0, 0, 0.625, 0.375, 11.25, -5.625]);
-  vrm0.dispose();
-  vrm.dispose();
-  vrm1.dispose();
+Deno.test("bundled WASM resolves and the standalone worklet has no imports", async () => {
+  assertStrictEquals(
+    import.meta.resolve("pyoko-web/pyoko.wasm"),
+    new URL("./pyoko.wasm", import.meta.url).href,
+  );
+  assert(await loadWasm() instanceof WebAssembly.Module);
+  const worklet = await Deno.readTextFile(new URL("./pyoko-worklet.mjs", import.meta.url));
+  assertNotMatch(worklet, /^\s*import\b/m);
 });
 
-Deno.test("worklet and protocol modules isolate zero DOM/window globals", async () => {
-  const protocolSrc = await Deno.readTextFile(new URL("./protocol.mjs", import.meta.url));
-  const workletSrc = await Deno.readTextFile(new URL("./pyoko-worklet.mjs", import.meta.url));
-  assertNotMatch(workletSrc, /^\s*import\b/m);
-  assertNotMatch(workletSrc, /pyoko\.mjs/);
-  assertNotMatch(protocolSrc, /window|document|AudioWorkletNode|fetch/);
-});
-
-Deno.test("package exports resolve pyoko-web/pyoko.wasm and zero-arg loadPyokoWasm compiles it", async () => {
-  const expectedHref = new URL("./pyoko.wasm", import.meta.url).href;
-  assertStrictEquals(import.meta.resolve("pyoko-web/pyoko.wasm"), expectedHref);
-
-  const module = await loadPyokoWasm();
-  assert(module instanceof WebAssembly.Module);
-});
-
-Deno.test("PyokoEngine.connect attaches silent sink when destination omitted and dispose handles closed context", async () => {
-  const connections = [];
-  const disconnections = [];
-  const mockSinkGain = {
-    gain: { value: 1 },
-    connect(target) {
-      connections.push(["sink", target]);
-      return target;
-    },
-    disconnect() {
-      disconnections.push("sink");
-    },
-  };
-  const mockDest = { id: "destination" };
-  const mockContext = {
+Deno.test("analyzeAudio uses a 48 kHz buffer's rate on every call and downmixes channels", async () => {
+  const pcm = tone(48_000, 48_000);
+  const opposite = pcm.map((sample) => -sample);
+  const audio = {
     sampleRate: 48_000,
-    currentTime: 0,
-    state: "running",
-    destination: mockDest,
-    createGain() {
-      return mockSinkGain;
-    },
+    length: pcm.length,
+    numberOfChannels: 2,
+    getChannelData: (channel) => channel === 0 ? pcm : opposite,
   };
-  const mockNode = {
-    port: { postMessage() {}, onmessage: null },
-    parameters: new Map(),
-    connect(target) {
-      connections.push(["node", target]);
-      return target;
-    },
-    disconnect() {
-      disconnections.push("node");
-    },
-  };
-  const mockInput = {
-    connect(target) {
-      connections.push(["input", target]);
-      return target;
-    },
-    disconnect() {
-      disconnections.push("input");
-    },
-  };
+  const options = { frontend: "dsp" };
+  const silent = await analyzeAudio(audio, options);
+  assertEquals(silent.length, 100);
+  assertEquals(silent.at(-1).seconds, 1);
+  assert(silent.every((frame) => frame.volume === 0));
 
-  const engine = new PyokoEngine({
-    context: mockContext,
-    node: mockNode,
-    mailbox: null,
-    initialProfile: "live2d",
-  });
-  engine.connect(mockInput);
-
-  assertStrictEquals(mockSinkGain.gain.value, 0);
-  assertEquals(connections, [
-    ["input", mockNode],
-    ["sink", mockDest],
-    ["node", mockSinkGain],
-  ]);
-
-  mockContext.state = "closed";
-  await engine.dispose();
-  assertStrictEquals(engine.disposed, true);
-  assert(disconnections.includes("node"));
-  assert(disconnections.includes("sink"));
+  const loud = await analyzeAudio({ ...audio, getChannelData: () => pcm }, options);
+  assertEquals(loud[0].tick, 1);
+  assertEquals(loud.at(-1).seconds, 1);
+  assert(loud.some((frame) => frame.volume > 0.6));
+  assertNotStrictEquals(loud[0].weights, loud[1].weights);
 });
 
-Deno.test("PyokoProcessor posts ready on valid options and error on invalid weights", () => {
-  return withWorkletProcessor("./pyoko-worklet.mjs?handshake", 48_000, ({
-    Processor,
-    posted,
-    processorOptions,
-  }) => {
-    const okProc = new Processor({ processorOptions });
-    assertEquals(posted.at(-1), { kind: "ready" });
-    okProc.port.onmessage({ data: { kind: "dispose" } });
+Deno.test("PCM streaming preserves ticks, level lookahead and custom weights across finish", async () => {
+  await assertRejects(() => createPcmAnalyzer(), RangeError, "Hz");
+  await assertRejects(() => createPcmAnalyzer({ sampleRate: 16_000.5 }), RangeError, "Hz");
+  await assertRejects(
+    () => createPcmAnalyzer({ sampleRate: 16_000, frontend: "dsp", weights: new Uint8Array() }),
+    RangeError,
+    "micro frontend",
+  );
+  const weights = await Deno.readFile(WEIGHTS_PATH);
+  using analyzer = await createPcmAnalyzer({ sampleRate: 16_000, weights, persona: "lively" });
+  analyzer.setDialogue("speak");
+  analyzer.setEmotion({ warmth: 0.6 });
+  const pcm = tone(1_600, 16_000);
+  pcm.fill(0, 0, 160);
+  const streamed = analyzer.push(pcm);
+  const tail = analyzer.finish();
+  const frames = [...streamed, ...tail];
+  assertEquals(frames.map(({ tick }) => tick), Array.from({ length: 10 }, (_, i) => i + 1));
+  assertEquals(tail.length, 3);
+  assertEquals(frames[0].volume, 0);
+  assert(frames[1].volume > 0.6);
+  assert(frames[9].volume > 0.6);
+  assert(frames.some((frame) => frame.dialogue === "speaking"));
+  assertEquals(analyzer.finish(), []);
+  assertThrows(() => analyzer.push(pcm), Error, "finished");
+  analyzer.dispose();
+  assertThrows(() => analyzer.finish(), Error, "disposed");
+});
 
+Deno.test("gain and smoothing updates operate independently on analysis", async () => {
+  const pcm = tone(1_600, 16_000, 0.05);
+  using normal = await createPcmAnalyzer({ sampleRate: 16_000, frontend: "dsp" });
+  using tuned = await createPcmAnalyzer({ sampleRate: 16_000, frontend: "dsp" });
+  normal.setDialogue("speak");
+  tuned.setDialogue("speak");
+  tuned.configure({ inputGain: 2 });
+  tuned.configure({ mouthSmoothing: 0.5 });
+  const a = normal.push(pcm).at(-1);
+  const b = tuned.push(pcm).at(-1);
+  assert(b.volume > a.volume);
+  assert(b.weights.jaw_open < a.weights.jaw_open);
+  assertThrows(() => tuned.configure({ inputGain: -1 }), RangeError);
+});
+
+Deno.test("createLipSync attaches a silent branch, supports sampling and detaches only owned edges", async () => {
+  const connections = [];
+  const messages = [];
+  const edges = (name) => ({
+    connect(target) {
+      connections.push(["connect", name, target]);
+    },
+    disconnect(target) {
+      connections.push(["disconnect", name, target]);
+    },
+  });
+  const sink = { ...edges("gain"), gain: { value: 1 } };
+  const context = {
+    destination: {},
+    sampleRate: 16_000,
+    state: "running",
+    currentTime: 0.02,
+    createGain: () => sink,
+    audioWorklet: { async addModule() {} },
+  };
+  let node;
+  const original = globalThis.AudioWorkletNode;
+  const shared = globalThis.SharedArrayBuffer;
+  globalThis.SharedArrayBuffer = undefined;
+  globalThis.AudioWorkletNode = class {
+    constructor() {
+      node = this;
+      Object.assign(this, edges("node"));
+      this.port = {
+        onmessage: null,
+        close() {},
+        postMessage(message) {
+          messages.push(message);
+          if (message.kind === "dispose") {
+            queueMicrotask(() => node.port.onmessage?.({ data: { kind: "disposed" } }));
+          }
+        },
+      };
+      queueMicrotask(() => this.port.onmessage({ data: { kind: "ready" } }));
+    }
+  };
+  try {
+    await using lipSync = await createLipSync(context, {
+      frontend: "dsp",
+      tuning: { inputGain: 2 },
+    });
+    const input = edges("input");
+    input.connect(context.destination);
+    const detach = lipSync.attach(input);
+    assertStrictEquals(lipSync.attach(input), detach);
+    assertEquals(sink.gain.value, 0);
+    assertEquals(connections, [
+      ["connect", "input", context.destination],
+      ["connect", "input", node],
+      ["connect", "node", sink],
+      ["connect", "gain", context.destination],
+    ]);
+    lipSync.configure({ mouthSmoothing: 0.2 });
+    lipSync.setDialogue("speak");
+    assertEquals(messages, [
+      { kind: "configure", inputGain: 2, mouthSmoothing: 0.2 },
+      { kind: "event", event: 3 },
+    ]);
+
+    const { FRAME_WORDS, PAIR_WORDS, VALUES_WORD, MOUTH_WORD } = WORKLET_LAYOUT;
+    const received = [];
+    lipSync.addEventListener("mouthchange", (ev) => received.push(ev.detail));
+    node.port.onmessage({ data: { kind: "state", tick: 2, mouth: 2, mouthChanged: true } });
+    assertEquals(received, [{ tick: 2, mouth: "a" }]);
+
+    const words = new Int32Array(PAIR_WORDS + 2);
+    const values = new Float32Array(words.buffer);
+    words[0] = 1;
+    words[FRAME_WORDS] = 2;
+    words[FRAME_WORDS + MOUTH_WORD] = 2;
+    values[FRAME_WORDS + VALUES_WORD] = 1;
+    values[FRAME_WORDS * 2 - 1] = 0.5;
+    node.port.onmessage({ data: { kind: "frames", words } });
+    const snapshot = lipSync.sample(0.02);
+    const frame = createFrame();
+    assertStrictEquals(lipSync.read(frame), frame);
+    assertEquals(frame.seconds, 0.01);
+    assertStrictEquals(lipSync.sample(0.015, frame), frame);
+    assertEquals(frame.seconds, 0.015);
+    assertEquals(frame.weights.jaw_open, 0.5);
+    assertEquals(frame.volume, 0.25);
+    assertEquals(frame.mouth, "closed");
+    assertEquals(snapshot.weights.jaw_open, 1);
+    assertEquals(snapshot.mouth, "a");
+    assertNotStrictEquals(lipSync.read(), frame);
+    assertEquals(lipSync.sample(999).seconds, 0.02);
+    assertThrows(() => lipSync.sample(NaN), RangeError, "finite");
+
+    detach();
+    detach();
+    assertEquals(connections.at(-1), ["disconnect", "input", node]);
+    lipSync.attach(input);
+    const disposing = lipSync.dispose();
+    assertStrictEquals(lipSync.dispose(), disposing);
+    await disposing;
+    assertEquals(
+      connections.filter(([action, name]) => action === "disconnect" && name === "input"),
+      [
+        ["disconnect", "input", node],
+        ["disconnect", "input", node],
+      ],
+    );
+    assert(lipSync.disposed);
+    assertThrows(() => lipSync.read(), Error, "disposed");
+  } finally {
+    if (original === undefined) delete globalThis.AudioWorkletNode;
+    else globalThis.AudioWorkletNode = original;
+    globalThis.SharedArrayBuffer = shared;
+  }
+});
+
+Deno.test("worklet initializes WASM, publishes input level and renders a silent output", async () => {
+  const module = await loadWasm();
+  const posted = [];
+  let Processor;
+  const globals = {
+    AudioWorkletProcessor: class {
+      port = { onmessage: null, postMessage: (message) => posted.push(message) };
+    },
+    registerProcessor(_name, constructor) {
+      Processor = constructor;
+    },
+    sampleRate: 16_000,
+    currentFrame: 100,
+  };
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    Object.assign(globalThis, globals);
+    await import("pyoko-web/worklet");
+    const processorOptions = { module, frontend: 1, persona: 0 };
     assertThrows(
       () =>
         new Processor({
-          processorOptions: {
-            ...processorOptions,
-            weightsBytes: new Uint8Array([1, 2, 3]),
-          },
+          processorOptions: { ...processorOptions, weightsBytes: new Uint8Array([1]) },
         }),
       Error,
       "PYKO weights payload",
     );
-    const errMsg = posted.at(-1);
-    assertStrictEquals(errMsg.kind, "error");
-    assertStrictEquals(typeof errMsg.message, "string");
-    assert(errMsg.message.length > 0);
-  });
-});
-
-Deno.test("standalone pyoko.wasm drives OfflineAnalyzer & dynamic PYKO weights cleanly", async () => {
-  const module = await loadPyokoWasm(await Deno.readFile(WASM_PATH));
-  const pykBytes = await Deno.readFile(PYKO_WEIGHTS_PATH);
-
-  const analyzer = await createOfflineAnalyzer({
-    wasm: module,
-    sampleRate: 16_000,
-    weights: pykBytes,
-    persona: "lively",
-  });
-  analyzer.speak();
-  analyzer.setEmotion({ warmth: 0.6, surprise: 0.2 });
-
-  const pcm = new Float32Array(16_000);
-  for (let i = 2_000; i < 12_000; i++) {
-    const ph = (i / 16_000) * Math.PI * 2;
-    pcm[i] = 0.2 * Math.sin(140 * ph) + 0.2 * Math.sin(740 * ph) + 0.1 * Math.sin(1320 * ph);
+    const processor = new Processor({ processorOptions });
+    assertEquals(posted.at(-1), { kind: "ready" });
+    const input = tone(320, 16_000);
+    const output = new Float32Array(input.length);
+    assert(processor.process([[input]], [[output]]));
+    assertEquals(output, new Float32Array(input.length));
+    const update = posted.find(({ kind }) => kind === "frames");
+    const { PAIR_WORDS } = WORKLET_LAYOUT;
+    assertEquals(update.words[PAIR_WORDS], 100);
+    assert(new Float32Array(update.words.buffer)[PAIR_WORDS - 1] > 0.6);
+    processor.port.onmessage({ data: { kind: "dispose" } });
+    assertEquals(posted.at(-1), { kind: "disposed" });
+  } finally {
+    for (const name of Object.keys(globals)) {
+      if (original[name]) Object.defineProperty(globalThis, name, original[name]);
+      else delete globalThis[name];
+    }
   }
-  const frames = analyzer.analyze(pcm);
-  assertStrictEquals(frames.length, 100);
-  assertStrictEquals(frames[0].tick, 1);
-  assertStrictEquals(frames[0].seconds, 0.01);
-  assertStrictEquals(frames[99].tick, 100);
-  assertStrictEquals(frames[99].seconds, 1);
-  assert(frames.some((f) => f.dialogueName === "speaking"));
-  assert(frames.some((f) => f.values[Parameters.indexOf("jaw_open")] > 0.15));
-
-  analyzer[Symbol.dispose]();
-  assertStrictEquals(analyzer.disposed, true);
-  assertThrows(() => analyzer.push(pcm), Error, "disposed");
-
-  // Direct standalone WASM ABI error handling without C FFI dependency.
-  const api = new WebAssembly.Instance(module).exports;
-  assertStrictEquals(api.engine_push(0, 128), -1);
-  const badPtr = api.wasm_alloc(4);
-  new Uint8Array(api.memory.buffer, badPtr, 4).set(new TextEncoder().encode("PYK6"));
-  assertStrictEquals(api.engine_create_with_weights(16_000, badPtr, 4, 0), 0);
-  api.wasm_free(badPtr, 4);
-});
-
-Deno.test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work cleanly with mock worklet node", async () => {
-  const events = [];
-  const posted = [];
-  let disconnected = false;
-  const mockNode = {
-    port: {
-      onmessage: null,
-      postMessage(msg) {
-        posted.push(msg);
-        if (msg.kind === "dispose") {
-          queueMicrotask(() => mockNode.port.onmessage?.({ data: { kind: "disposed" } }));
-        }
-      },
-    },
-    connect() {},
-    disconnect() {
-      disconnected = true;
-    },
-  };
-  const mockContext = { sampleRate: 48_000, currentTime: 0.5 };
-  const engine = new PyokoEngine({
-    context: mockContext,
-    node: mockNode,
-    mailbox: null,
-    initialProfile: "live2d",
-  });
-  const unsub = engine.on("mouthchange", (e) => events.push(e.detail));
-  mockNode.port.onmessage({
-    data: {
-      kind: "state",
-      tick: 5,
-      mouth: Mouth.a,
-      eyesClosed: false,
-      dialogue: Dialogue.speaking,
-      mouthChanged: true,
-      eyesChanged: false,
-      dialogueChanged: true,
-    },
-  });
-  unsub();
-  assertEquals(events, [{ tick: 5, mouth: Mouth.a, mouthName: "a" }]);
-
-  const applied = {};
-  engine.applyProfile(
-    (id, value) => {
-      applied[id] = value;
-    },
-    Tracks.all,
-    0,
-  );
-  assertStrictEquals(applied.ParamEyeLOpen, 1);
-
-  const vrm0 = engine.useProfile("vrm0");
-  assertStrictEquals(engine.profile, vrm0);
-  assertStrictEquals(vrm0.ids[6], "joy");
-
-  engine.partner(true);
-  assertStrictEquals(posted.at(-1).event, DialogueEvent.partnerStarted);
-
-  await engine[Symbol.asyncDispose]();
-  assertStrictEquals(engine.disposed, true);
-  assertStrictEquals(disconnected, true);
-});
-
-Deno.test("PyokoProcessor defaults passthrough to true and respects explicit false", () => {
-  return withWorkletProcessor("pyoko-web/worklet", 16_000, ({ Processor, processorOptions }) => {
-    const input = new Float32Array(128).fill(0.25);
-    const outDefault = new Float32Array(128);
-    const procDefault = new Processor({ processorOptions });
-    procDefault.process([[input]], [[outDefault]]);
-    assertEquals(outDefault, input);
-    procDefault.port.onmessage({ data: { kind: "dispose" } });
-
-    const outMuted = new Float32Array(128);
-    const procMuted = new Processor({
-      processorOptions: { ...processorOptions, passthrough: false },
-    });
-    procMuted.process([[input]], [[outMuted]]);
-    assertEquals(outMuted, new Float32Array(128));
-    procMuted.port.onmessage({ data: { kind: "dispose" } });
-  });
 });

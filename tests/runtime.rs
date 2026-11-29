@@ -61,7 +61,7 @@ fn streams_at_audio_clock_without_allocating() {
         whole.flush(|frame| expected.push(frame));
         assert_eq!(expected.len(), 100);
         let mut chunked = Engine::new(rate).unwrap();
-        let profile = Profile::vrm();
+        let profile = Profile::vrm1();
         let mut output = vec![0.0; profile.mappings().len()];
         let mut actual = Vec::with_capacity(100);
         ALLOCATIONS.set(Some(0));
@@ -152,7 +152,7 @@ fn interrupt_releases_the_jaw_and_render_preserves_discrete_transition() {
 
 #[test]
 fn profiles_mask_and_limit_destinations() {
-    let vrm = Profile::vrm();
+    let vrm = Profile::vrm1();
     let mut output = vec![-9.0; vrm.mappings().len()];
     let mut frame = Frame::default();
     for vowel in Parameter::VOWELS {
@@ -210,7 +210,7 @@ fn vrm0_retargets_legacy_preset_names() {
         ]
     );
     assert_eq!(
-        ids(&Profile::vrm()),
+        ids(&Profile::vrm1()),
         [
             "aa",
             "ih",
@@ -224,7 +224,6 @@ fn vrm0_retargets_legacy_preset_names() {
             "head.yaw",
         ]
     );
-    assert_eq!(ids(&Profile::vrm1()), ids(&Profile::vrm()));
 
     let mut frame = Frame::default();
     for (vowel, value) in Parameter::VOWELS

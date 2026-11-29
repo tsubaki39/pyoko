@@ -219,7 +219,7 @@ pub extern "C" fn pyoko_profile_create(kind: u32) -> *mut PyokoProfile {
     match kind {
         0 => PyokoProfile::new(Profile::live2d()),
         1 => PyokoProfile::new(Profile::vrm0()),
-        2 => PyokoProfile::new(Profile::vrm()),
+        2 => PyokoProfile::new(Profile::vrm1()),
         _ => std::ptr::null_mut(),
     }
 }
