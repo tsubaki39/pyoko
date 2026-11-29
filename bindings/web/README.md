@@ -26,7 +26,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Uses `SharedArrayBuffer` when cross-origin isolated (`COOP`/`COEP`) and falls back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `createOfflineAnalyzer`.
+Uses `SharedArrayBuffer` when cross-origin isolated, falling back to `MessagePort` automatically. Batch `AudioBuffer` analysis is also available via `createOfflineAnalyzer`.
 
 See the [pyoko repository](https://github.com/tsubaki39/pyoko) for Live2D / VRM profile details, custom weights, and Rust/Bevy/C bindings.
 
