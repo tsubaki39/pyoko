@@ -133,7 +133,7 @@ jobs:
             range=("$previous..$RELEASE_TAG")
           fi
           git-cliff --offline --use-branch-tags --topo-order --output release-notes.md "${range[@]}"
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: native-*
           merge-multiple: true
