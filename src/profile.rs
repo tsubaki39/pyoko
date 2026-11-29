@@ -213,8 +213,19 @@ impl Profile {
         Self::prepare(ProfileSpec::live2d()).expect("valid Cubism defaults")
     }
 
+    /// Prepares the VRM 1.0 retargeting preset.
     pub fn vrm() -> Self {
         Self::prepare(ProfileSpec::vrm()).expect("valid VRM defaults")
+    }
+
+    /// Prepares the VRM 0.x retargeting preset.
+    pub fn vrm0() -> Self {
+        Self::prepare(ProfileSpec::vrm0()).expect("valid VRM 0.x defaults")
+    }
+
+    /// Alias for [`Self::vrm`].
+    pub fn vrm1() -> Self {
+        Self::vrm()
     }
 }
 
@@ -279,10 +290,24 @@ impl ProfileSpec {
         }
     }
 
+    /// Returns the VRM 1.0 retargeting preset.
     pub fn vrm() -> Self {
+        Self::vrm_with(["aa", "ih", "ou", "ee", "oh"], "happy", true)
+    }
+
+    /// Returns the VRM 0.x retargeting preset.
+    pub fn vrm0() -> Self {
+        Self::vrm_with(["a", "i", "u", "e", "o"], "joy", false)
+    }
+
+    /// Alias for [`Self::vrm`].
+    pub fn vrm1() -> Self {
+        Self::vrm()
+    }
+
+    fn vrm_with(ids: [&str; 5], smile_id: &str, include_surprise: bool) -> Self {
         use Parameter::*;
         use Track::*;
-        let ids = ["aa", "ih", "ou", "ee", "oh"];
         let mut mappings: Vec<_> = ids
             .into_iter()
             .zip(Parameter::VOWELS)
@@ -290,15 +315,19 @@ impl ProfileSpec {
             .collect();
         mappings.extend([
             mapping("blink", Face, &[(Blink, 1.0)], 0.0, 0.0, 1.0),
-            mapping("happy", Face, &[(Smile, 1.0)], 0.0, 0.0, 1.0),
-            mapping(
+            mapping(smile_id, Face, &[(Smile, 1.0)], 0.0, 0.0, 1.0),
+        ]);
+        if include_surprise {
+            mappings.push(mapping(
                 "surprised",
                 Face,
                 &[(EyeWide, 0.8), (BrowRaise, 0.2)],
                 0.0,
                 0.0,
                 1.0,
-            ),
+            ));
+        }
+        mappings.extend([
             mapping("head.pitch", Body, &[(HeadPitch, 22.5)], 0.0, -45.0, 45.0),
             mapping("head.yaw", Body, &[(HeadYaw, 22.5)], 0.0, -45.0, 45.0),
         ]);

@@ -36,7 +36,7 @@ let frame = pair.sample(pair.current.seconds() - 0.005);
 
 `push` accepts mono `f32` PCM at 8–192 kHz in any chunk size without allocating, and `flush` drains the remaining 30 ms of lookahead frames at the end of a stream. Keep feeding silent PCM while idle so blinking and breathing continue.
 
-Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()` or `Profile::vrm()`.
+Use `Engine::with_frontend` to switch to `Dsp` or load external weights via `Micro::from_bytes`. Retarget frames with `Profile::live2d()`, `Profile::vrm0()`, or `Profile::vrm()` (alias `Profile::vrm1()`).
 
 ## Offline CLI
 

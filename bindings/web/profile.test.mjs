@@ -20,6 +20,9 @@ import {
   Persona,
   PyokoEngine,
   Tracks,
+  VRM0_PROFILE,
+  VRM1_PROFILE,
+  VRM_PROFILE,
 } from "pyoko-web";
 
 const WASM_PATH = new URL(
@@ -134,6 +137,47 @@ Deno.test("pure-JS ProfileRetargeter needs zero WASM instance and enforces valid
   assertThrows(() => profile.apply({ values }), Error, "disposed");
   vrm.dispose();
   live2d.dispose();
+});
+
+Deno.test("VRM 0.x retargets legacy preset names and vrm1 aliases vrm", () => {
+  const vrm0 = createRetargeter("vrm0");
+  assertEquals(vrm0.ids, ["a", "i", "u", "e", "o", "blink", "joy", "head.pitch", "head.yaw"]);
+  assertEquals(VRM0_PROFILE.mappings.map(({ id }) => id), vrm0.ids);
+  const vrm = createRetargeter("vrm");
+  const vrm1 = createRetargeter("vrm1");
+  assertEquals(vrm.ids, [
+    "aa",
+    "ih",
+    "ou",
+    "ee",
+    "oh",
+    "blink",
+    "happy",
+    "surprised",
+    "head.pitch",
+    "head.yaw",
+  ]);
+  assertEquals(vrm1.ids, vrm.ids);
+  assertStrictEquals(VRM1_PROFILE, VRM_PROFILE);
+
+  const values = new Float32Array(Parameters.length);
+  values.set([0.25, 0.5, 0.75, 1, 0.125], Parameters.indexOf("a"));
+  values[Parameters.indexOf("blink")] = 0.625;
+  values[Parameters.indexOf("smile")] = 0.375;
+  values[Parameters.indexOf("head_pitch")] = 0.5;
+  values[Parameters.indexOf("head_yaw")] = -0.25;
+
+  const mouth = vrm0.apply(values, Tracks.mouth);
+  for (const [index, numerator] of [10, 20, 30, 32, 5].entries()) {
+    assertAlmostEquals(mouth[index], numerator / 97, 1e-6);
+  }
+  assertEquals([...mouth.slice(5)], [0, 0, 0, 0]);
+
+  values[Parameters.indexOf("lip_seal")] = 1;
+  assertEquals([...vrm0.apply(values)], [0, 0, 0, 0, 0, 0.625, 0.375, 11.25, -5.625]);
+  vrm0.dispose();
+  vrm.dispose();
+  vrm1.dispose();
 });
 
 Deno.test("worklet and protocol modules isolate zero DOM/window globals", async () => {
@@ -337,6 +381,10 @@ Deno.test("PyokoEngine EventTarget, applyProfile shortcut, and dispose work clea
     0,
   );
   assertStrictEquals(applied.ParamEyeLOpen, 1);
+
+  const vrm0 = engine.useProfile("vrm0");
+  assertStrictEquals(engine.profile, vrm0);
+  assertStrictEquals(vrm0.ids[6], "joy");
 
   engine.partner(true);
   assertStrictEquals(posted.at(-1).event, DialogueEvent.partnerStarted);

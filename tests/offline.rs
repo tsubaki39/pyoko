@@ -5,6 +5,28 @@ use pyoko::{
     offline::{Alignment, CompileOptions, Cue, TimedEvent, Viseme, compile},
     profile::{Profile, Track, TrackMask},
 };
+use std::process::Command;
+
+#[test]
+fn cli_prints_vrm0_and_accepts_the_vrm1_alias() {
+    let [vrm0, vrm, vrm1] = ["vrm0", "vrm", "vrm1"].map(|name| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pyoko"))
+            .args(["profile", name])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    });
+    let loaded = Profile::from_json(&vrm0).unwrap();
+    assert_eq!(loaded.mappings().len(), 9);
+    assert_eq!(loaded.mappings()[0].id, "a");
+    assert_eq!(loaded.mappings()[6].id, "joy");
+    assert_eq!(vrm1, vrm);
+}
 
 #[test]
 fn zero_lookahead_matches_live_and_exports_three_formats() {

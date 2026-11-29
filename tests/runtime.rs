@@ -183,3 +183,70 @@ fn profiles_mask_and_limit_destinations() {
     bad_scale[18..20].copy_from_slice(&0x7e00_u16.to_le_bytes());
     assert!(Micro::from_bytes(&bad_scale).is_err());
 }
+
+#[test]
+fn vrm0_retargets_legacy_preset_names() {
+    fn ids(profile: &Profile) -> Vec<&str> {
+        profile
+            .mappings()
+            .iter()
+            .map(|mapping| mapping.id.as_str())
+            .collect()
+    }
+
+    let profile = Profile::vrm0();
+    assert_eq!(
+        ids(&profile),
+        [
+            "a",
+            "i",
+            "u",
+            "e",
+            "o",
+            "blink",
+            "joy",
+            "head.pitch",
+            "head.yaw"
+        ]
+    );
+    assert_eq!(
+        ids(&Profile::vrm()),
+        [
+            "aa",
+            "ih",
+            "ou",
+            "ee",
+            "oh",
+            "blink",
+            "happy",
+            "surprised",
+            "head.pitch",
+            "head.yaw",
+        ]
+    );
+    assert_eq!(ids(&Profile::vrm1()), ids(&Profile::vrm()));
+
+    let mut frame = Frame::default();
+    for (vowel, value) in Parameter::VOWELS
+        .into_iter()
+        .zip([0.25, 0.5, 0.75, 1.0, 0.125])
+    {
+        frame.values[vowel as usize] = value;
+    }
+    frame.values[Parameter::Blink as usize] = 0.625;
+    frame.values[Parameter::Smile as usize] = 0.375;
+    frame.values[Parameter::HeadPitch as usize] = 0.5;
+    frame.values[Parameter::HeadYaw as usize] = -0.25;
+
+    let mut output = [-1.0; 9];
+    assert!(profile.apply(frame, TrackMask::NONE.with(Track::Mouth), &mut output));
+    for (actual, numerator) in output[..5].iter().zip([10.0, 20.0, 30.0, 32.0, 5.0]) {
+        assert!((actual - numerator / 97.0).abs() < 1e-6);
+    }
+    assert_eq!(output[5..], [-1.0; 4]);
+
+    frame.values[Parameter::LipSeal as usize] = 1.0;
+    assert!(profile.apply(frame, TrackMask::ALL, &mut output));
+    assert_eq!(output[..5], [0.0; 5]);
+    assert_eq!(output[5..], [0.625, 0.375, 11.25, -5.625]);
+}

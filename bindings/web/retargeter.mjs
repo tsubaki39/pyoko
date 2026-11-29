@@ -91,12 +91,11 @@ export const LIVE2D_PROFILE = Object.freeze({
   sum_limits: [],
 });
 
-const VRM_VOWELS = ["aa", "ih", "ou", "ee", "oh"];
 const CANONICAL_VOWELS = ["a", "i", "u", "e", "o"];
 
-export const VRM_PROFILE = Object.freeze({
-  mappings: [
-    ...VRM_VOWELS.map((id, idx) => ({
+function vrmProfile(vowels, smileId, includeSurprise) {
+  const mappings = [
+    ...vowels.map((id, idx) => ({
       id,
       track: "mouth",
       terms: [{ source: CANONICAL_VOWELS[idx], scale: 1.25 }],
@@ -113,21 +112,25 @@ export const VRM_PROFILE = Object.freeze({
       max: 1,
     },
     {
-      id: "happy",
+      id: smileId,
       track: "face",
       terms: [{ source: "smile", scale: 1 }],
       offset: 0,
       min: 0,
       max: 1,
     },
-    {
+  ];
+  if (includeSurprise) {
+    mappings.push({
       id: "surprised",
       track: "face",
       terms: [{ source: "eye_wide", scale: 0.8 }, { source: "brow_raise", scale: 0.2 }],
       offset: 0,
       min: 0,
       max: 1,
-    },
+    });
+  }
+  mappings.push(
     {
       id: "head.pitch",
       track: "body",
@@ -144,10 +147,17 @@ export const VRM_PROFILE = Object.freeze({
       min: -45,
       max: 45,
     },
-  ],
-  couplings: VRM_VOWELS.map((id) => ({ target: id, driver: "lip_seal", strength: 1 })),
-  sum_limits: [{ targets: [...VRM_VOWELS], limit: 1 }],
-});
+  );
+  return Object.freeze({
+    mappings,
+    couplings: vowels.map((id) => ({ target: id, driver: "lip_seal", strength: 1 })),
+    sum_limits: [{ targets: [...vowels], limit: 1 }],
+  });
+}
+
+export const VRM0_PROFILE = vrmProfile(CANONICAL_VOWELS, "joy", false);
+export const VRM_PROFILE = vrmProfile(["aa", "ih", "ou", "ee", "oh"], "happy", true);
+export const VRM1_PROFILE = VRM_PROFILE;
 
 function assertKnownKeys(obj, allowed, kind) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
@@ -275,7 +285,8 @@ export class ProfileRetargeter {
     let resolved;
     if (typeof spec === "string") {
       if (spec === "live2d") resolved = LIVE2D_PROFILE;
-      else if (spec === "vrm") resolved = VRM_PROFILE;
+      else if (spec === "vrm0") resolved = VRM0_PROFILE;
+      else if (spec === "vrm" || spec === "vrm1") resolved = VRM_PROFILE;
       else throw new RangeError(`Unknown built-in profile: ${spec}`);
     } else {
       resolved = spec;

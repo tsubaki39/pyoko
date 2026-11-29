@@ -218,7 +218,8 @@ impl PyokoProfile {
 pub extern "C" fn pyoko_profile_create(kind: u32) -> *mut PyokoProfile {
     match kind {
         0 => PyokoProfile::new(Profile::live2d()),
-        1 => PyokoProfile::new(Profile::vrm()),
+        1 => PyokoProfile::new(Profile::vrm0()),
+        2 => PyokoProfile::new(Profile::vrm()),
         _ => std::ptr::null_mut(),
     }
 }
@@ -468,7 +469,7 @@ mod tests {
             pyoko_destroy(handle);
         }
 
-        let profile = pyoko_profile_create(1);
+        let profile = pyoko_profile_create(2);
         assert!(!profile.is_null());
         let json = r#"{"mappings":[{"id":"口","track":"mouth","terms":[{"source":"jaw_open","scale":2.0}],"offset":0.0,"min":0.0,"max":1.0}]}"#.as_bytes();
         let custom = unsafe { pyoko_profile_from_json(json.as_ptr(), json.len()) };
@@ -492,6 +493,33 @@ mod tests {
                 -1
             );
             pyoko_profile_destroy(custom);
+            pyoko_profile_destroy(profile);
+        }
+    }
+
+    #[test]
+    fn vrm0_profile_c_abi_exposes_legacy_ids() {
+        let profile = pyoko_profile_create(1);
+        assert!(!profile.is_null());
+        let ids = [
+            "a",
+            "i",
+            "u",
+            "e",
+            "o",
+            "blink",
+            "joy",
+            "head.pitch",
+            "head.yaw",
+        ];
+        unsafe {
+            assert_eq!(pyoko_profile_count(profile), ids.len());
+            for (index, expected) in ids.into_iter().enumerate() {
+                let mut len = 0;
+                let id = pyoko_profile_id(profile, index, &raw mut len);
+                assert!(!id.is_null());
+                assert_eq!(std::slice::from_raw_parts(id, len), expected.as_bytes());
+            }
             pyoko_profile_destroy(profile);
         }
     }

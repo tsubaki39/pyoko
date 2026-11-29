@@ -53,6 +53,9 @@ struct CompileArgs {
 #[derive(Clone, Copy, ValueEnum)]
 enum ProfileKind {
     Live2d,
+    Vrm0,
+    /// VRM 1.0 preset (also accepted as vrm1).
+    #[value(alias = "vrm1")]
     Vrm,
 }
 
@@ -94,6 +97,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let spec = match kind {
                 ProfileKind::Live2d => ProfileSpec::live2d(),
                 ProfileKind::Vrm => ProfileSpec::vrm(),
+                ProfileKind::Vrm0 => ProfileSpec::vrm0(),
             };
             println!("{}", serde_json::to_string_pretty(&spec)?);
             Ok(())

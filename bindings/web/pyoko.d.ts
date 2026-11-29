@@ -79,7 +79,7 @@ export type DialogueEventInput =
 
 export type TrackName = "mouth" | "face" | "body" | "all";
 export type TrackMaskInput = number | TrackName | readonly TrackName[];
-export type ProfileTarget = "live2d" | "vrm" | ProfileSpec;
+export type ProfileTarget = "live2d" | "vrm0" | "vrm" | "vrm1" | ProfileSpec;
 export type WasmSource = string | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface ProfileTermSpec {
@@ -114,6 +114,8 @@ export interface ProfileSpec {
 }
 
 export declare const LIVE2D_PROFILE: Readonly<ProfileSpec>;
+export declare const VRM0_PROFILE: Readonly<ProfileSpec>;
+export declare const VRM1_PROFILE: Readonly<ProfileSpec>;
 export declare const VRM_PROFILE: Readonly<ProfileSpec>;
 
 export interface EmotionInput {

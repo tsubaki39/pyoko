@@ -16,7 +16,14 @@ import {
   writeFrameWordSlice,
   writePairToFrame,
 } from "./protocol.mjs";
-import { createRetargeter, LIVE2D_PROFILE, ProfileRetargeter, VRM_PROFILE } from "./retargeter.mjs";
+import {
+  createRetargeter,
+  LIVE2D_PROFILE,
+  ProfileRetargeter,
+  VRM0_PROFILE,
+  VRM1_PROFILE,
+  VRM_PROFILE,
+} from "./retargeter.mjs";
 
 export {
   createRetargeter,
@@ -31,6 +38,8 @@ export {
   Persona,
   ProfileRetargeter,
   Tracks,
+  VRM0_PROFILE,
+  VRM1_PROFILE,
   VRM_PROFILE,
 };
 
