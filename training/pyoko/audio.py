@@ -41,6 +41,10 @@ class RustFrontend:
                 f"missing {resolved}; run `just build-c` or `cargo build -p pyoko-c --release` first"
             )
         self.lib = ctypes.CDLL(str(resolved))
+        self.lib.pyoko_abi_version.argtypes = []
+        self.lib.pyoko_abi_version.restype = ctypes.c_uint32
+        if self.lib.pyoko_abi_version() != 2:
+            raise RuntimeError(f"{resolved} must use Pyoko C ABI 2")
         self.lib.pyoko_extract_features.argtypes = [
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_float),
@@ -54,12 +58,13 @@ class RustFrontend:
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_uint8),
         ]
-        self.lib.pyoko_dsp_vowels.restype = ctypes.c_int32
+        self.lib.pyoko_dsp_vowels.restype = ctypes.c_uint32
         self.lib.pyoko_create_with_weights.argtypes = [
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.c_size_t,
             ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
         ]
         self.lib.pyoko_create_with_weights.restype = ctypes.c_void_p
         self.lib.pyoko_destroy.argtypes = [ctypes.c_void_p]
@@ -98,9 +103,14 @@ class RustFrontend:
 
     def verify_weights(self, payload: bytes) -> None:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
-        handle = self.lib.pyoko_create_with_weights(RATE, buf, len(payload), 0)
+        status = ctypes.c_uint32()
+        handle = self.lib.pyoko_create_with_weights(
+            RATE, buf, len(payload), 0, ctypes.byref(status)
+        )
         if not handle:
-            raise RuntimeError("pyoko_create_with_weights rejected trained PYKO payload")
+            raise RuntimeError(
+                f"pyoko_create_with_weights rejected trained PYKO payload ({status.value})"
+            )
         self.lib.pyoko_destroy(handle)
 
 

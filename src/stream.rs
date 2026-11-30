@@ -75,12 +75,6 @@ impl<F: Frontend> Engine<F> {
         })
     }
 
-    /// Direct access to the output kernel. Its controls affect the next emitted frame.
-    /// Use the engine's control methods to schedule against the input clock.
-    pub fn performance_mut(&mut self) -> &mut Performance {
-        &mut self.output.performance
-    }
-
     pub fn frames(&self) -> FramePair {
         self.output.performance.frames()
     }

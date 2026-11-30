@@ -72,6 +72,10 @@ pub struct SumLimit {
     pub limit: f32,
 }
 
+/// Retargeting profile shared by Rust, C, and Web.
+///
+/// JSON requires `mappings`. Omitted `couplings` and `sum_limits` default to
+/// empty arrays. Unknown fields are rejected.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "profiles", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "profiles", serde(deny_unknown_fields))]

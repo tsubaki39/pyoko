@@ -115,6 +115,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Time of this frame's discrete state, in seconds since analysis started.
     pub fn seconds(self) -> f64 {
         self.tick as f64 * TICK_SECONDS
     }
@@ -133,7 +134,8 @@ pub struct FramePair {
 impl FramePair {
     /// Samples at an audio-relative render time. Keep this pair bracketing that
     /// time, typically by rendering one tick behind the audio analysis clock.
-    /// Discrete state changes at the exact recorded tick.
+    /// The returned tick and sprite come from the previous frame until the current
+    /// frame's exact time. The continuous values are interpolated between the two.
     pub fn sample(self, seconds: f64) -> Frame {
         let end = self.current.seconds();
         if seconds >= end || self.previous.tick == self.current.tick {

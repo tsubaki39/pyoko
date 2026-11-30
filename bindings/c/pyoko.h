@@ -45,6 +45,10 @@ enum PyokoStatus
   PYOKO_STATUS_INVALID_PERSONA = 3,
   PYOKO_STATUS_MISSING_WEIGHTS = 4,
   PYOKO_STATUS_INVALID_WEIGHTS = 5,
+  PYOKO_STATUS_INVALID_ARGUMENT = 6,
+  PYOKO_STATUS_STREAM_FINISHED = 7,
+  PYOKO_STATUS_CONTROL_LATE = 8,
+  PYOKO_STATUS_CONTROL_QUEUE_FULL = 9,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -73,30 +77,19 @@ extern "C" {
 #endif // __cplusplus
 
 /*
- Returns the native ABI version. Additive symbols preserve version 1.
+ Returns the native ABI version used by this library.
  */
 uint32_t pyoko_abi_version(void);
-
-struct Pyoko *pyoko_create(uint32_t sample_rate, uint32_t frontend, uint32_t persona);
 
 /*
  Writes a status on success or failure when `status` is non-null.
  # Safety
  A non-null status pointer must be aligned and writable.
  */
-struct Pyoko *pyoko_create_checked(uint32_t sample_rate,
-                                   uint32_t frontend,
-                                   uint32_t persona,
-                                   PyokoStatus *status);
-
-/*
- # Safety
- For nonzero len, weights must point to len readable bytes of a PYKO model.
- */
-struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
-                                        const uint8_t *weights,
-                                        size_t len,
-                                        uint32_t persona);
+struct Pyoko *pyoko_create(uint32_t sample_rate,
+                           uint32_t frontend,
+                           uint32_t persona,
+                           PyokoStatus *status);
 
 /*
  Writes a status on success or failure when `status` is non-null.
@@ -104,15 +97,15 @@ struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
  For nonzero len, weights must point to len readable bytes of a PYKO model.
  A non-null status pointer must be aligned, writable, and disjoint from the weights.
  */
-struct Pyoko *pyoko_create_with_weights_checked(uint32_t sample_rate,
-                                                const uint8_t *weights,
-                                                size_t len,
-                                                uint32_t persona,
-                                                PyokoStatus *status);
+struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
+                                        const uint8_t *weights,
+                                        size_t len,
+                                        uint32_t persona,
+                                        PyokoStatus *status);
 
 /*
  # Safety
- A non-null handle must have been created by pyoko_create and be exclusively owned.
+ A non-null handle must have been created by a Pyoko engine constructor and be exclusively owned.
  */
 void pyoko_destroy(struct Pyoko *handle);
 
@@ -122,14 +115,18 @@ void pyoko_destroy(struct Pyoko *handle);
  the call and must never re-enter the handle. The sample array must be aligned,
  readable for len floats and disjoint from the handle. It may be null if len is zero.
  */
-int32_t pyoko_push(struct Pyoko *handle, const float *data, size_t len, PyokoEmit emit, void *user);
+PyokoStatus pyoko_push(struct Pyoko *handle,
+                       const float *data,
+                       size_t len,
+                       PyokoEmit emit,
+                       void *user);
 
 /*
  Drains lookahead for complete ticks and leaves the stream open.
  # Safety
  The handle must be valid and exclusively accessible. Callback safety follows `pyoko_push`.
  */
-int32_t pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
+PyokoStatus pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
 
 /*
  Ends the stream. If `pad_partial_tick` is true, pads an incomplete tick with silence.
@@ -137,47 +134,48 @@ int32_t pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
  # Safety
  The handle and callback must follow the safety rules of pyoko_flush.
  */
-int32_t pyoko_finish(struct Pyoko *handle, bool pad_partial_tick, PyokoEmit emit, void *user);
+PyokoStatus pyoko_finish(struct Pyoko *handle, bool pad_partial_tick, PyokoEmit emit, void *user);
 
 /*
  Schedules an event for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-int32_t pyoko_event(struct Pyoko *handle, uint32_t event);
+PyokoStatus pyoko_event(struct Pyoko *handle, uint32_t event);
 
 /*
  Schedules an event at a 100 Hz audio tick. Zero selects the next input tick.
- Returns -1 if the tick was emitted, the queue is full, or the stream has ended.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-int32_t pyoko_event_at(struct Pyoko *handle, uint64_t tick, uint32_t event);
+PyokoStatus pyoko_event_at(struct Pyoko *handle, uint64_t tick, uint32_t event);
 
 /*
  Schedules emotion for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-int32_t pyoko_emotion(struct Pyoko *handle, float warmth, float tension, float surprise);
+PyokoStatus pyoko_emotion(struct Pyoko *handle, float warmth, float tension, float surprise);
 
 /*
  Schedules emotion at a 100 Hz audio tick. Zero selects the next input tick.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-int32_t pyoko_emotion_at(struct Pyoko *handle,
-                         uint64_t tick,
-                         float warmth,
-                         float tension,
-                         float surprise);
+PyokoStatus pyoko_emotion_at(struct Pyoko *handle,
+                             uint64_t tick,
+                             float warmth,
+                             float tension,
+                             float surprise);
 
 /*
+ Samples the latest pair at a finite, analysis-relative time in seconds.
+ The output tick identifies the discrete state. Continuous values are interpolated.
  # Safety
  A non-null handle must be valid and exclusively accessible. Output must be
  writable and may not alias the handle.
  */
-int32_t pyoko_sample(const struct Pyoko *handle, double seconds, struct PyokoFrame *output);
+PyokoStatus pyoko_sample(const struct Pyoko *handle, double seconds, struct PyokoFrame *output);
 
 struct PyokoProfile *pyoko_profile_create(uint32_t kind);
 
@@ -211,13 +209,14 @@ const uint8_t *pyoko_profile_id(const struct PyokoProfile *handle, size_t index,
  All non-null arguments must be valid and non-aliasing. Output must have
  pyoko_profile_count writable float slots, with masked slots left alone.
  */
-int32_t pyoko_profile_apply(const struct PyokoProfile *handle,
-                            const struct PyokoFrame *frame,
-                            uint8_t bits,
-                            float *output,
-                            size_t len);
+PyokoStatus pyoko_profile_apply(const struct PyokoProfile *handle,
+                                const struct PyokoFrame *frame,
+                                uint8_t bits,
+                                float *output,
+                                size_t len);
 
 /*
+ Returns the number of rows written, or -1 for invalid input or insufficient output space.
  # Safety
  `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
  `out_features` must point to `max_rows * PYOKO_FEATURE_COUNT` writable floats without aliasing.
@@ -233,7 +232,7 @@ ptrdiff_t pyoko_extract_features(uint32_t sample_rate,
  `features` must point to `rows * PYOKO_FEATURE_COUNT` readable floats and `out_classes`
  to `rows` writable bytes without aliasing.
  */
-int32_t pyoko_dsp_vowels(const float *features, size_t rows, uint8_t *out_classes);
+PyokoStatus pyoko_dsp_vowels(const float *features, size_t rows, uint8_t *out_classes);
 
 #ifdef __cplusplus
 }  // extern "C"

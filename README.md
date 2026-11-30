@@ -96,11 +96,11 @@ cargo add bevy_pyoko
 ```rust
 use bevy_pyoko::prelude::*;
 
-let (mut audio, frames) = connect(Engine::new(48_000)?, 64);
+let (mut audio, frames) = connect(Engine::new(48_000)?);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Feed PCM with `audio.push(&pcm)` and read `Res<PerformanceFrames>` in `Update`.
+Feed PCM with `audio.push(&pcm)?` and read `Res<PerformanceFrames>` in `Update`.
 
 ### C / C++
 

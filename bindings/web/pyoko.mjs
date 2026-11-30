@@ -154,13 +154,17 @@ function padPartialTick({ partialTick = "pad" } = {}) {
 function controlError(status) {
   switch (status) {
     case -2:
-      return new RangeError("The Pyoko control tick has already been emitted");
+      return Object.assign(new RangeError("The Pyoko control tick has already been emitted"), {
+        code: "late",
+      });
     case -3:
-      return new Error("The Pyoko stream control queue is full");
+      return Object.assign(new Error("The Pyoko stream control queue is full"), {
+        code: "queue-full",
+      });
     case -4:
-      return new Error("The Pyoko PCM stream has finished");
+      return Object.assign(new Error("The Pyoko stream has finished"), { code: "finished" });
     default:
-      return new Error("Invalid Pyoko stream control");
+      return Object.assign(new Error("Invalid Pyoko stream control"), { code: "invalid" });
   }
 }
 
@@ -210,8 +214,9 @@ class LipSync extends EventTarget {
         this.#finished = data.ok;
         this.#settleFinish?.(data.ok ? undefined : new Error("Pyoko worklet finish failed"));
       } else if (data.kind === "controlerror") {
+        const { code, message } = controlError(data.status);
         this.dispatchEvent(new CustomEvent("controlerror", {
-          detail: { tick: data.tick || undefined, message: controlError(data.status).message },
+          detail: { tick: data.tick || undefined, code, message },
         }));
       } else if (data.kind === "frames") {
         this.#pair.set(data.words.subarray(0, PAIR_WORDS));
@@ -403,7 +408,8 @@ class LipSync extends EventTarget {
 
   #ensureOpen() {
     this.#ensureActive();
-    if (this.#finishPromise) throw new Error("Pyoko lip sync stream has finished or is finishing");
+    if (this.#finished) throw controlError(-4);
+    if (this.#finishPromise) throw new Error("Pyoko lip sync stream is finishing");
   }
 
   #pullFrames(audioRelativeSeconds, targetFrame) {
@@ -579,7 +585,7 @@ class PcmAnalyzer {
 
   #ensureOpen() {
     this.#ensureActive();
-    if (this.#finished) throw new Error("Pyoko PCM stream has already finished");
+    if (this.#finished) throw controlError(-4);
   }
 
   #drain(count, frames) {

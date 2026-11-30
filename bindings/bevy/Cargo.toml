@@ -16,4 +16,4 @@ description = "Bevy plugin for pyoko — CPU-only PCM-driven lip-sync and charac
 bevy_app = { version = "0.20", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
 pyoko = { workspace = true, default-features = true }
-rtrb = "0.4"
+triple_buffer = "9"

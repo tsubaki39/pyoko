@@ -6,7 +6,15 @@ const COUPLING_KEYS = new Set(["target", "driver", "strength"]);
 const SUM_LIMIT_KEYS = new Set(["targets", "limit"]);
 const SPEC_KEYS = new Set(["mappings", "couplings", "sum_limits"]);
 
-export const LIVE2D_PROFILE = Object.freeze({
+function freezePreset(value) {
+  if (value !== null && typeof value === "object") {
+    for (const entry of Object.values(value)) freezePreset(entry);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export const LIVE2D_PROFILE = freezePreset({
   mappings: [
     {
       id: "ParamMouthOpenY",
@@ -148,7 +156,7 @@ function vrmProfile(vowels, smileId, includeSurprise) {
       max: 45,
     },
   );
-  return Object.freeze({
+  return freezePreset({
     mappings,
     couplings: vowels.map((id) => ({ target: id, driver: "lip_seal", strength: 1 })),
     sum_limits: [{ targets: [...vowels], limit: 1 }],
@@ -296,7 +304,7 @@ export class Profile {
   #mappings;
   #couplings;
   #sumLimits;
-  #result;
+  #scratch;
   #mask;
 
   constructor(compiled, tracks) {
@@ -307,7 +315,7 @@ export class Profile {
     this.#ids = Object.freeze(
       compiled.mappings.filter((m) => m.trackBit & this.#mask).map((m) => m.id),
     );
-    this.#result = new Float32Array(compiled.mappings.length);
+    this.#scratch = new Float32Array(compiled.mappings.length);
   }
 
   static prepare(spec, { tracks = "all" } = {}) {
@@ -334,10 +342,9 @@ export class Profile {
     return this.#ids;
   }
 
-  #evaluate(frame) {
+  #evaluate(frame, result) {
     const { weights } = frame;
     const mask = this.#mask;
-    const result = this.#result;
     const source = (name) => {
       const v = weights[name];
       return Number.isFinite(v) ? clamp(Math.fround(v), PARAMETER_MINS[name], 1) : 0;
@@ -387,30 +394,32 @@ export class Profile {
   }
 
   apply(frame, write) {
-    this.#evaluate(frame);
-    for (let i = 0; i < this.#mappings.length; i++) {
-      const { id, trackBit } = this.#mappings[i];
-      if (trackBit & this.#mask) write(id, this.#result[i]);
+    const result = this.#scratch ?? new Float32Array(this.#mappings.length);
+    this.#scratch = null;
+    try {
+      this.#evaluate(frame, result);
+      for (let i = 0; i < this.#mappings.length; i++) {
+        const { id, trackBit } = this.#mappings[i];
+        if (trackBit & this.#mask) write(id, result[i]);
+      }
+    } finally {
+      this.#scratch = result;
     }
   }
 
   map(frame, into = {}) {
-    this.#evaluate(frame);
-    for (let i = 0; i < this.#mappings.length; i++) {
-      const { id, trackBit } = this.#mappings[i];
-      if (trackBit & this.#mask) {
-        if (id === "__proto__") {
-          Object.defineProperty(into, id, {
-            value: this.#result[i],
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } else {
-          into[id] = this.#result[i];
-        }
+    this.apply(frame, (id, value) => {
+      if (id === "__proto__") {
+        Object.defineProperty(into, id, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        into[id] = value;
       }
-    }
+    });
     return into;
   }
 }

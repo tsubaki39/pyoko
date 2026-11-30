@@ -61,6 +61,23 @@ Deno.test("profiles write only selected tracks and accept the same named frames 
   assertStrictEquals(Profile.live2d().map(createFrame()).ParamEyeLOpen, 1);
 });
 
+Deno.test("a nested profile mapping leaves the outer result intact", () => {
+  const profile = Profile.live2d({ tracks: "mouth" });
+  const frame = createFrame();
+  Object.assign(frame.weights, { jaw_open: 1, i: 1 });
+  const rest = createFrame();
+  const result = {};
+  profile.apply(frame, (id, value) => {
+    result[id] = value;
+    if (id === "ParamMouthOpenY") {
+      assertEquals(profile.map(rest), { ParamMouthOpenY: 0, ParamMouthForm: 0 });
+    }
+  });
+  assertEquals(result, { ParamMouthOpenY: 1, ParamMouthForm: 1 });
+  assert(Object.isFrozen(VRM1_PROFILE.mappings[0].terms[0]));
+  assert(Object.isFrozen(VRM1_PROFILE.sum_limits[0].targets));
+});
+
 Deno.test("bundled WASM resolves and the standalone worklet has no imports", async () => {
   assertStrictEquals(
     import.meta.resolve("pyoko-web/pyoko.wasm"),
@@ -165,13 +182,21 @@ Deno.test("control timing and partial tick policy agree across PCM frontends", a
     const frames = analyzer.push(new Float32Array(1_600));
     analyzer.setDialogue("listen", 12);
     analyzer.setDialogue("think");
-    assertThrows(() => analyzer.setDialogue("think", 1), RangeError, "already been emitted");
+    const late = assertThrows(
+      () => analyzer.setDialogue("think", 1),
+      RangeError,
+      "already been emitted",
+    );
+    assertEquals(late.code, "late");
+    for (let i = 0; i < 62; i++) analyzer.setEmotion({}, 20);
+    assertEquals(assertThrows(() => analyzer.setDialogue("speak", 20)).code, "queue-full");
     frames.push(...analyzer.push(new Float32Array(80)), ...analyzer.finish());
     assertEquals(frames.map((f) => f.dialogue), [
       ...Array(10).fill("listening"),
       "thinking",
     ]);
     assert(analyzer.finished);
+    assertEquals(assertThrows(() => analyzer.setDialogue("speak")).code, "finished");
   }
   const pcm = new Float32Array(80);
   const audio = {
@@ -259,6 +284,14 @@ Deno.test("createLipSync attaches a silent branch, supports sampling and detache
     lipSync.addEventListener("mouthchange", (ev) => received.push(ev.detail));
     node.port.onmessage({ data: { kind: "state", tick: 2, mouth: 2, mouthChanged: true } });
     assertEquals(received, [{ tick: 2, mouth: "a" }]);
+    const failures = [];
+    lipSync.addEventListener("controlerror", (ev) => failures.push(ev.detail));
+    node.port.onmessage({ data: { kind: "controlerror", status: -2, tick: 1 } });
+    node.port.onmessage({ data: { kind: "controlerror", status: -3, tick: 0 } });
+    assertEquals(failures, [
+      { tick: 1, code: "late", message: "The Pyoko control tick has already been emitted" },
+      { tick: undefined, code: "queue-full", message: "The Pyoko stream control queue is full" },
+    ]);
 
     const words = new Int32Array(PAIR_WORDS + 2);
     const values = new Float32Array(words.buffer);

@@ -1,67 +1,79 @@
 //! Lock-free handoff from a PCM callback to a Bevy scene.
 
-use std::sync::Mutex;
-
 use bevy_app::{App, Plugin, PreUpdate};
 use bevy_ecs::{prelude::*, schedule::SystemSet};
-use pyoko::{Engine, Frame, FramePair, Frontend, PartialTick, StreamFinished};
-use rtrb::{Consumer, Producer, RingBuffer};
+use pyoko::{
+    ControlError, DialogueEvent, Emotion, Engine, Frame, FramePair, Frontend, PartialTick,
+    StreamFinished,
+};
+use triple_buffer::{Input, Output, triple_buffer};
 
 /// The underlying Pyoko engine and its full API.
 pub use pyoko;
 
 /// Common imports for Bevy applications using Pyoko.
 pub mod prelude {
-    pub use crate::pyoko::{Engine, Parameter};
+    pub use crate::pyoko::{Engine, Parameter, PartialTick};
     pub use crate::{
         AudioInput, CharacterPerformance, PerformanceFrames, PyokoPlugin, ReceivePerformance,
         connect,
     };
 }
 
-/// Moves with the PCM producer and owns the same engine available to native callers.
+/// Moves with the PCM producer and publishes the latest pair for rendering.
 pub struct AudioInput<F> {
-    pub engine: Engine<F>,
-    outgoing: Producer<FramePair>,
+    engine: Engine<F>,
+    outgoing: Input<FramePair>,
 }
 
 impl<F: Frontend> AudioInput<F> {
-    /// Returns the count of new frames dropped if the render thread fell behind.
-    pub fn push(&mut self, pcm: &[f32]) -> Result<usize, StreamFinished> {
-        let (result, dropped) = self.forward(|engine, emit| engine.push(pcm, emit));
-        result.map(|()| dropped)
+    pub fn push(&mut self, pcm: &[f32]) -> Result<(), StreamFinished> {
+        self.engine.push(pcm, |_| {})?;
+        self.outgoing.write(self.engine.frames());
+        Ok(())
     }
 
-    /// Flushes any pending lookahead frames at the end of a stream.
-    pub fn flush(&mut self) -> usize {
-        self.forward(|engine, emit| engine.flush(emit)).1
+    /// Drains lookahead and publishes the latest pair while keeping the stream open.
+    pub fn flush(&mut self) {
+        self.engine.flush(|_| {});
+        self.outgoing.write(self.engine.frames());
     }
 
-    /// Ends the stream and returns the count of new frames lost to queue overflow.
-    pub fn finish(&mut self, partial: PartialTick) -> usize {
-        self.forward(|engine, emit| engine.finish(partial, emit)).1
+    /// Ends the stream and publishes its final pair, which remains available after dropping the producer.
+    pub fn finish(&mut self, partial: PartialTick) {
+        self.engine.finish(partial, |_| {});
+        self.outgoing.write(self.engine.frames());
     }
 
-    fn forward<T>(
-        &mut self,
-        drive: impl FnOnce(&mut Engine<F>, &mut dyn FnMut(Frame)) -> T,
-    ) -> (T, usize) {
-        let outgoing = &mut self.outgoing;
-        let mut previous = self.engine.frames().current;
-        let mut dropped = 0;
-        let result = drive(&mut self.engine, &mut |current| {
-            dropped += usize::from(outgoing.push(FramePair { previous, current }).is_err());
-            previous = current;
-        });
-        (result, dropped)
+    pub fn lookahead_ticks(&self) -> usize {
+        self.engine.lookahead_ticks()
+    }
+
+    /// Schedule a dialogue event for the next input tick.
+    pub fn event(&mut self, event: DialogueEvent) -> Result<(), ControlError> {
+        self.engine.event(event)
+    }
+
+    /// Schedule a dialogue event for a specific 100 Hz audio tick.
+    pub fn event_at(&mut self, tick: u64, event: DialogueEvent) -> Result<(), ControlError> {
+        self.engine.event_at(tick, event)
+    }
+
+    /// Schedule emotion for the next input tick.
+    pub fn set_emotion(&mut self, emotion: Emotion) -> Result<(), ControlError> {
+        self.engine.set_emotion(emotion)
+    }
+
+    /// Schedule emotion for a specific 100 Hz audio tick.
+    pub fn set_emotion_at(&mut self, tick: u64, emotion: Emotion) -> Result<(), ControlError> {
+        self.engine.set_emotion_at(tick, emotion)
     }
 }
 
 /// Use as a resource for one stream, or wrap it in a [`CharacterPerformance`] component.
 #[derive(Resource)]
 pub struct PerformanceFrames {
-    incoming: Mutex<Consumer<FramePair>>,
-    latest: FramePair,
+    incoming: Output<FramePair>,
 }
 
 /// A stream receiver attached to a character entity.
@@ -70,40 +82,26 @@ pub struct CharacterPerformance(pub PerformanceFrames);
 
 impl PerformanceFrames {
     pub fn pair(&self) -> FramePair {
-        self.latest
+        *self.incoming.output_buffer()
     }
 
     pub fn sample(&self, audio_seconds: f64) -> Frame {
-        self.latest.sample(audio_seconds)
+        self.pair().sample(audio_seconds)
     }
 
     fn receive(&mut self) {
-        let consumer = self
-            .incoming
-            .get_mut()
-            .expect("frame consumer is accessed exclusively");
-        for _ in 0..consumer.slots() {
-            if let Ok(pair) = consumer.pop() {
-                self.latest = pair;
-            }
-        }
+        self.incoming.update();
     }
 }
 
 /// Connect one stream. Install the receiver as a resource or wrap it in [`CharacterPerformance`].
-/// When the queue fills, it retains older frames and drops new arrivals.
-pub fn connect<F: Frontend>(
-    engine: Engine<F>,
-    capacity: usize,
-) -> (AudioInput<F>, PerformanceFrames) {
+/// Each Bevy update receives the latest published pair, allowing unread pairs to be replaced.
+pub fn connect<F: Frontend>(engine: Engine<F>) -> (AudioInput<F>, PerformanceFrames) {
     let latest = engine.frames();
-    let (outgoing, incoming) = RingBuffer::new(capacity.max(2));
+    let (outgoing, incoming) = triple_buffer(&latest);
     (
         AudioInput { engine, outgoing },
-        PerformanceFrames {
-            incoming: Mutex::new(incoming),
-            latest,
-        },
+        PerformanceFrames { incoming },
     )
 }
 
@@ -135,36 +133,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bevy_receives_a_consecutive_pair_after_audio_overrun() {
-        let (mut audio, frames) = connect(Engine::new(16_000).unwrap(), 2);
+    fn bevy_receives_latest_consecutive_pair_and_final_pair() {
+        let (mut audio, frames) = connect(Engine::new(16_000).unwrap());
         let mut app = App::new();
         app.insert_resource(frames).add_plugins(PyokoPlugin);
-        assert_eq!(audio.push(&[0.0; 1_120]).unwrap(), 2);
-        app.update();
-        assert_eq!(
-            app.world()
-                .resource::<PerformanceFrames>()
-                .pair()
-                .current
-                .tick,
-            2
-        );
-        assert_eq!(audio.push(&[0.0; 160]).unwrap(), 0);
+        audio.push(&[0.0; 320]).unwrap();
+        audio.push(&[0.0; 800]).unwrap();
         app.update();
         let pair = app.world().resource::<PerformanceFrames>().pair();
-        assert_eq!((pair.previous.tick, pair.current.tick), (4, 5));
+        assert_eq!((pair.previous.tick, pair.current.tick), (3, 4));
+        audio.push(&[0.0; 80]).unwrap();
+        audio.finish(PartialTick::Pad);
+        drop(audio);
+        app.update();
+        let pair = app.world().resource::<PerformanceFrames>().pair();
+        assert_eq!((pair.previous.tick, pair.current.tick), (7, 8));
     }
 
     #[test]
     fn each_character_receives_its_own_stream() {
-        let (mut a, frames_a) = connect(
-            Engine::with_frontend(16_000, pyoko::Dsp, pyoko::Persona::Balanced).unwrap(),
-            8,
-        );
-        let (mut b, frames_b) = connect(
-            Engine::with_frontend(16_000, pyoko::Dsp, pyoko::Persona::Balanced).unwrap(),
-            8,
-        );
+        let (mut a, frames_a) =
+            connect(Engine::with_frontend(16_000, pyoko::Dsp, pyoko::Persona::Balanced).unwrap());
+        let (mut b, frames_b) =
+            connect(Engine::with_frontend(16_000, pyoko::Dsp, pyoko::Persona::Balanced).unwrap());
         let mut app = App::new();
         app.add_plugins(PyokoPlugin);
         let first = app.world_mut().spawn(CharacterPerformance(frames_a)).id();

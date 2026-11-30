@@ -51,7 +51,11 @@ struct CompileArgs {
     profile: Option<PathBuf>,
     #[arg(long, value_enum, value_delimiter = ',', action = clap::ArgAction::Set)]
     tracks: Vec<Track>,
-    /// Emit JSON start, success and failure events to stderr during compilation.
+    /// Write newline-delimited JSON compilation events to stderr after argument parsing.
+    ///
+    /// Emits {"type":"start"} followed by {"type":"success"} or
+    /// {"type":"failure","reason":"..."}. Compilation failures exit with status 1.
+    /// Argument errors use the regular CLI diagnostics and exit with status 2.
     #[arg(long)]
     machine_readable: bool,
 }

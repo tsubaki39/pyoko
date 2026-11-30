@@ -27,7 +27,7 @@ export type WasmSource = string | URL | Response | BufferSource | WebAssembly.Mo
 export interface Frame {
   /** Tick of the discrete state, at 100 Hz. */
   tick: number;
-  /** Sample time in seconds relative to the start of analysis. */
+  /** Continuous sample time in seconds since analysis started. May fall between discrete ticks. */
   seconds: number;
   /** Normalized RMS level of the analysis input, including inputGain. */
   volume: number;
@@ -77,11 +77,19 @@ export interface FinishOptions {
   partialTick?: "pad" | "discard";
 }
 
+export type ControlErrorCode = "invalid" | "late" | "queue-full" | "finished";
+
+/** A synchronous failure to schedule a PCM control. */
+export interface ControlError extends Error {
+  readonly code: ControlErrorCode;
+}
+
 export interface LipSyncEvents {
   mouthchange: CustomEvent<{ tick: number; mouth: MouthShape }>;
   dialoguechange: CustomEvent<{ tick: number; dialogue: DialogueState }>;
   blink: CustomEvent<{ tick: number; eyesClosed: boolean }>;
-  controlerror: CustomEvent<{ tick?: number; message: string }>;
+  /** Asynchronous scheduling failure. Use code to handle it and message for diagnostics. */
+  controlerror: CustomEvent<{ tick?: number; code: ControlErrorCode; message: string }>;
   processorerror: Event;
 }
 
@@ -101,9 +109,9 @@ export interface LipSync extends EventTarget, PerformanceControls, AsyncDisposab
   attach(source: AudioNode | MediaStream): () => void;
   /** Read one tick plus model lookahead behind the audio clock. Reuses the supplied frame. */
   read(frame?: Frame): Frame;
-  /** Sample at analysis-relative seconds, clamped to the last two available ticks. */
+  /** Interpolate weights and volume at analysis-relative seconds, clamped to the last two ticks. */
   sample(seconds: number, frame?: Frame): Frame;
-  /** End analysis and keep the final frame available. Asynchronous control failures emit controlerror. */
+  /** End analysis and keep the final frame available. */
   finish(options?: FinishOptions): Promise<void>;
   dispose(): Promise<void>;
   addEventListener<K extends keyof LipSyncEvents>(
@@ -128,6 +136,7 @@ export interface LipSync extends EventTarget, PerformanceControls, AsyncDisposab
   ): void;
 }
 
+/** Control scheduling failures throw a ControlError synchronously. */
 export interface PcmAnalyzer extends PerformanceControls, Disposable {
   readonly sampleRate: number;
   readonly disposed: boolean;

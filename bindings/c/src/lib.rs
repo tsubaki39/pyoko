@@ -49,12 +49,16 @@ pub enum PyokoStatus {
     InvalidPersona = 3,
     MissingWeights = 4,
     InvalidWeights = 5,
+    InvalidArgument = 6,
+    StreamFinished = 7,
+    ControlLate = 8,
+    ControlQueueFull = 9,
 }
 
 #[unsafe(no_mangle)]
-/// Returns the native ABI version. Additive symbols preserve version 1.
+/// Returns the native ABI version used by this library.
 pub extern "C" fn pyoko_abi_version() -> u32 {
-    1
+    2
 }
 
 unsafe fn report_creation(
@@ -77,16 +81,11 @@ fn create_with(
     Ok(Box::into_raw(Box::new(Pyoko { engine })))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pyoko_create(sample_rate: u32, frontend: u32, persona: u32) -> *mut Pyoko {
-    unsafe { pyoko_create_checked(sample_rate, frontend, persona, std::ptr::null_mut()) }
-}
-
 /// Writes a status on success or failure when `status` is non-null.
 /// # Safety
 /// A non-null status pointer must be aligned and writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_create_checked(
+pub unsafe extern "C" fn pyoko_create(
     sample_rate: u32,
     frontend: u32,
     persona: u32,
@@ -115,26 +114,12 @@ fn create(sample_rate: u32, frontend: u32, persona: u32) -> Result<*mut Pyoko, P
     create_with(sample_rate, frontend, persona)
 }
 
-/// # Safety
-/// For nonzero len, weights must point to len readable bytes of a PYKO model.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_create_with_weights(
-    sample_rate: u32,
-    weights: *const u8,
-    len: usize,
-    persona: u32,
-) -> *mut Pyoko {
-    unsafe {
-        pyoko_create_with_weights_checked(sample_rate, weights, len, persona, std::ptr::null_mut())
-    }
-}
-
 /// Writes a status on success or failure when `status` is non-null.
 /// # Safety
 /// For nonzero len, weights must point to len readable bytes of a PYKO model.
 /// A non-null status pointer must be aligned, writable, and disjoint from the weights.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_create_with_weights_checked(
+pub unsafe extern "C" fn pyoko_create_with_weights(
     sample_rate: u32,
     weights: *const u8,
     len: usize,
@@ -162,7 +147,7 @@ fn create_from_weights(
 }
 
 /// # Safety
-/// A non-null handle must have been created by pyoko_create and be exclusively owned.
+/// A non-null handle must have been created by a Pyoko engine constructor and be exclusively owned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_destroy(handle: *mut Pyoko) {
     if !handle.is_null() {
@@ -184,12 +169,12 @@ pub unsafe extern "C" fn pyoko_push(
     len: usize,
     emit: PyokoEmit,
     user: *mut std::ffi::c_void,
-) -> i32 {
+) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     if (len != 0 && data.is_null()) || len > isize::MAX as usize / size_of::<f32>() {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     }
     let pcm = if len == 0 {
         &[]
@@ -201,7 +186,7 @@ pub unsafe extern "C" fn pyoko_push(
             unsafe { emit(user, &frame.into()) };
         }
     });
-    if result.is_ok() { 0 } else { -1 }
+    result.map_or(PyokoStatus::StreamFinished, |()| PyokoStatus::Ok)
 }
 
 /// Drains lookahead for complete ticks and leaves the stream open.
@@ -212,16 +197,16 @@ pub unsafe extern "C" fn pyoko_flush(
     handle: *mut Pyoko,
     emit: PyokoEmit,
     user: *mut std::ffi::c_void,
-) -> i32 {
+) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     handle.engine.flush(|frame| {
         if let Some(emit) = emit {
             unsafe { emit(user, &frame.into()) };
         }
     });
-    0
+    PyokoStatus::Ok
 }
 
 /// Ends the stream. If `pad_partial_tick` is true, pads an incomplete tick with silence.
@@ -234,9 +219,9 @@ pub unsafe extern "C" fn pyoko_finish(
     pad_partial_tick: bool,
     emit: PyokoEmit,
     user: *mut std::ffi::c_void,
-) -> i32 {
+) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     let partial = if pad_partial_tick {
         PartialTick::Pad
@@ -248,32 +233,36 @@ pub unsafe extern "C" fn pyoko_finish(
             unsafe { emit(user, &frame.into()) };
         }
     });
-    0
+    PyokoStatus::Ok
 }
 
-fn control_status(result: Result<(), ControlError>) -> i32 {
-    if result.is_ok() { 0 } else { -1 }
+fn control_status(result: Result<(), ControlError>) -> PyokoStatus {
+    match result {
+        Ok(()) => PyokoStatus::Ok,
+        Err(ControlError::Finished(_)) => PyokoStatus::StreamFinished,
+        Err(ControlError::Late) => PyokoStatus::ControlLate,
+        Err(ControlError::Full) => PyokoStatus::ControlQueueFull,
+    }
 }
 
 /// Schedules an event for the first tick after the accepted PCM.
 /// # Safety
 /// A non-null handle must be valid and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_event(handle: *mut Pyoko, event: u32) -> i32 {
+pub unsafe extern "C" fn pyoko_event(handle: *mut Pyoko, event: u32) -> PyokoStatus {
     unsafe { pyoko_event_at(handle, 0, event) }
 }
 
 /// Schedules an event at a 100 Hz audio tick. Zero selects the next input tick.
-/// Returns -1 if the tick was emitted, the queue is full, or the stream has ended.
 /// # Safety
 /// A non-null handle must be valid and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_event_at(handle: *mut Pyoko, tick: u64, event: u32) -> i32 {
+pub unsafe extern "C" fn pyoko_event_at(handle: *mut Pyoko, tick: u64, event: u32) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     let Ok(event) = DialogueEvent::try_from(event) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     control_status(if tick == 0 {
         handle.engine.event(event)
@@ -291,7 +280,7 @@ pub unsafe extern "C" fn pyoko_emotion(
     warmth: f32,
     tension: f32,
     surprise: f32,
-) -> i32 {
+) -> PyokoStatus {
     unsafe { pyoko_emotion_at(handle, 0, warmth, tension, surprise) }
 }
 
@@ -305,9 +294,9 @@ pub unsafe extern "C" fn pyoko_emotion_at(
     warmth: f32,
     tension: f32,
     surprise: f32,
-) -> i32 {
+) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     let emotion = Emotion {
         warmth,
@@ -321,6 +310,8 @@ pub unsafe extern "C" fn pyoko_emotion_at(
     })
 }
 
+/// Samples the latest pair at a finite, analysis-relative time in seconds.
+/// The output tick identifies the discrete state. Continuous values are interpolated.
 /// # Safety
 /// A non-null handle must be valid and exclusively accessible. Output must be
 /// writable and may not alias the handle.
@@ -329,15 +320,15 @@ pub unsafe extern "C" fn pyoko_sample(
     handle: *const Pyoko,
     seconds: f64,
     output: *mut PyokoFrame,
-) -> i32 {
+) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
-    if output.is_null() {
-        return -1;
+    if output.is_null() || !seconds.is_finite() {
+        return PyokoStatus::InvalidArgument;
     }
     unsafe { output.write(handle.engine.frames().sample(seconds).into()) };
-    0
+    PyokoStatus::Ok
 }
 
 pub struct PyokoProfile {
@@ -419,13 +410,13 @@ pub unsafe extern "C" fn pyoko_profile_apply(
     bits: u8,
     output: *mut f32,
     len: usize,
-) -> i32 {
+) -> PyokoStatus {
     let (Some(handle), Some(frame)) = (unsafe { (handle.as_ref(), frame.as_ref()) }) else {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     };
     let count = handle.profile.mappings().len();
     if len < count || (count != 0 && output.is_null()) {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     }
     if count != 0 {
         let output = unsafe { std::slice::from_raw_parts_mut(output, count) };
@@ -438,9 +429,10 @@ pub unsafe extern "C" fn pyoko_profile_apply(
             output,
         );
     }
-    0
+    PyokoStatus::Ok
 }
 
+/// Returns the number of rows written, or -1 for invalid input or insufficient output space.
 /// # Safety
 /// `pcm` must point to `pcm_len` readable floats (or be null when `pcm_len == 0`).
 /// `out_features` must point to `max_rows * PYOKO_FEATURE_COUNT` writable floats without aliasing.
@@ -497,15 +489,15 @@ pub unsafe extern "C" fn pyoko_dsp_vowels(
     features: *const f32,
     rows: usize,
     out_classes: *mut u8,
-) -> i32 {
+) -> PyokoStatus {
     if rows == 0 {
-        return 0;
+        return PyokoStatus::Ok;
     }
     if rows > isize::MAX as usize / (FEATURE_COUNT * size_of::<f32>())
         || features.is_null()
         || out_classes.is_null()
     {
-        return -1;
+        return PyokoStatus::InvalidArgument;
     }
     let raw = unsafe { std::slice::from_raw_parts(features, rows * FEATURE_COUNT) };
     let out = unsafe { std::slice::from_raw_parts_mut(out_classes, rows) };
@@ -513,7 +505,7 @@ pub unsafe extern "C" fn pyoko_dsp_vowels(
     for (src, dst) in in_rows.iter().zip(out.iter_mut()) {
         *dst = Dsp::vowel_class(src);
     }
-    0
+    PyokoStatus::Ok
 }
 
 #[cfg(test)]
@@ -521,8 +513,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_creation_reports_why_it_failed() {
-        assert_eq!(pyoko_abi_version(), 1);
+    fn creation_reports_why_it_failed() {
+        assert_eq!(pyoko_abi_version(), 2);
         let mut status = std::mem::MaybeUninit::<PyokoStatus>::uninit();
         unsafe {
             for (rate, frontend, persona, expected) in [
@@ -530,44 +522,39 @@ mod tests {
                 (16_000, 9, 0, PyokoStatus::InvalidFrontend),
                 (16_000, 1, 9, PyokoStatus::InvalidPersona),
             ] {
-                assert!(
-                    pyoko_create_checked(rate, frontend, persona, status.as_mut_ptr()).is_null()
-                );
+                assert!(pyoko_create(rate, frontend, persona, status.as_mut_ptr()).is_null());
                 assert_eq!(status.assume_init(), expected);
             }
             #[cfg(not(feature = "bundled-weights"))]
             {
-                assert!(pyoko_create_checked(16_000, 0, 0, status.as_mut_ptr()).is_null());
+                assert!(pyoko_create(16_000, 0, 0, status.as_mut_ptr()).is_null());
                 assert_eq!(status.assume_init(), PyokoStatus::MissingWeights);
             }
             assert!(
-                pyoko_create_with_weights_checked(
-                    16_000,
-                    b"PYKO".as_ptr(),
-                    4,
-                    0,
-                    status.as_mut_ptr()
-                )
-                .is_null()
+                pyoko_create_with_weights(16_000, b"PYKO".as_ptr(), 4, 0, status.as_mut_ptr())
+                    .is_null()
             );
             assert_eq!(status.assume_init(), PyokoStatus::InvalidWeights);
 
-            let handle = pyoko_create_checked(16_000, 1, 0, status.as_mut_ptr());
+            let handle = pyoko_create(16_000, 1, 0, status.as_mut_ptr());
             assert!(!handle.is_null());
             assert_eq!(status.assume_init(), PyokoStatus::Ok);
             let pcm = [0.0; 80];
             assert_eq!(
                 pyoko_push(handle, pcm.as_ptr(), pcm.len(), None, std::ptr::null_mut()),
-                0
+                PyokoStatus::Ok
             );
-            assert_eq!(pyoko_event_at(handle, 1, 2), 0);
-            assert_eq!(pyoko_finish(handle, true, None, std::ptr::null_mut()), 0);
+            assert_eq!(pyoko_event_at(handle, 1, 2), PyokoStatus::Ok);
+            assert_eq!(
+                pyoko_finish(handle, true, None, std::ptr::null_mut()),
+                PyokoStatus::Ok
+            );
             let mut frame = PyokoFrame::default();
-            assert_eq!(pyoko_sample(handle, 0.01, &raw mut frame), 0);
+            assert_eq!(pyoko_sample(handle, 0.01, &raw mut frame), PyokoStatus::Ok);
             assert_eq!((frame.tick, frame.dialogue), (1, 1));
             assert_eq!(
                 pyoko_push(handle, pcm.as_ptr(), pcm.len(), None, std::ptr::null_mut()),
-                -1
+                PyokoStatus::StreamFinished
             );
             pyoko_destroy(handle);
         }
@@ -575,26 +562,41 @@ mod tests {
 
     #[test]
     fn engine_c_abi_lifecycle_and_guards() {
-        assert!(pyoko_create(16_000, 9, 0).is_null());
-        assert!(pyoko_create(16_000, 0, 9).is_null());
-        assert!(pyoko_create(4_000, 1, 0).is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK4".as_ptr(), 4, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK5".as_ptr(), 4, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYK6".as_ptr(), 4, 0) }.is_null());
-        assert!(unsafe { pyoko_create_with_weights(16_000, b"PYKO".as_ptr(), 4, 0) }.is_null());
+        for payload in [b"".as_slice(), b"PYK4", b"PYK5", b"PYK6", b"PYKO"] {
+            assert!(
+                unsafe {
+                    pyoko_create_with_weights(
+                        16_000,
+                        payload.as_ptr(),
+                        payload.len(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                }
+                .is_null()
+            );
+        }
+        assert!(
+            unsafe {
+                pyoko_create_with_weights(16_000, std::ptr::null(), 0, 0, std::ptr::null_mut())
+            }
+            .is_null()
+        );
         assert_eq!(
             unsafe { pyoko_flush(std::ptr::null_mut(), None, std::ptr::null_mut()) },
-            -1
+            PyokoStatus::InvalidArgument
         );
 
-        let handle = pyoko_create(16_000, 1, 0);
+        let handle = unsafe { pyoko_create(16_000, 1, 0, std::ptr::null_mut()) };
         assert!(!handle.is_null());
         unsafe {
-            assert_eq!(pyoko_event(std::ptr::null_mut(), 0), -1);
-            assert_eq!(pyoko_event(handle, 99), -1);
-            assert_eq!(pyoko_event(handle, 2), 0);
-            assert_eq!(pyoko_emotion(handle, 0.5, 0.2, 0.1), 0);
+            assert_eq!(
+                pyoko_event(std::ptr::null_mut(), 0),
+                PyokoStatus::InvalidArgument
+            );
+            assert_eq!(pyoko_event(handle, 99), PyokoStatus::InvalidArgument);
+            assert_eq!(pyoko_event(handle, 2), PyokoStatus::Ok);
+            assert_eq!(pyoko_emotion(handle, 0.5, 0.2, 0.1), PyokoStatus::Ok);
 
             let pcm = [0.1_f32; 320];
             let mut ticks = 0_usize;
@@ -612,18 +614,38 @@ mod tests {
                     Some(on_frame),
                     (&raw mut ticks).cast()
                 ),
-                0
+                PyokoStatus::Ok
             );
             assert_eq!(
                 pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()),
-                0
+                PyokoStatus::Ok
             );
             assert_eq!(ticks, 2);
 
             let mut sampled = PyokoFrame::default();
-            assert_eq!(pyoko_sample(handle, 0.015, &raw mut sampled), 0);
-            assert!(sampled.tick >= 1);
-            assert_eq!(pyoko_sample(handle, 0.015, std::ptr::null_mut()), -1);
+            assert_eq!(
+                pyoko_sample(handle, 0.015, &raw mut sampled),
+                PyokoStatus::Ok
+            );
+            assert_eq!(sampled.tick, 1);
+            assert_eq!(
+                pyoko_sample(handle, 0.015, std::ptr::null_mut()),
+                PyokoStatus::InvalidArgument
+            );
+            assert_eq!(
+                pyoko_sample(handle, f64::NAN, &raw mut sampled),
+                PyokoStatus::InvalidArgument
+            );
+            assert_eq!(pyoko_event_at(handle, 2, 0), PyokoStatus::ControlLate);
+            for _ in 0..64 {
+                assert_eq!(pyoko_emotion_at(handle, 3, 0.5, 0.2, 0.1), PyokoStatus::Ok);
+            }
+            assert_eq!(pyoko_event(handle, 0), PyokoStatus::ControlQueueFull);
+            assert_eq!(
+                pyoko_finish(handle, false, None, std::ptr::null_mut()),
+                PyokoStatus::Ok
+            );
+            assert_eq!(pyoko_event(handle, 0), PyokoStatus::StreamFinished);
             pyoko_destroy(handle);
         }
     }
@@ -631,7 +653,9 @@ mod tests {
     #[test]
     fn custom_weights_and_profile_c_abi_work() {
         let bytes = include_bytes!("../../../assets/acoustic.pyk");
-        let handle = unsafe { pyoko_create_with_weights(16_000, bytes.as_ptr(), bytes.len(), 1) };
+        let handle = unsafe {
+            pyoko_create_with_weights(16_000, bytes.as_ptr(), bytes.len(), 1, std::ptr::null_mut())
+        };
         assert!(!handle.is_null());
         unsafe {
             let pcm = [0.15_f32; 640];
@@ -647,12 +671,12 @@ mod tests {
                     Some(on_frame),
                     (&raw mut ticks).cast()
                 ),
-                0
+                PyokoStatus::Ok
             );
             assert_eq!(ticks, 1);
             assert_eq!(
                 pyoko_flush(handle, Some(on_frame), (&raw mut ticks).cast()),
-                0
+                PyokoStatus::Ok
             );
             assert_eq!(ticks, 4);
             pyoko_destroy(handle);
@@ -674,12 +698,12 @@ mod tests {
             let mut out = [-1.0_f32; 1];
             assert_eq!(
                 pyoko_profile_apply(custom, &raw const frame, 1, out.as_mut_ptr(), 1),
-                0
+                PyokoStatus::Ok
             );
             assert!((out[0] - 0.8).abs() < 1e-6);
             assert_eq!(
                 pyoko_profile_apply(custom, &raw const frame, 1, out.as_mut_ptr(), 0),
-                -1
+                PyokoStatus::InvalidArgument
             );
             pyoko_profile_destroy(custom);
             pyoko_profile_destroy(profile);
@@ -737,7 +761,7 @@ mod tests {
         let mut classes = vec![0_u8; 10];
         assert_eq!(
             unsafe { pyoko_dsp_vowels(features.as_ptr(), 10, classes.as_mut_ptr()) },
-            0
+            PyokoStatus::Ok
         );
         assert!(classes.iter().all(|&c| c < 5));
     }

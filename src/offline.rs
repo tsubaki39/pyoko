@@ -42,6 +42,7 @@ pub enum Viseme {
     Breath,
 }
 
+/// A timed cue in input audio seconds. JSON requires `start` and `end`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cue {
     pub start: f64,
@@ -49,6 +50,7 @@ pub struct Cue {
     #[serde(default)]
     pub text: String,
     pub viseme: Option<Viseme>,
+    /// Blend strength from zero to one. Defaults to one in JSON.
     #[serde(default = "full_strength")]
     pub strength: f32,
 }
@@ -57,12 +59,16 @@ const fn full_strength() -> f32 {
     1.0
 }
 
+/// A dialogue event at `at` seconds from the start of the input audio.
+/// JSON uses snake-case event names such as `speak` or `partner_started`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TimedEvent {
     pub at: f64,
     pub event: DialogueEvent,
 }
 
+/// Optional transcript, cues, and events for offline animation.
+/// Cues must be ordered and disjoint. Events must be ordered by time.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Alignment {
     pub transcript: Option<String>,
@@ -112,13 +118,16 @@ pub struct Clip {
     alignment: Alignment,
 }
 
+/// JSON animation exported by [`Clip::ir`].
 #[derive(Serialize, Deserialize)]
 pub struct AnimationIr {
+    /// Format version. The exporter writes version 1.
     pub version: u32,
     pub ticks_per_second: u32,
     pub source_seconds: f64,
     pub duration_seconds: f64,
     pub parameters: Vec<String>,
+    /// Keyframes with discrete states and continuous values in `parameters` order.
     pub keyframes: Vec<Frame>,
     pub alignment: Alignment,
 }
