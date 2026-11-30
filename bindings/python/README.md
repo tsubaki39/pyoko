@@ -7,7 +7,7 @@ Python bindings for [pyoko](https://github.com/tsubaki39/pyoko) — CPU-only PCM
 
 ## Usage
 
-Requires CPython 3.11+. Wheels target Linux x86-64 (glibc 2.28+), Windows x86-64, and macOS ARM64.
+Requires CPython 3.11+. Wheels target Ubuntu 24.04 (x86-64), Windows x86-64, and macOS ARM64.
 
 ```sh
 pip install pyoko-py

@@ -61,7 +61,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: just check
 
-  build-native:
+  build-packages:
     needs: check
     runs-on: ${{ matrix.os }}
     strategy:
@@ -79,50 +79,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.14"
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: x64
-      - name: Build, package, and smoke-test
-        run: python .github/scripts/package-native.py "${{ matrix.target }}" "${{ needs.check.outputs.version }}" dist
+      - name: Build, package, and smoke-test native artifacts
+        run: uv run python .github/scripts/package-native.py "${{ matrix.target }}" "${{ needs.check.outputs.version }}" dist/native
       - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.target }}
-          path: dist/
+          path: dist/native/
           if-no-files-found: error
           overwrite: true
 
-  build-python-wheels:
-    needs: check
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            manylinux: "2_28"
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.14"
-      - uses: PyO3/maturin-action@v1
-        with:
-          maturin-version: "1.16.0"
-          working-directory: bindings/python
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          args: --locked --release --out ../../dist/python
+      - name: Build Python wheel
+        working-directory: bindings/python
+        run: uvx maturin@1.16.0 build --locked --release --target "${{ matrix.target }}" --compatibility pypi --out ../../dist/python
       - name: Test wheel on CPython 3.11 and 3.14
         shell: bash
         run: |
@@ -140,7 +115,7 @@ jobs:
 
   publish-github:
     if: github.event_name == 'push'
-    needs: [check, build-native]
+    needs: [check, build-packages]
     runs-on: ubuntu-latest
     concurrency:
       group: github-release-${{ github.ref }}
@@ -236,7 +211,7 @@ jobs:
 
   publish-pypi:
     if: github.event_name == 'push'
-    needs: build-python-wheels
+    needs: build-packages
     runs-on: ubuntu-latest
     permissions:
       contents: read
