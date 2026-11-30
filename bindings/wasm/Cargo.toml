@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 pyoko_core = { package = "pyoko", path = "../..", default-features = false }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
