@@ -8,7 +8,6 @@ dependencies = [
   "huggingface-hub==2.4.0",
   "torch==2.15.0",
   "torchaudio==2.11.1",
-  "triton-xpu>=3.9.0; sys_platform == 'win32'",
   "numpy==2.5.5",
   "scipy==1.18.1",
   "soundfile==0.14.0",
@@ -19,6 +18,18 @@ dependencies = [
   "cn2an==0.5.24",
   "pyopenjtalk-plus==0.4.1.post10",
   "inflect>=7.5",
+]
+
+[project.optional-dependencies]
+cpu = ["torch==2.15.0", "torchaudio==2.11.1"]
+cuda = [
+  "torch==2.15.0; sys_platform == 'win32' or sys_platform == 'linux'",
+  "torchaudio==2.11.1; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+xpu = [
+  "torch==2.15.0; sys_platform == 'win32' or sys_platform == 'linux'",
+  "torchaudio==2.11.1; sys_platform == 'win32' or sys_platform == 'linux'",
+  "triton-xpu>=3.9.0; sys_platform == 'win32' or sys_platform == 'linux'",
 ]
 
 [dependency-groups]
@@ -41,6 +52,7 @@ known-first-party = ["pyoko"]
 
 [tool.uv]
 package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "xpu" }]]
 environments = [
   "sys_platform == 'win32' and platform_machine == 'AMD64'",
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
@@ -49,23 +61,28 @@ environments = [
 
 [tool.uv.sources]
 torch = [
-  { index = "pytorch-xpu", marker = "sys_platform == 'win32'" },
-  { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+  { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+  { index = "pytorch-cu132", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+  { index = "pytorch-xpu", extra = "xpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
 torchaudio = [
-  { index = "pytorch-xpu", marker = "sys_platform == 'win32'" },
-  { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+  { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+  { index = "pytorch-cu132", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+  { index = "pytorch-xpu", extra = "xpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
-triton-xpu = { index = "pytorch-xpu" }
-intel-cmplr-lib-rt = { index = "pytorch-xpu" }
-intel-sycl-rt = { index = "pytorch-xpu" }
-
-[[tool.uv.index]]
-name = "pytorch-xpu"
-url = "https://download.pytorch.org/whl/xpu"
-explicit = true
+triton-xpu = { index = "pytorch-xpu", extra = "xpu" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-xpu"
+url = "https://download.pytorch.org/whl/xpu"
 explicit = true

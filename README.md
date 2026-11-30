@@ -114,10 +114,17 @@ To build from source, run `cargo build -p pyoko-c --release` and use [pyoko.h](b
 
 ## Development & Training
 
-Workspace tasks require [rustup](https://www.rust-lang.org/tools/install), [just](https://github.com/casey/just), [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), and [uv](https://github.com/astral-sh/uv). Common tasks (run `just --list` for all):
+Workspace tasks require [rustup](https://www.rust-lang.org/tools/install), [just](https://github.com/casey/just), [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), and [uv](https://github.com/astral-sh/uv). Choose one setup command.
 
 ```sh
-just setup        # install wasm32 target, dev tools, and Python deps
+just setup                 # CPU / macOS MPS
+just setup --extra cuda    # NVIDIA CUDA 13.2 (Linux/Windows)
+just setup --extra xpu     # Intel GPU (Linux/Windows)
+```
+
+Use `just sync` with the same flags to switch backends, or `just --list` to see all tasks.
+
+```sh
 just build-wasm   # build bindings/web/pyoko.wasm (or build-wasm-slim)
 just fetch        # download training datasets and alignment teachers
 just align        # generate --alignment JSON from a transcript
@@ -125,8 +132,6 @@ just train        # train acoustic.pyk -> training/runs/acoustic/
 ```
 
 Training recipes live in [training/recipes/](training/recipes/). See [assets/README.md](assets/README.md) and [assets/metrics.json](assets/metrics.json) for model details and evaluation metrics.
-
-The locked `uv` environment targets CPU/XPU rather than CUDA out of the box. To train on an NVIDIA GPU, update the PyTorch index in [training/pyproject.toml](training/pyproject.toml) and re-lock with `uv`.
 
 ## License
 

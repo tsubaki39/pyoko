@@ -12,10 +12,9 @@ default:
 # ─── Setup ───────────────────────────────────────────────────
 
 [group('setup')]
-setup:
+setup *args="--extra cpu": && (sync args)
     rustup target add wasm32-unknown-unknown
     cargo binstall -y cbindgen dprint deno
-    uv sync --project training --locked
 
 # ─── Verify ──────────────────────────────────────────────────
 
@@ -24,14 +23,14 @@ fmt:
     cargo fmt --all
     cargo fmt --manifest-path {{ wasm_manifest }} --all
     dprint fmt
-    uv run --directory training --locked ruff format .
+    uv run --directory training --no-sync ruff format .
 
 [group('verify')]
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path {{ wasm_manifest }} --all -- --check
     dprint check
-    uv run --directory training --locked ruff format --check .
+    uv run --directory training --no-sync ruff format --check .
 
 [group('verify')]
 lint:
@@ -39,7 +38,7 @@ lint:
     cargo clippy --manifest-path {{ wasm_manifest }} --target wasm32-unknown-unknown --all-targets -- -D warnings
     cbindgen --config bindings/c/cbindgen.toml --crate pyoko-c --output bindings/c/pyoko.h --verify
     cargo doc --workspace --no-deps --all-features
-    uv run --directory training --locked ruff check .
+    uv run --directory training --no-sync ruff check .
     deno check --config bindings/web/deno.json bindings/web
 
 [group('verify')]
@@ -61,7 +60,7 @@ test-web: build-wasm
 
 [group('test')]
 test-py:
-    uv run --project training --locked python -m unittest discover -s training/tests -t training
+    uv run --project training --no-sync python -m unittest discover -s training/tests -t training
 
 [group('test')]
 bench:
@@ -98,21 +97,21 @@ cli *args="":
     cargo run --release --features offline --bin pyoko -- {{ args }}
 
 [group('train')]
-sync:
-    uv sync --project training --locked
+sync *args="--extra cpu":
+    uv sync --project training --locked {{ args }}
 
 [group('train')]
 fetch *args="":
-    uv run --project training --locked training/hub.py fetch {{ args }}
+    uv run --project training --no-sync training/hub.py fetch {{ args }}
 
 [group('train')]
 align *args="":
-    uv run --project training --locked training/align.py {{ args }}
+    uv run --project training --no-sync training/align.py {{ args }}
 
 [group('train')]
 train *args="":
-    uv run --project training --locked training/train.py {{ args }}
+    uv run --project training --no-sync training/train.py {{ args }}
 
 [group('train')]
 publish *args="":
-    uv run --project training --locked training/hub.py publish {{ args }}
+    uv run --project training --no-sync training/hub.py publish {{ args }}
