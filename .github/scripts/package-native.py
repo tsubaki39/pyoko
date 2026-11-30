@@ -46,12 +46,13 @@ def smoke_c(sdk, scratch, shared, static, windows):
         """#include "pyoko.h"
 
 int main(void) {
-    Pyoko *engine = pyoko_create(48000, PYOKO_MICRO, PYOKO_BALANCED);
+    PyokoStatus status = PYOKO_STATUS_INVALID_ARGUMENT;
+    Pyoko *engine = pyoko_create(48000, PYOKO_MICRO, PYOKO_BALANCED, &status);
     if (engine == NULL) {
         return 1;
     }
     pyoko_destroy(engine);
-    return 0;
+    return status == PYOKO_STATUS_OK ? 0 : 1;
 }
 """,
         encoding="utf-8",
