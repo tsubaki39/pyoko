@@ -95,6 +95,49 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  build-python-wheels:
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.14"
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: "1.16.0"
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --locked --release --out ../../dist/python
+      - name: Test wheel on CPython 3.11 and 3.14
+        shell: bash
+        run: |
+          wheel=(dist/python/*.whl)
+          for version in 3.11 3.14; do
+            uv run --isolated --python "$version" --with "${wheel[0]}" \
+              python -I -m unittest discover -s bindings/python/tests
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-wheel-${{ matrix.target }}
+          path: dist/python/*.whl
+          if-no-files-found: error
+          overwrite: true
+
   publish-github:
     if: github.event_name == 'push'
     needs: [check, build-native]
@@ -190,3 +233,18 @@ jobs:
       - run: just build-wasm
       - working-directory: bindings/web
         run: npm publish
+
+  publish-pypi:
+    if: github.event_name == 'push'
+    needs: build-python-wheels
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -1,0 +1,63 @@
+from collections.abc import Sequence
+from typing import Literal
+
+from _typeshed import ReadableBuffer
+
+_Frontend = Literal["micro", "dsp"]
+_Persona = Literal["balanced", "lively", "reserved"]
+_PartialTick = Literal["pad", "discard"]
+_DialogueMode = Literal["automatic", "listen", "think", "speak", "interrupt"]
+_Track = Literal["mouth", "face", "body"]
+_Mouth = Literal["closed", "neutral_open", "a", "i", "u", "e", "o"]
+_Dialogue = Literal["listening", "thinking", "speaking", "recovering"]
+
+class Frame:
+    @property
+    def tick(self) -> int: ...
+    @property
+    def seconds(self) -> float: ...
+    @property
+    def weights(self) -> dict[str, float]: ...
+    @property
+    def mouth(self) -> _Mouth: ...
+    @property
+    def eyes_closed(self) -> bool: ...
+    @property
+    def dialogue(self) -> _Dialogue: ...
+
+class Engine:
+    def __init__(
+        self,
+        sample_rate: int,
+        *,
+        frontend: _Frontend = "micro",
+        persona: _Persona = "balanced",
+        weights: bytes | None = None,
+    ) -> None: ...
+    def push(self, pcm: Sequence[float] | ReadableBuffer) -> list[Frame]: ...
+    def flush(self) -> list[Frame]: ...
+    def finish(self, *, partial_tick: _PartialTick = "pad") -> list[Frame]: ...
+    def sample(self, seconds: float) -> Frame: ...
+    def set_dialogue(self, mode: _DialogueMode, *, tick: int | None = None) -> None: ...
+    def set_partner_speaking(self, speaking: bool, *, tick: int | None = None) -> None: ...
+    def set_emotion(
+        self,
+        *,
+        warmth: float = 0.0,
+        tension: float = 0.0,
+        surprise: float = 0.0,
+        tick: int | None = None,
+    ) -> None: ...
+
+class Profile:
+    @staticmethod
+    def live2d(*, tracks: Sequence[_Track] | None = None) -> Profile: ...
+    @staticmethod
+    def vrm0(*, tracks: Sequence[_Track] | None = None) -> Profile: ...
+    @staticmethod
+    def vrm1(*, tracks: Sequence[_Track] | None = None) -> Profile: ...
+    @staticmethod
+    def from_json(json: str, *, tracks: Sequence[_Track] | None = None) -> Profile: ...
+    def map(self, frame: Frame) -> dict[str, float]: ...
+
+__all__ = ["Engine", "Frame", "Profile"]

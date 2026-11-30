@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pyoko-py"
+dynamic = ["version"]
+description = "Python bindings for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[project.urls]
+Repository = "https://github.com/tsubaki39/pyoko"
+
+[tool.maturin]
+python-source = "python"
+module-name = "pyoko._native"

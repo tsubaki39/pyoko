@@ -4,6 +4,7 @@
 [![Crates.io](https://img.shields.io/crates/v/pyoko.svg)](https://crates.io/crates/pyoko)
 [![Docs.rs](https://docs.rs/pyoko/badge.svg)](https://docs.rs/pyoko)
 [![npm](https://img.shields.io/npm/v/pyoko-web.svg)](https://www.npmjs.com/package/pyoko-web)
+[![PyPI](https://img.shields.io/pypi/v/pyoko-py.svg)](https://pypi.org/project/pyoko-py/)
 [![Hugging Face](https://img.shields.io/badge/huggingface-pyoko--acoustic-orange.svg)](https://huggingface.co/tsubaki39/pyoko-acoustic)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -84,6 +85,26 @@ requestAnimationFrame(render);
 ```
 
 Use `analyzeAudio` for batch analysis.
+
+### Python
+
+Requires CPython 3.11+.
+
+```sh
+pip install pyoko-py
+```
+
+```python
+import pyoko
+
+engine = pyoko.Engine(48_000)
+profile = pyoko.Profile.live2d()
+for frame in engine.push(pcm) + engine.finish():
+    values = profile.map(frame)
+    # Apply the values to your rig.
+```
+
+Pass a list of samples, an `array('f')`, or a one-dimensional NumPy `float32` array to `push`.
 
 ### Bevy
 
