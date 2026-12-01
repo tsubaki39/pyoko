@@ -5,7 +5,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 categories = ["multimedia::audio", "game-development"]
 edition = "2024"
 keywords = ["lip-sync", "viseme", "live2d", "vrm", "audio"]
@@ -14,7 +14,7 @@ repository = "https://github.com/tsubaki39/pyoko"
 rust-version = "1.95"
 
 [workspace.dependencies]
-pyoko = { version = "0.3.1", path = ".", default-features = false }
+pyoko = { version = "0.4.0", path = ".", default-features = false }
 
 [package]
 name = "pyoko"
