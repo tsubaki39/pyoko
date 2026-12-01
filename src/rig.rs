@@ -1,8 +1,7 @@
 //! Canonical channels and sprite states independent of the destination rig.
 
 pub const PARAMETER_COUNT: usize = 15;
-pub const TICK_HZ: u32 = 100;
-pub const TICK_SECONDS: f64 = 1.0 / TICK_HZ as f64;
+pub use crate::{TICK_HZ, TICK_SECONDS};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +111,8 @@ pub struct Frame {
     pub tick: u64,
     pub values: [f32; PARAMETER_COUNT],
     pub sprite: Sprite,
+    #[cfg_attr(feature = "offline", serde(skip))]
+    pub level: f32,
 }
 
 impl Frame {
@@ -137,19 +138,32 @@ impl FramePair {
     /// The returned tick and sprite come from the previous frame until the current
     /// frame's exact time. The continuous values are interpolated between the two.
     pub fn sample(self, seconds: f64) -> Frame {
-        let end = self.current.seconds();
-        if seconds >= end || self.previous.tick == self.current.tick {
+        let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
+        if fraction == 1.0 {
             return self.current;
         }
-        let start = self.previous.seconds();
-        if !seconds.is_finite() || seconds <= start {
+        if fraction == 0.0 {
             return self.previous;
         }
-        let fraction = ((seconds - start) / (end - start)) as f32;
+        let fraction = fraction as f32;
         let mut frame = self.previous;
         for (index, value) in frame.values.iter_mut().enumerate() {
             *value += (self.current.values[index] - *value) * fraction;
         }
+        frame.level += (self.current.level - frame.level) * fraction;
         frame
     }
+}
+
+pub(crate) fn unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn jaw_open(voice: f32, vowels: [f32; 5], breath: f32, seal: f32) -> f32 {
+    (0.44 * voice + 0.55 * vowels[0] + 0.26 * (vowels[3] + vowels[4]) + 0.4 * breath)
+        * (1.0 - 0.9 * seal)
 }

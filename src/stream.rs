@@ -1,19 +1,14 @@
 use crate::{
-    Acoustic, AcousticFrame, DialogueEvent, Emotion, Frame, FramePair, Frontend, Micro,
-    PartialTick, Performance, Persona, SampleRateError,
+    Animator, Cmvn, DialogueEvent, Emotion, Frame, FramePair, LipSync, LipSyncFrame,
+    LipSyncLoadError, PartialTick, Persona, SampleRateError,
+    frontend::{Dsp, Frontend, Micro},
 };
 use std::collections::VecDeque;
 
 const CONTROL_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the PCM stream has finished")]
-pub struct StreamFinished;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ControlError {
-    #[error(transparent)]
-    Finished(#[from] StreamFinished),
     #[error("the control tick has already been emitted")]
     Late,
     #[error("the stream control queue is full")]
@@ -26,61 +21,91 @@ enum Control {
     Emotion(Emotion),
 }
 
-struct StreamPerformance {
-    performance: Performance,
+struct CharacterOutput {
+    animator: Animator,
     controls: VecDeque<(u64, Control)>,
 }
 
-impl StreamPerformance {
-    fn step(&mut self, acoustic: AcousticFrame) -> Frame {
-        let tick = self.performance.frames().current.tick + 1;
-        while let Some(&(_, control)) = self.controls.front().filter(|(at, _)| *at <= tick) {
+impl CharacterOutput {
+    fn step(&mut self, frame: LipSyncFrame) -> Frame {
+        while let Some(&(_, control)) = self.controls.front().filter(|(at, _)| *at <= frame.tick) {
             self.controls.pop_front();
             match control {
-                Control::Event(event) => self.performance.event(event),
-                Control::Emotion(emotion) => self.performance.set_emotion(emotion),
+                Control::Event(event) => self.animator.event(event),
+                Control::Emotion(emotion) => self.animator.set_emotion(emotion),
             }
         }
-        self.performance.step(acoustic)
+        self.animator.step(frame)
     }
 }
 
-/// Streaming engine. Supply mono PCM in [-1, 1] and keep this on the audio thread.
-pub struct Engine<F = Micro> {
-    acoustic: Acoustic<F>,
-    output: StreamPerformance,
-    finished: bool,
+/// Composes streaming lip sync with animation and scheduled character controls.
+pub struct Character<F = Micro> {
+    lip_sync: LipSync<F>,
+    output: CharacterOutput,
 }
 
-#[cfg(feature = "bundled-weights")]
-impl Engine<Micro> {
+impl Character<Micro> {
+    #[cfg(feature = "bundled-weights")]
     pub fn new(sample_rate: u32) -> Result<Self, SampleRateError> {
-        Self::with_frontend(sample_rate, Micro::default(), Persona::Balanced)
+        Self::with_persona(sample_rate, Persona::Balanced)
+    }
+
+    #[cfg(feature = "bundled-weights")]
+    pub fn with_persona(sample_rate: u32, persona: Persona) -> Result<Self, SampleRateError> {
+        Ok(Self::from_lip_sync(LipSync::new(sample_rate)?, persona))
+    }
+
+    pub fn with_weights(
+        sample_rate: u32,
+        weights: &[u8],
+        persona: Persona,
+    ) -> Result<Self, LipSyncLoadError> {
+        Ok(Self::from_lip_sync(
+            LipSync::with_weights(sample_rate, weights)?,
+            persona,
+        ))
     }
 }
 
-impl<F: Frontend> Engine<F> {
+impl Character<Dsp> {
+    pub fn dsp(sample_rate: u32, persona: Persona) -> Result<Self, SampleRateError> {
+        Ok(Self::from_lip_sync(LipSync::dsp(sample_rate)?, persona))
+    }
+}
+
+impl<F: Frontend> Character<F> {
     pub fn with_frontend(
         sample_rate: u32,
         frontend: F,
         persona: Persona,
     ) -> Result<Self, SampleRateError> {
-        Ok(Self {
-            acoustic: Acoustic::new(sample_rate, frontend)?,
-            output: StreamPerformance {
-                performance: Performance::new(persona),
+        Ok(Self::from_lip_sync(
+            LipSync::with_frontend(sample_rate, frontend)?,
+            persona,
+        ))
+    }
+
+    fn from_lip_sync(lip_sync: LipSync<F>, persona: Persona) -> Self {
+        Self {
+            lip_sync,
+            output: CharacterOutput {
+                animator: Animator::new(persona),
                 controls: VecDeque::with_capacity(CONTROL_CAPACITY),
             },
-            finished: false,
-        })
+        }
     }
 
     pub fn frames(&self) -> FramePair {
-        self.output.performance.frames()
+        self.output.animator.frames()
+    }
+
+    pub fn sample(&self, seconds: f64) -> Frame {
+        self.frames().sample(seconds)
     }
 
     pub fn lookahead_ticks(&self) -> usize {
-        self.acoustic.lookahead_ticks()
+        self.lip_sync.lookahead_ticks()
     }
 
     /// Schedule a dialogue event for the first tick boundary after the accepted PCM.
@@ -105,13 +130,10 @@ impl<F: Frontend> Engine<F> {
     }
 
     fn next_input_tick(&self) -> u64 {
-        self.acoustic.input_ticks().max(self.frames().current.tick) + 1
+        self.lip_sync.input_ticks().max(self.frames().current.tick) + 1
     }
 
     fn schedule(&mut self, tick: u64, control: Control) -> Result<(), ControlError> {
-        if self.finished {
-            return Err(StreamFinished.into());
-        }
         if tick <= self.frames().current.tick {
             return Err(ControlError::Late);
         }
@@ -125,35 +147,22 @@ impl<F: Frontend> Engine<F> {
     }
 
     /// Emits every completed tick, regardless of how the PCM is chunked.
-    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(Frame)) -> Result<(), StreamFinished> {
-        if self.finished {
-            return Err(StreamFinished);
-        }
+    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(Frame)) {
         let output = &mut self.output;
-        self.acoustic
-            .push(pcm, |acoustic| emit(output.step(acoustic)));
-        Ok(())
+        self.lip_sync.push(pcm, |frame| emit(output.step(frame)));
     }
 
-    /// Drains lookahead for complete ticks. The stream stays open and keeps its partial tick.
-    pub fn flush(&mut self, mut emit: impl FnMut(Frame)) {
+    /// Drains lookahead and leaves the character ready for more audio.
+    pub fn flush(&mut self, partial: PartialTick, mut emit: impl FnMut(Frame)) {
         let output = &mut self.output;
-        self.acoustic.flush(|acoustic| emit(output.step(acoustic)));
+        self.lip_sync
+            .flush(partial, |frame| emit(output.step(frame)));
     }
 
-    /// Ends the stream, optionally padding a partial tick with silence, then drains lookahead.
-    /// Subsequent calls emit nothing. Construct a new engine for a fresh audio clock.
-    pub fn finish(&mut self, partial: PartialTick, mut emit: impl FnMut(Frame)) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        let output = &mut self.output;
-        let mut emit = |acoustic| emit(output.step(acoustic));
-        if partial == PartialTick::Pad {
-            self.acoustic.pad_to_tick(0, &mut emit);
-        }
-        self.acoustic.flush(&mut emit);
-        output.controls.clear();
+    /// Discards pending audio and controls and resets animation and the audio clock.
+    pub fn reset(&mut self, cmvn: Cmvn) {
+        self.lip_sync.reset(cmvn);
+        self.output.animator.reset();
+        self.output.controls.clear();
     }
 }

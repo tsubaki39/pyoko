@@ -1,6 +1,9 @@
 //! Per-character retargeting. Preparing a profile may allocate; applying one does not.
 
-use crate::rig::{Frame, Parameter};
+use crate::{
+    LipSyncFrame,
+    rig::{Frame, Parameter, jaw_open, unit},
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,11 +170,43 @@ impl Profile {
     /// Each destination occupies one output slot, in mapping order.
     /// Masked slots are left untouched. Returns false if the slice is too short.
     pub fn apply(&self, frame: Frame, mask: TrackMask, output: &mut [f32]) -> bool {
+        self.apply_sources(mask, output, |parameter| frame.get(parameter))
+    }
+
+    /// Retargets lip-sync estimates directly. Only selected mouth slots are written.
+    pub fn apply_lip_sync(&self, frame: LipSyncFrame, mask: TrackMask, output: &mut [f32]) -> bool {
+        let vowels = frame.vowels.map(unit);
+        let seal = unit(frame.closure);
+        let breath = unit(frame.breath);
+        let jaw = jaw_open(unit(frame.voice), vowels, breath, seal);
+        self.apply_sources(
+            TrackMask(mask.0 & Track::Mouth as u8),
+            output,
+            |parameter| match parameter {
+                Parameter::JawOpen => jaw,
+                Parameter::LipSeal => seal,
+                Parameter::A => vowels[0],
+                Parameter::I => vowels[1],
+                Parameter::U => vowels[2],
+                Parameter::E => vowels[3],
+                Parameter::O => vowels[4],
+                Parameter::Breath => breath,
+                _ => 0.0,
+            },
+        )
+    }
+
+    fn apply_sources(
+        &self,
+        mask: TrackMask,
+        output: &mut [f32],
+        get: impl Fn(Parameter) -> f32,
+    ) -> bool {
         if output.len() < self.mappings.len() {
             return false;
         }
         let source = |parameter: Parameter| {
-            let value = frame.get(parameter);
+            let value = get(parameter);
             if value.is_finite() {
                 value.clamp(parameter.min(), 1.0)
             } else {

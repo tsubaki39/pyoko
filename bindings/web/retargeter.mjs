@@ -1,10 +1,26 @@
-import { PARAMETER_MINS, resolveTracks, Tracks } from "./protocol.mjs";
+import { clampUnit, PARAMETER_MINS, resolveTracks, Tracks } from "./protocol.mjs";
 
 const MAPPING_KEYS = new Set(["id", "track", "terms", "offset", "min", "max"]);
 const TERM_KEYS = new Set(["source", "scale"]);
 const COUPLING_KEYS = new Set(["target", "driver", "strength"]);
 const SUM_LIMIT_KEYS = new Set(["targets", "limit"]);
 const SPEC_KEYS = new Set(["mappings", "couplings", "sum_limits"]);
+const vowelIndices = new Map([["a", 0], ["i", 1], ["u", 2], ["e", 3], ["o", 4]]);
+
+function lipSyncJaw(frame) {
+  const f32 = Math.fround;
+  const voice = f32(clampUnit(frame.voice));
+  const a = f32(clampUnit(frame.vowels[0]));
+  const e = f32(clampUnit(frame.vowels[3]));
+  const o = f32(clampUnit(frame.vowels[4]));
+  const breath = f32(clampUnit(frame.breath));
+  const closure = f32(clampUnit(frame.closure));
+  const vowels = f32(f32(0.55) * a);
+  const opening = f32(f32(f32(0.44) * voice) + vowels);
+  const roundedVowels = f32(f32(0.26) * f32(e + o));
+  const jaw = f32(f32(opening + roundedVowels) + f32(f32(0.4) * breath));
+  return f32(jaw * f32(1 - f32(f32(0.9) * closure)));
+}
 
 function freezePreset(value) {
   if (value !== null && typeof value === "object") {
@@ -342,11 +358,23 @@ export class Profile {
     return this.#ids;
   }
 
-  #evaluate(frame, result) {
-    const { weights } = frame;
-    const mask = this.#mask;
+  #evaluate(frame, mask, result) {
+    const { weights, vowels } = frame;
+    const jaw = weights ? 0 : lipSyncJaw(frame);
+    const lipSyncValue = (name) => {
+      switch (name) {
+        case "jaw_open":
+          return jaw;
+        case "lip_seal":
+          return frame.closure;
+        case "breath":
+          return frame.breath;
+        default:
+          return vowels[vowelIndices.get(name)];
+      }
+    };
     const source = (name) => {
-      const v = weights[name];
+      const v = weights ? weights[name] : lipSyncValue(name);
       return Number.isFinite(v) ? clamp(Math.fround(v), PARAMETER_MINS[name], 1) : 0;
     };
 
@@ -394,13 +422,15 @@ export class Profile {
   }
 
   apply(frame, write) {
+    const mask = frame.weights ? this.#mask : this.#mask & Tracks.mouth;
+    if (!mask) return;
     const result = this.#scratch ?? new Float32Array(this.#mappings.length);
     this.#scratch = null;
     try {
-      this.#evaluate(frame, result);
+      this.#evaluate(frame, mask, result);
       for (let i = 0; i < this.#mappings.length; i++) {
         const { id, trackBit } = this.#mappings[i];
-        if (trackBit & this.#mask) write(id, result[i]);
+        if (trackBit & mask) write(id, result[i]);
       }
     } finally {
       this.#scratch = result;

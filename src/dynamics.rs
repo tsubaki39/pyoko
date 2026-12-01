@@ -1,6 +1,7 @@
-use crate::frontend::AcousticFrame;
+use crate::LipSyncFrame;
 use crate::rig::{
-    Dialogue, Frame, FramePair, Mouth, PARAMETER_COUNT, Parameter, Sprite, TICK_SECONDS,
+    Dialogue, Frame, FramePair, Mouth, PARAMETER_COUNT, Parameter, Sprite, TICK_SECONDS, jaw_open,
+    unit,
 };
 
 #[repr(u32)]
@@ -117,7 +118,8 @@ impl Spring {
 }
 
 /// Fixed-step animation kernel. Independently useful for precomputed features.
-pub struct Performance {
+pub struct Animator {
+    persona: Persona,
     springs: [Spring; PARAMETER_COUNT],
     frames: FramePair,
     emotion: Emotion,
@@ -133,7 +135,13 @@ pub struct Performance {
     blink_rng: u32,
 }
 
-impl Performance {
+impl Default for Animator {
+    fn default() -> Self {
+        Self::new(Persona::default())
+    }
+}
+
+impl Animator {
     pub fn new(persona: Persona) -> Self {
         let (speed, damping, expression_gain) = match persona {
             Persona::Balanced => (1.0, 1.0, 1.0),
@@ -153,6 +161,7 @@ impl Performance {
             Spring::new(hz * speed, damping * damping_scale)
         });
         Self {
+            persona,
             springs,
             frames: FramePair::default(),
             emotion: Emotion::default(),
@@ -171,6 +180,10 @@ impl Performance {
 
     pub fn frames(&self) -> FramePair {
         self.frames
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.persona);
     }
 
     pub fn set_emotion(&mut self, emotion: Emotion) {
@@ -214,8 +227,8 @@ impl Performance {
         self.recovery_ticks = 14;
     }
 
-    /// Advances exactly 10 ms, sanitizing acoustic inputs from custom frontends.
-    pub fn step(&mut self, acoustic: AcousticFrame) -> Frame {
+    /// Steps the animation by 10 ms and uses the input tick when it is nonzero.
+    pub fn step(&mut self, acoustic: LipSyncFrame) -> Frame {
         let voice = unit(acoustic.voice);
         if self.recovery_ticks != 0 {
             self.recovery_ticks -= 1;
@@ -251,7 +264,11 @@ impl Performance {
                 }
             }
         }
-        let tick = self.frames.current.tick.saturating_add(1);
+        let tick = if acoustic.tick == 0 {
+            self.frames.current.tick.saturating_add(1)
+        } else {
+            acoustic.tick
+        };
         let speaking = self.dialogue == Dialogue::Speaking;
         let thinking = self.dialogue == Dialogue::Thinking;
         let recovering = self.dialogue == Dialogue::Recovering;
@@ -318,8 +335,7 @@ impl Performance {
         set(
             &mut goals,
             Parameter::JawOpen,
-            (0.44 * voice + 0.55 * vowels[0] + 0.26 * (vowels[3] + vowels[4]) + 0.4 * breath)
-                * (1.0 - 0.9 * seal),
+            jaw_open(voice, vowels, breath, seal),
         );
         set(
             &mut goals,
@@ -399,6 +415,7 @@ impl Performance {
             };
         }
         let current = Frame {
+            level: unit(acoustic.level),
             tick,
             values,
             sprite: Sprite {
@@ -412,15 +429,14 @@ impl Performance {
                     },
             },
         };
-        self.frames = FramePair { previous, current };
+        self.frames = FramePair {
+            previous: if previous.tick > tick {
+                current
+            } else {
+                previous
+            },
+            current,
+        };
         current
-    }
-}
-
-fn unit(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
     }
 }

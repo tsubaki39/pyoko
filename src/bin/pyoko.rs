@@ -1,6 +1,7 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use pyoko::{
-    Dsp, Frontend, Micro, PartialTick, Persona,
+    PartialTick, Persona,
+    frontend::{Dsp, Frontend, Micro},
     offline::{Alignment, CompileOptions, compile, read_wav},
     profile::{Profile, ProfileSpec, Track, TrackMask},
 };

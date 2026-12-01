@@ -1,4 +1,7 @@
-use pyoko::{Dsp, Engine, Frontend, Micro, Persona};
+use pyoko::{
+    Character, Persona,
+    frontend::{Dsp, Frontend, Micro},
+};
 use std::time::Instant;
 
 fn main() {
@@ -16,21 +19,17 @@ fn main() {
 }
 
 fn run(name: &str, frontend: impl Frontend, pcm: &[f32], rate: u32) {
-    let mut engine = Engine::with_frontend(rate, frontend, Persona::Balanced).unwrap();
+    let mut engine = Character::with_frontend(rate, frontend, Persona::Balanced).unwrap();
     let mut elapsed = Vec::with_capacity(5_000);
-    engine
-        .push(pcm, |frame| {
-            std::hint::black_box(frame);
-        })
-        .unwrap();
+    engine.push(pcm, |frame| {
+        std::hint::black_box(frame);
+    });
     for _ in 0..50 {
         for tick in pcm.chunks_exact(rate as usize / pyoko::rig::TICK_HZ as usize) {
             let start = Instant::now();
-            engine
-                .push(tick, |frame| {
-                    std::hint::black_box(frame);
-                })
-                .unwrap();
+            engine.push(tick, |frame| {
+                std::hint::black_box(frame);
+            });
             elapsed.push(start.elapsed().as_secs_f64() * 1e6);
         }
     }

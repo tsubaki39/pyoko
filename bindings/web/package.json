@@ -22,18 +22,24 @@
     "directory": "bindings/web"
   },
   "license": "MIT OR Apache-2.0",
-  "sideEffects": false,
+  "sideEffects": ["./pyoko-worklet.mjs"],
   "type": "module",
   "exports": {
     ".": {
       "types": "./pyoko.d.ts",
       "default": "./pyoko.mjs"
     },
+    "./core": {
+      "types": "./core.d.mts",
+      "default": "./core.mjs"
+    },
     "./worklet": "./pyoko-worklet.mjs",
     "./pyoko.wasm": "./pyoko.wasm"
   },
   "types": "./pyoko.d.ts",
   "files": [
+    "core.d.mts",
+    "core.mjs",
     "pyoko.mjs",
     "pyoko-worklet.mjs",
     "protocol.mjs",

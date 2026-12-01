@@ -1,87 +1,96 @@
-//! Standalone WebAssembly AudioWorklet and offline PCM runtime for pyoko.
+//! WebAssembly compute ABI for lip_sync streams and character animator.
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::{cell::Cell, rc::Rc};
+use std::ptr::null_mut;
 
 use pyoko_core::{
-    AcousticFrame, ControlError, DialogueEvent, Dsp, Emotion, Engine, Frame, Frontend, Micro,
-    Parameter, PartialTick, Persona, StreamFinished,
-    frontend::{FEATURE_COUNT, MAX_LOOKAHEAD, SCALAR_COUNT},
-    rig::{PARAMETER_COUNT, TICK_SECONDS},
+    Animator, Character, Cmvn, ControlError, DialogueEvent, Emotion, Frame, LipSync, LipSyncFrame,
+    Parameter, PartialTick, Persona, SampleRateError, TICK_SECONDS,
+    frontend::{Dsp, Frontend, Micro},
+    rig::PARAMETER_COUNT,
 };
 
-pub const WORKLET_CAPACITY: usize = 4096;
-pub const FRAME_WORDS: usize = 2 + PARAMETER_COUNT + 3 + 1;
-pub const PAIR_WORDS: usize = FRAME_WORDS * 2;
+const PCM_CAPACITY: usize = 4096;
+const BATCH_CAPACITY: usize = PCM_CAPACITY.div_ceil(80) + 1;
+const LIP_SYNC_WORDS: usize = 12;
+const FRAME_WORDS: usize = 2 + PARAMETER_COUNT + 4;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn engine_protocol_version() -> u32 {
-    1
+type Estimator = Box<dyn Frontend + Send + Sync>;
+
+enum Stream {
+    LipSync(Box<LipSync<Estimator>>),
+    Character(Box<Character<Estimator>>),
 }
 
-enum Estimator {
-    Micro(Box<Micro>),
-    Dsp(Dsp),
-}
-
-struct WasmFrontend {
-    estimator: Estimator,
-    level: Rc<Cell<f32>>,
-    levels: [f32; MAX_LOOKAHEAD + 1],
-    cursor: usize,
-}
-
-impl Frontend for WasmFrontend {
-    fn lookahead(&self) -> usize {
-        match &self.estimator {
-            Estimator::Micro(micro) => micro.lookahead(),
-            Estimator::Dsp(dsp) => dsp.lookahead(),
-        }
-    }
-
-    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame {
-        let window = self.lookahead() + 1;
-        self.levels[self.cursor] = features[FEATURE_COUNT - SCALAR_COUNT];
-        self.cursor = (self.cursor + 1) % window;
-        self.level.set(self.levels[self.cursor]);
-        match &mut self.estimator {
-            Estimator::Micro(micro) => micro.infer(features),
-            Estimator::Dsp(dsp) => dsp.infer(features),
-        }
-    }
-}
-
-pub struct WasmEngine {
-    engine: Engine<WasmFrontend>,
-    pcm: [f32; WORKLET_CAPACITY],
+pub struct WasmStream {
+    stream: Stream,
+    pcm: [f32; PCM_CAPACITY],
     input_gain: f32,
-    output: FrameOutput,
+    output: Output,
 }
 
-struct FrameOutput {
-    words: [u32; PAIR_WORDS],
-    level: Rc<Cell<f32>>,
-    smoothing_alpha: f32,
+struct Output {
+    stride: usize,
+    pair: [u32; 2 * FRAME_WORDS],
+    batch: [u32; BATCH_CAPACITY * FRAME_WORDS],
+    count: usize,
+    smoothing: f32,
 }
 
-fn pack_frame(frame: Frame, level: f32, out: &mut [u32]) {
+fn pack_lip_sync(frame: LipSyncFrame, out: &mut [u32]) {
     out[0] = frame.tick as u32;
     out[1] = (frame.tick >> 32) as u32;
-    for (dst, value) in out[2..2 + PARAMETER_COUNT].iter_mut().zip(frame.values) {
-        *dst = value.to_bits();
+    let values = [
+        frame.voice,
+        frame.closure,
+        frame.accent,
+        frame.breath,
+        frame.level,
+    ];
+    for (word, value) in out[2..]
+        .iter_mut()
+        .zip(frame.vowels.into_iter().chain(values))
+    {
+        *word = value.to_bits();
+    }
+}
+
+fn pack_frame(frame: Frame, out: &mut [u32]) {
+    out[0] = frame.tick as u32;
+    out[1] = (frame.tick >> 32) as u32;
+    for (word, value) in out[2..2 + PARAMETER_COUNT].iter_mut().zip(frame.values) {
+        *word = value.to_bits();
     }
     out[2 + PARAMETER_COUNT] = frame.sprite.mouth as u32;
     out[3 + PARAMETER_COUNT] = u32::from(frame.sprite.eyes_closed);
     out[4 + PARAMETER_COUNT] = frame.sprite.dialogue as u32;
-    out[FRAME_WORDS - 1] = level.to_bits();
+    out[FRAME_WORDS - 1] = frame.level.to_bits();
 }
 
-impl FrameOutput {
-    fn push(&mut self, frame: Frame) {
-        let (previous, current) = self.words.split_at_mut(FRAME_WORDS);
+impl Output {
+    fn next(&mut self) -> (&[u32], &mut [u32]) {
+        let (previous, current) = self.pair[..2 * self.stride].split_at_mut(self.stride);
         previous.copy_from_slice(current);
-        pack_frame(frame, self.level.get(), current);
-        if self.smoothing_alpha < 1.0 {
+        (previous, current)
+    }
+
+    fn record(&mut self) {
+        let start = self.count * self.stride;
+        self.batch[start..start + self.stride]
+            .copy_from_slice(&self.pair[self.stride..2 * self.stride]);
+        self.count += 1;
+    }
+
+    fn lip_sync(&mut self, frame: LipSyncFrame) {
+        pack_lip_sync(frame, self.next().1);
+        self.record();
+    }
+
+    fn animator(&mut self, frame: Frame) {
+        let smoothing = self.smoothing;
+        let (previous, current) = self.next();
+        pack_frame(frame, current);
+        if smoothing < 1.0 {
             for parameter in [Parameter::JawOpen, Parameter::LipSeal]
                 .into_iter()
                 .chain(Parameter::VOWELS)
@@ -89,359 +98,268 @@ impl FrameOutput {
                 let index = parameter as usize + 2;
                 let old = f32::from_bits(previous[index]);
                 let new = f32::from_bits(current[index]);
-                current[index] = (old + self.smoothing_alpha * (new - old)).to_bits();
+                current[index] = (old + smoothing * (new - old)).to_bits();
             }
         }
+        self.record();
     }
 }
 
-impl WasmEngine {
-    fn create(sample_rate: u32, estimator: Estimator, persona: u32) -> *mut Self {
-        let Ok(persona) = Persona::try_from(persona) else {
-            return std::ptr::null_mut();
+impl WasmStream {
+    fn create(sample_rate: u32, estimator: Estimator, persona: Option<Persona>) -> *mut Self {
+        let stream = match persona {
+            None => LipSync::with_frontend(sample_rate, estimator)
+                .map(Box::new)
+                .map(Stream::LipSync),
+            Some(persona) => Character::with_frontend(sample_rate, estimator, persona)
+                .map(Box::new)
+                .map(Stream::Character),
         };
-        let level = Rc::new(Cell::new(0.0));
-        let frontend = WasmFrontend {
-            estimator,
-            level: Rc::clone(&level),
-            levels: [0.0; MAX_LOOKAHEAD + 1],
-            cursor: 0,
+        let Ok(stream) = stream else {
+            return null_mut();
         };
-        Engine::with_frontend(sample_rate, frontend, persona).map_or(
-            std::ptr::null_mut(),
-            |engine| {
-                let mut output = FrameOutput {
-                    words: [0; PAIR_WORDS],
-                    level,
-                    smoothing_alpha: 1.0,
-                };
-                let pair = engine.frames();
-                pack_frame(pair.previous, 0.0, &mut output.words[..FRAME_WORDS]);
-                pack_frame(pair.current, 0.0, &mut output.words[FRAME_WORDS..]);
-                Box::into_raw(Box::new(Self {
-                    engine,
-                    pcm: [0.0; WORKLET_CAPACITY],
-                    input_gain: 1.0,
-                    output,
-                }))
+        let stride = match stream {
+            Stream::LipSync(_) => LIP_SYNC_WORDS,
+            Stream::Character(_) => FRAME_WORDS,
+        };
+        Box::into_raw(Box::new(Self {
+            stream,
+            pcm: [0.0; PCM_CAPACITY],
+            input_gain: 1.0,
+            output: Output {
+                stride,
+                pair: [0; 2 * FRAME_WORDS],
+                batch: [0; BATCH_CAPACITY * FRAME_WORDS],
+                count: 0,
+                smoothing: 1.0,
             },
-        )
-    }
-
-    fn apply_input_gain(&mut self, len: usize) {
-        if self.input_gain != 1.0 {
-            for sample in &mut self.pcm[..len] {
-                *sample *= self.input_gain;
-            }
-        }
+        }))
     }
 }
 
-unsafe fn collect_batch(
-    engine: &mut Engine<WasmFrontend>,
-    output: &mut FrameOutput,
-    out_frames: *mut u32,
-    max_frames: usize,
-    drive: impl FnOnce(&mut Engine<WasmFrontend>, &mut dyn FnMut(Frame)) -> Result<(), StreamFinished>,
-) -> i32 {
-    if max_frames > isize::MAX as usize / (FRAME_WORDS * size_of::<u32>())
-        || (max_frames != 0 && out_frames.is_null())
-    {
-        return -1;
-    }
-    let out = if max_frames == 0 {
-        &mut []
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(out_frames, max_frames * FRAME_WORDS) }
-    };
-    let mut written = 0_usize;
-    let mut overflow = false;
-    let result = drive(engine, &mut |frame| {
-        output.push(frame);
-        if let Some(slot) = out.get_mut(written * FRAME_WORDS..(written + 1) * FRAME_WORDS) {
-            slot.copy_from_slice(&output.words[FRAME_WORDS..]);
-            written += 1;
-        } else {
-            overflow = true;
-        }
-    });
-    if overflow || result.is_err() {
-        -1
-    } else {
-        written as i32
-    }
+#[unsafe(no_mangle)]
+pub extern "C" fn protocol_version() -> u32 {
+    3
 }
 
-#[inline]
-fn wasm_layout(len: usize) -> Option<Layout> {
-    (len != 0 && len <= isize::MAX as usize)
-        .then(|| Layout::from_size_align(len, 16).ok())
-        .flatten()
+fn staging_layout(len: usize) -> Option<Layout> {
+    (len != 0).then(|| Layout::array::<u8>(len).ok()).flatten()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
-    let Some(layout) = wasm_layout(len) else {
-        return std::ptr::null_mut();
-    };
-    unsafe { alloc(layout) }
+    staging_layout(len).map_or(null_mut(), |layout| unsafe { alloc(layout) })
 }
 
 /// # Safety
-/// `ptr` must have been allocated by `wasm_alloc(len)` and not yet freed.
+/// A non-null pointer must have been returned by wasm_alloc with the same length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    if let Some(layout) = wasm_layout(len) {
+    if let Some(layout) = staging_layout(len).filter(|_| !ptr.is_null()) {
         unsafe { dealloc(ptr, layout) };
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_create(sample_rate: u32, frontend: u32, persona: u32) -> *mut WasmEngine {
-    let frontend = match frontend {
-        0 => {
-            #[cfg(feature = "bundled-weights")]
-            {
-                Estimator::Micro(Box::default())
-            }
-            #[cfg(not(feature = "bundled-weights"))]
-            {
-                return std::ptr::null_mut();
-            }
-        }
-        1 => Estimator::Dsp(Dsp),
-        _ => return std::ptr::null_mut(),
+pub extern "C" fn lip_sync_create(rate: u32, frontend: u32) -> *mut WasmStream {
+    create_stream(rate, frontend, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn character_create(rate: u32, frontend: u32, persona: u32) -> *mut WasmStream {
+    let Ok(persona) = Persona::try_from(persona) else {
+        return null_mut();
     };
-    WasmEngine::create(sample_rate, frontend, persona)
+    create_stream(rate, frontend, Some(persona))
+}
+
+fn create_stream(rate: u32, frontend: u32, persona: Option<Persona>) -> *mut WasmStream {
+    if SampleRateError::check(rate).is_err() {
+        return null_mut();
+    }
+    let estimator: Estimator = match frontend {
+        #[cfg(feature = "bundled-weights")]
+        0 => Box::new(Micro::default()),
+        1 => Box::new(Dsp),
+        _ => return null_mut(),
+    };
+    WasmStream::create(rate, estimator, persona)
 }
 
 /// # Safety
-/// For nonzero `len`, `weights` must point to `len` readable bytes of a `PYKO` model.
+/// Weights must be readable for len bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_create_with_weights(
-    sample_rate: u32,
+pub unsafe extern "C" fn lip_sync_create_with_weights(
+    rate: u32,
+    weights: *const u8,
+    len: usize,
+) -> *mut WasmStream {
+    unsafe { create_with_weights(rate, weights, len, None) }
+}
+
+/// # Safety
+/// Weights must be readable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn character_create_with_weights(
+    rate: u32,
     weights: *const u8,
     len: usize,
     persona: u32,
-) -> *mut WasmEngine {
-    if weights.is_null() || len == 0 || len > isize::MAX as usize {
-        return std::ptr::null_mut();
+) -> *mut WasmStream {
+    let Ok(persona) = Persona::try_from(persona) else {
+        return null_mut();
+    };
+    unsafe { create_with_weights(rate, weights, len, Some(persona)) }
+}
+
+unsafe fn create_with_weights(
+    rate: u32,
+    weights: *const u8,
+    len: usize,
+    persona: Option<Persona>,
+) -> *mut WasmStream {
+    if weights.is_null()
+        || len == 0
+        || len > isize::MAX as usize
+        || SampleRateError::check(rate).is_err()
+    {
+        return null_mut();
     }
     let bytes = unsafe { std::slice::from_raw_parts(weights, len) };
     let Ok(micro) = Micro::from_bytes(bytes) else {
-        return std::ptr::null_mut();
+        return null_mut();
     };
-    WasmEngine::create(sample_rate, Estimator::Micro(Box::new(micro)), persona)
+    WasmStream::create(rate, Box::new(micro), persona)
 }
 
 /// # Safety
-/// A non-null handle must have been created by `engine_create*` and be exclusively owned.
+/// A non-null handle must be live and exclusively owned.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_destroy(handle: *mut WasmEngine) {
+pub unsafe extern "C" fn stream_destroy(handle: *mut WasmStream) {
     if !handle.is_null() {
         drop(unsafe { Box::from_raw(handle) });
     }
 }
 
 /// # Safety
-/// Handle must be live and exclusively accessible while writing PCM samples.
+/// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_pcm_ptr(handle: *mut WasmEngine) -> *mut f32 {
-    unsafe { handle.as_mut() }.map_or(std::ptr::null_mut(), |h| h.pcm.as_mut_ptr())
+pub unsafe extern "C" fn stream_pcm_ptr(handle: *mut WasmStream) -> *mut f32 {
+    unsafe { handle.as_mut() }.map_or(null_mut(), |stream| stream.pcm.as_mut_ptr())
 }
 
 /// # Safety
-/// Handle must be live.
+/// A non-null handle must be live. Do not write to the returned buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_out_ptr(handle: *const WasmEngine) -> *const u32 {
-    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.output.words.as_ptr())
+pub unsafe extern "C" fn stream_pair_ptr(handle: *const WasmStream) -> *const u32 {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |stream| stream.output.pair.as_ptr())
 }
 
 /// # Safety
-/// The handle must be live.
+/// A non-null handle must be live. Do not write to the returned buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_lookahead_ticks(handle: *const WasmEngine) -> u32 {
-    unsafe { handle.as_ref() }.map_or(0, |h| h.engine.lookahead_ticks() as u32)
-}
-
-/// Pushes `len` mono PCM samples from the staging buffer for AudioWorklet quanta.
-/// Returns `-1` on invalid arguments, `0` when no new tick completed, `1` when `out` updated.
-/// # Safety
-/// Handle must be valid and exclusively owned, and `pcm[..len]` must be populated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_push(handle: *mut WasmEngine, len: usize) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    if len > WORKLET_CAPACITY {
-        return -1;
-    }
-    if len == 0 {
-        return 0;
-    }
-    handle.apply_input_gain(len);
-    let mut updated = false;
-    let result = handle.engine.push(&handle.pcm[..len], |frame| {
-        handle.output.push(frame);
-        updated = true;
-    });
-    if result.is_ok() {
-        i32::from(updated)
-    } else {
-        -1
-    }
-}
-
-/// Flushes lookahead frames at stream end for AudioWorklet quanta.
-/// Returns `-1` on invalid handle, `0` when no new frame was emitted, `1` when `out` updated.
-/// # Safety
-/// Handle must be valid and exclusively owned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_flush(handle: *mut WasmEngine) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    let mut updated = false;
-    handle.engine.flush(|frame| {
-        handle.output.push(frame);
-        updated = true;
-    });
-    i32::from(updated)
-}
-
-/// Pushes `len` mono PCM samples and writes every emitted 10 ms frame sequentially into `out_frames`.
-/// Returns emitted frame count (`>= 0`) or `-1` on invalid args or overflow.
-/// # Safety
-/// `handle` must be exclusively owned and `out_frames` must be writable for `max_frames * FRAME_WORDS` words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_push_batch(
-    handle: *mut WasmEngine,
-    len: usize,
-    out_frames: *mut u32,
-    max_frames: usize,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    if len > WORKLET_CAPACITY {
-        return -1;
-    }
-    if len == 0 {
-        return 0;
-    }
-    handle.apply_input_gain(len);
-    let pcm = &handle.pcm[..len];
-    unsafe {
-        collect_batch(
-            &mut handle.engine,
-            &mut handle.output,
-            out_frames,
-            max_frames,
-            |engine, mut emit| engine.push(pcm, &mut emit),
-        )
-    }
-}
-
-/// Ends the stream and writes remaining frames sequentially into `out_frames`.
-/// Returns emitted frame count (`>= 0`) or `-1` on invalid args or overflow.
-/// # Safety
-/// `handle` must be exclusively owned and `out_frames` must be writable for `max_frames * FRAME_WORDS` words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_finish_batch(
-    handle: *mut WasmEngine,
-    pad_partial_tick: bool,
-    out_frames: *mut u32,
-    max_frames: usize,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    unsafe {
-        collect_batch(
-            &mut handle.engine,
-            &mut handle.output,
-            out_frames,
-            max_frames,
-            |engine, mut emit| {
-                let partial = if pad_partial_tick {
-                    PartialTick::Pad
-                } else {
-                    PartialTick::Discard
-                };
-                engine.finish(partial, &mut emit);
-                Ok(())
-            },
-        )
-    }
+pub unsafe extern "C" fn stream_batch_ptr(handle: *const WasmStream) -> *const u32 {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |stream| stream.output.batch.as_ptr())
 }
 
 /// # Safety
-/// Handle must be live and exclusively accessible.
+/// A non-null handle must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_configure(
-    handle: *mut WasmEngine,
-    input_gain: f32,
-    mouth_smoothing: f32,
-) {
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.input_gain = input_gain;
-        handle.output.smoothing_alpha = if mouth_smoothing > 0.0 {
-            1.0 - (-(TICK_SECONDS as f32) / mouth_smoothing).exp()
-        } else {
-            1.0
-        };
-    }
-}
-
-/// # Safety
-/// Handle must be valid and exclusively owned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_event(handle: *mut WasmEngine, event: u32, tick: f64) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    let Ok(event) = DialogueEvent::try_from(event) else {
-        return -1;
-    };
-    let Some(tick) = control_tick(tick) else {
-        return -1;
-    };
-    control_status(if tick == 0 {
-        handle.engine.event(event)
-    } else {
-        handle.engine.event_at(tick, event)
+pub unsafe extern "C" fn stream_lookahead_ticks(handle: *const WasmStream) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |handle| match &handle.stream {
+        Stream::LipSync(stream) => stream.lookahead_ticks(),
+        Stream::Character(engine) => engine.lookahead_ticks(),
     })
 }
 
 /// # Safety
-/// Handle must be valid and exclusively owned.
+/// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn engine_emotion(
-    handle: *mut WasmEngine,
-    warmth: f32,
-    tension: f32,
-    surprise: f32,
-    tick: f64,
+pub unsafe extern "C" fn stream_push(handle: *mut WasmStream, len: usize) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let Some(pcm) = handle.pcm.get_mut(..len) else {
+        return -1;
+    };
+    if handle.input_gain != 1.0 {
+        for sample in pcm.iter_mut() {
+            *sample *= handle.input_gain;
+        }
+    }
+    let output = &mut handle.output;
+    output.count = 0;
+    match &mut handle.stream {
+        Stream::LipSync(stream) => stream.push(pcm, |frame| output.lip_sync(frame)),
+        Stream::Character(engine) => engine.push(pcm, |frame| output.animator(frame)),
+    }
+    output.count as i32
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stream_flush(handle: *mut WasmStream, partial: u32) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let partial = match partial {
+        0 => PartialTick::Keep,
+        1 => PartialTick::Pad,
+        2 => PartialTick::Discard,
+        _ => return -1,
+    };
+    let output = &mut handle.output;
+    output.count = 0;
+    match &mut handle.stream {
+        Stream::LipSync(stream) => stream.flush(partial, |frame| output.lip_sync(frame)),
+        Stream::Character(engine) => engine.flush(partial, |frame| output.animator(frame)),
+    }
+    output.count as i32
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stream_reset(handle: *mut WasmStream, preserve_cmvn: bool) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let cmvn = if preserve_cmvn {
+        Cmvn::Preserve
+    } else {
+        Cmvn::Clear
+    };
+    match &mut handle.stream {
+        Stream::LipSync(stream) => stream.reset(cmvn),
+        Stream::Character(engine) => engine.reset(cmvn),
+    }
+    handle.output.pair.fill(0);
+    handle.output.count = 0;
+    0
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn character_configure(
+    handle: *mut WasmStream,
+    gain: f32,
+    smoothing: f32,
 ) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    let Some(tick) = control_tick(tick) else {
+    if !(0.0..=16.0).contains(&gain) || !(0.0..=1.0).contains(&smoothing) {
         return -1;
-    };
-    let emotion = Emotion {
-        warmth,
-        tension,
-        surprise,
-    };
-    control_status(if tick == 0 {
-        handle.engine.set_emotion(emotion)
+    }
+    handle.input_gain = gain;
+    handle.output.smoothing = if smoothing == 0.0 {
+        1.0
     } else {
-        handle.engine.set_emotion_at(tick, emotion)
-    })
+        1.0 - (-(TICK_SECONDS as f32) / smoothing).exp()
+    };
+    0
 }
 
 fn control_tick(tick: f64) -> Option<u64> {
@@ -453,8 +371,168 @@ fn control_status(result: Result<(), ControlError>) -> i32 {
         Ok(()) => 0,
         Err(ControlError::Late) => -2,
         Err(ControlError::Full) => -3,
-        Err(ControlError::Finished(_)) => -4,
     }
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn character_event(handle: *mut WasmStream, event: u32, tick: f64) -> i32 {
+    let (Some(handle), Ok(event), Some(tick)) = (
+        unsafe { handle.as_mut() },
+        DialogueEvent::try_from(event),
+        control_tick(tick),
+    ) else {
+        return -1;
+    };
+    let Stream::Character(engine) = &mut handle.stream else {
+        return -1;
+    };
+    control_status(if tick == 0 {
+        engine.event(event)
+    } else {
+        engine.event_at(tick, event)
+    })
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn character_emotion(
+    handle: *mut WasmStream,
+    warmth: f32,
+    tension: f32,
+    surprise: f32,
+    tick: f64,
+) -> i32 {
+    let (Some(handle), Some(tick)) = (unsafe { handle.as_mut() }, control_tick(tick)) else {
+        return -1;
+    };
+    let Stream::Character(engine) = &mut handle.stream else {
+        return -1;
+    };
+    let emotion = Emotion {
+        warmth,
+        tension,
+        surprise,
+    };
+    control_status(if tick == 0 {
+        engine.set_emotion(emotion)
+    } else {
+        engine.set_emotion_at(tick, emotion)
+    })
+}
+
+pub struct WasmAnimator {
+    animator: Animator,
+    input: [f32; LIP_SYNC_WORDS - 2],
+    output: [u32; 2 * FRAME_WORDS],
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn animator_create(persona: u32) -> *mut WasmAnimator {
+    let Ok(persona) = Persona::try_from(persona) else {
+        return null_mut();
+    };
+    Box::into_raw(Box::new(WasmAnimator {
+        animator: Animator::new(persona),
+        input: [0.0; LIP_SYNC_WORDS - 2],
+        output: [0; 2 * FRAME_WORDS],
+    }))
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_destroy(handle: *mut WasmAnimator) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_input_ptr(handle: *mut WasmAnimator) -> *mut f32 {
+    unsafe { handle.as_mut() }.map_or(null_mut(), |handle| handle.input.as_mut_ptr())
+}
+
+/// # Safety
+/// A non-null handle must be live. Do not write to the returned buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_pair_ptr(handle: *const WasmAnimator) -> *const u32 {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |handle| handle.output.as_ptr())
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_step(
+    handle: *mut WasmAnimator,
+    tick_low: u32,
+    tick_high: u32,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let [a, i, u, e, o, voice, closure, accent, breath, level] = handle.input;
+    let frame = handle.animator.step(LipSyncFrame {
+        tick: (u64::from(tick_high) << 32) | u64::from(tick_low),
+        vowels: [a, i, u, e, o],
+        voice,
+        closure,
+        accent,
+        breath,
+        level,
+    });
+    let (previous, current) = handle.output.split_at_mut(FRAME_WORDS);
+    pack_frame(handle.animator.frames().previous, previous);
+    pack_frame(frame, current);
+    0
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_event(handle: *mut WasmAnimator, event: u32) -> i32 {
+    let (Some(handle), Ok(event)) = (unsafe { handle.as_mut() }, DialogueEvent::try_from(event))
+    else {
+        return -1;
+    };
+    handle.animator.event(event);
+    0
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_emotion(
+    handle: *mut WasmAnimator,
+    warmth: f32,
+    tension: f32,
+    surprise: f32,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    handle.animator.set_emotion(Emotion {
+        warmth,
+        tension,
+        surprise,
+    });
+    0
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_reset(handle: *mut WasmAnimator) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    handle.animator.reset();
+    handle.output.fill(0);
+    0
 }
 
 #[cfg(test)]
@@ -462,51 +540,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wasm_engine_worklet_and_batch_lifecycle_work() {
-        assert!(engine_create(16_000, 9, 0).is_null());
-        assert!(engine_create(16_000, 0, 9).is_null());
-        assert!(engine_create(4_000, 1, 0).is_null());
-        assert!(unsafe { engine_push(std::ptr::null_mut(), 160) } == -1);
-        assert!(unsafe { engine_flush(std::ptr::null_mut()) } == -1);
-
-        let engine = engine_create(16_000, 1, 0);
+    fn stream_abi_validates_before_mutation_and_drains_reusable_buffers() {
+        assert!(lip_sync_create(4_000, 1).is_null());
+        assert!(lip_sync_create(16_000, 9).is_null());
+        assert!(character_create(16_000, 1, 9).is_null());
+        assert_eq!(unsafe { stream_push(null_mut(), 160) }, -1);
+        assert_eq!(unsafe { stream_flush(null_mut(), 0) }, -1);
+        let engine = character_create(16_000, 1, 0);
         assert!(!engine.is_null());
         unsafe {
-            assert_eq!(engine_push(engine, WORKLET_CAPACITY + 1), -1);
-            assert_eq!(engine_push(engine, 0), 0);
-            assert_eq!(engine_event(engine, 99, 0.0), -1);
-            assert_eq!(engine_event(engine, 3, 0.0), 0);
-            assert_eq!(engine_emotion(engine, 0.4, 0.1, 0.2, 0.0), 0);
-
-            let pcm = std::slice::from_raw_parts_mut(engine_pcm_ptr(engine), 640);
-            pcm.fill(0.15);
-            assert_eq!(engine_push(engine, 640), 1);
-            assert_eq!(engine_push(engine, 80), 0);
-
-            let out = std::slice::from_raw_parts(engine_out_ptr(engine), PAIR_WORDS);
-            let cur_tick = u64::from(out[FRAME_WORDS]) | (u64::from(out[FRAME_WORDS + 1]) << 32);
-            assert_eq!(cur_tick, 4);
-            assert_eq!(out[FRAME_WORDS + 2 + PARAMETER_COUNT + 2], 2);
-            engine_destroy(engine);
+            assert_eq!(character_event(engine, 99, 0.0), -1);
+            assert_eq!(character_event(engine, 3, 0.0), 0);
+            assert_eq!(stream_push(engine, PCM_CAPACITY + 1), -1);
+            assert_eq!(stream_push(engine, 640), 4);
+            let pair = std::slice::from_raw_parts(stream_pair_ptr(engine), 2 * FRAME_WORDS);
+            assert_eq!(pair[FRAME_WORDS], 4);
+            assert_eq!(pair[FRAME_WORDS + 4 + PARAMETER_COUNT], 2);
+            stream_destroy(engine);
         }
 
-        // Batch draining preserves every 10 ms frame across chunks + lookahead flush.
         let weights = include_bytes!("../../../assets/acoustic.pyk");
-        let w_ptr = wasm_alloc(weights.len());
-        assert!(!w_ptr.is_null());
+        let staging = wasm_alloc(weights.len());
+        assert!(!staging.is_null());
         unsafe {
-            std::ptr::copy_nonoverlapping(weights.as_ptr(), w_ptr, weights.len());
-            let micro = engine_create_with_weights(16_000, w_ptr, weights.len(), 0);
-            wasm_free(w_ptr, weights.len());
-            assert!(!micro.is_null());
-
-            std::slice::from_raw_parts_mut(engine_pcm_ptr(micro), 800).fill(0.12);
-            let mut batch_buf = vec![0_u32; 8 * FRAME_WORDS];
-            let push_frames = engine_push_batch(micro, 800, batch_buf.as_mut_ptr(), 8);
-            assert_eq!(push_frames, 2); // 50 ms -> 5 ticks minus 3-tick lookahead
-            let flush_frames = engine_finish_batch(micro, true, batch_buf.as_mut_ptr(), 8);
-            assert_eq!(flush_frames, 3);
-            engine_destroy(micro);
+            std::ptr::copy_nonoverlapping(weights.as_ptr(), staging, weights.len());
+            let raw = lip_sync_create_with_weights(16_000, staging, weights.len());
+            wasm_free(staging, weights.len());
+            assert!(!raw.is_null());
+            assert_eq!(character_event(raw, 3, 1.0), -1);
+            assert_eq!(stream_push(raw, 880), 2);
+            assert_eq!(stream_flush(raw, 9), -1);
+            assert_eq!(stream_flush(raw, 1), 4);
+            let batch = std::slice::from_raw_parts(stream_batch_ptr(raw), 4 * LIP_SYNC_WORDS);
+            assert_eq!(
+                batch
+                    .as_chunks::<LIP_SYNC_WORDS>()
+                    .0
+                    .iter()
+                    .map(|row| row[0])
+                    .collect::<Vec<_>>(),
+                [3, 4, 5, 6]
+            );
+            assert_eq!(stream_push(raw, 160), 0);
+            assert_eq!(stream_flush(raw, 0), 1);
+            assert_eq!(*stream_batch_ptr(raw), 7);
+            assert_eq!(stream_reset(raw, true), 0);
+            assert_eq!(*stream_pair_ptr(raw).add(LIP_SYNC_WORDS), 0);
+            stream_destroy(raw);
         }
     }
 }

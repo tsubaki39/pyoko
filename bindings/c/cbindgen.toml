@@ -15,6 +15,7 @@ typedef enum {
 } PyokoParameter;
 typedef enum { PYOKO_MICRO, PYOKO_DSP } PyokoFrontend;
 typedef enum { PYOKO_BALANCED, PYOKO_LIVELY, PYOKO_RESERVED } PyokoPersona;
+typedef enum { PYOKO_KEEP, PYOKO_PAD, PYOKO_DISCARD } PyokoPartialTick;
 typedef enum {
     PYOKO_AUTOMATIC, PYOKO_LISTEN, PYOKO_THINK, PYOKO_SPEAK, PYOKO_INTERRUPT,
     PYOKO_PARTNER_STARTED, PYOKO_PARTNER_STOPPED

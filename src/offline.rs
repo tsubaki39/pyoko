@@ -3,9 +3,8 @@
 mod export;
 
 use crate::{
-    Acoustic, AcousticFrame, DialogueEvent, Frame, Frontend, Parameter, PartialTick, Performance,
-    Persona,
-    frontend::{complete_ticks, samples_for_tick},
+    Animator, DialogueEvent, Frame, LipSync, LipSyncFrame, Parameter, PartialTick, Persona,
+    frontend::{Frontend, complete_ticks, samples_for_tick},
     rig::{TICK_HZ, TICK_SECONDS},
 };
 use serde::{Deserialize, Serialize};
@@ -174,7 +173,7 @@ pub fn compile<F: Frontend>(
     options: CompileOptions,
     alignment: Alignment,
 ) -> Result<Clip, Box<dyn Error>> {
-    let mut acoustic = Acoustic::new(sample_rate, frontend)?;
+    let mut acoustic = LipSync::with_frontend(sample_rate, frontend)?;
     if pcm.is_empty() {
         return Err(CompileError("PCM is empty").into());
     }
@@ -187,15 +186,15 @@ pub fn compile<F: Frontend>(
     let boundary = samples_for_tick(complete, sample_rate) as usize;
     let pcm = match options.partial_tick {
         PartialTick::Pad => pcm,
-        PartialTick::Discard => &pcm[..boundary],
+        PartialTick::Discard | PartialTick::Keep => &pcm[..boundary],
     };
     let mut measured = Vec::with_capacity(
         complete as usize + usize::from(boundary != pcm.len()) + usize::from(options.tail_ticks),
     );
     acoustic.push(pcm, |f| measured.push(f));
     acoustic.pad_to_tick(options.tail_ticks, |f| measured.push(f));
-    acoustic.flush(|f| measured.push(f));
-    let mut performance = Performance::new(options.persona);
+    acoustic.flush(PartialTick::Keep, |f| measured.push(f));
+    let mut performance = Animator::new(options.persona);
     let mut frames = Vec::with_capacity(measured.len() + 1);
     frames.push(Frame::default());
     let mut events = alignment.events.iter().peekable();
@@ -292,7 +291,7 @@ fn text_viseme(text: &str) -> Option<Viseme> {
     }
 }
 
-fn apply_cue(value: &mut AcousticFrame, cue: &Cue, time: f64) {
+fn apply_cue(value: &mut LipSyncFrame, cue: &Cue, time: f64) {
     let shape = cue.viseme.or_else(|| text_viseme(&cue.text));
     let ramp = (0.015_f64).min((cue.end - cue.start) / 2.0);
     let blend =

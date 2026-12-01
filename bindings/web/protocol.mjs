@@ -52,7 +52,8 @@ export const DialogueNames = Object.freeze([
   "recovering",
 ]);
 export const Tracks = Object.freeze({ mouth: 1, face: 2, body: 4, all: 7 });
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 3;
+const PartialTick = Object.freeze({ keep: 0, pad: 1, discard: 2 });
 
 const VALUES_WORD = 2;
 const MOUTH_WORD = VALUES_WORD + Parameters.length;
@@ -60,8 +61,7 @@ const LEVEL_WORD = MOUTH_WORD + 3;
 const FRAME_WORDS = LEVEL_WORD + 1;
 const PAIR_WORDS = FRAME_WORDS * 2;
 const PAIR_START = 1;
-const ORIGIN_WORD = PAIR_START + PAIR_WORDS;
-const STARTED_WORD = ORIGIN_WORD + 2;
+const LIP_SYNC_WORDS = 12;
 
 export const WORKLET_LAYOUT = Object.freeze({
   VALUES_WORD,
@@ -69,9 +69,9 @@ export const WORKLET_LAYOUT = Object.freeze({
   FRAME_WORDS,
   PAIR_WORDS,
   PAIR_START,
-  ORIGIN_WORD,
-  STARTED_WORD,
+  LIP_SYNC_WORDS,
   CAPACITY: 4096,
+  BATCH_CAPACITY: Math.ceil(4096 / 80) + 1,
 });
 
 export function resolveEnum(value, table, label) {
@@ -103,6 +103,53 @@ export function clampUnit(value) {
   return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
 }
 
+export function validateSampleRate(rate) {
+  if (!Number.isInteger(rate) || rate < 8_000 || rate > 192_000) {
+    throw new RangeError(`Pyoko supports 8,000–192,000 Hz audio (got ${rate})`);
+  }
+}
+
+export function resolveSettings({ inputGain = 1, mouthSmoothing = 0 } = {}) {
+  if (!Number.isFinite(inputGain) || inputGain < 0 || inputGain > 16) {
+    throw new RangeError("Pyoko inputGain must be between 0 and 16");
+  }
+  if (!Number.isFinite(mouthSmoothing) || mouthSmoothing < 0 || mouthSmoothing > 1) {
+    throw new RangeError("Pyoko mouthSmoothing must be between 0 and 1 seconds");
+  }
+  return { inputGain, mouthSmoothing };
+}
+
+export function encodeEmotion({ warmth = 0, tension = 0, surprise = 0 } = {}) {
+  return { warmth: clampUnit(warmth), tension: clampUnit(tension), surprise: clampUnit(surprise) };
+}
+
+export function resolveTick(tick) {
+  if (tick === undefined) return 0;
+  if (!Number.isSafeInteger(tick) || tick < 1) {
+    throw new RangeError("Pyoko control tick must be a positive safe integer");
+  }
+  return tick;
+}
+
+export function resolvePartialTick(partialTick = "keep") {
+  return resolveEnum(partialTick, PartialTick, "partialTick");
+}
+
+export function controlError(status) {
+  switch (status) {
+    case -2:
+      return Object.assign(new RangeError("The Pyoko control tick has already been emitted"), {
+        code: "late",
+      });
+    case -3:
+      return Object.assign(new Error("The Pyoko stream control queue is full"), {
+        code: "queue-full",
+      });
+    default:
+      return Object.assign(new Error("Invalid Pyoko stream control"), { code: "invalid" });
+  }
+}
+
 export function createFrame() {
   return {
     tick: 0,
@@ -113,6 +160,31 @@ export function createFrame() {
     eyesClosed: false,
     dialogue: "listening",
   };
+}
+
+export function createLipSyncFrame() {
+  return {
+    tick: 0,
+    seconds: 0,
+    vowels: [0, 0, 0, 0, 0],
+    voice: 0,
+    closure: 0,
+    accent: 0,
+    breath: 0,
+    level: 0,
+  };
+}
+
+export function writeLipSyncWordSlice(words, floats, offset, frame) {
+  frame.tick = decodeTick(words, offset);
+  frame.seconds = frame.tick / 100;
+  for (let i = 0; i < 5; i++) frame.vowels[i] = floats[offset + 2 + i];
+  frame.voice = floats[offset + 7];
+  frame.closure = floats[offset + 8];
+  frame.accent = floats[offset + 9];
+  frame.breath = floats[offset + 10];
+  frame.level = floats[offset + 11];
+  return frame;
 }
 
 export function decodeTick(words, offset) {
@@ -136,21 +208,47 @@ export function writeFrameWordSlice(words, floats, offset, frame) {
   return frame;
 }
 
-export function writePairToFrame(pair, valuesView, audioRelativeSeconds, frame) {
+function pairFraction(first, last, seconds) {
+  if (last <= first || seconds >= last / 100) return 1;
+  if (seconds <= first / 100) return 0;
+  return (seconds * 100 - first) / (last - first);
+}
+
+function mixWord(values, index, stride, fraction) {
+  const previous = values[index];
+  return previous + (values[stride + index] - previous) * fraction;
+}
+
+export function writeLipSyncPair(pair, values, seconds, frame) {
+  const first = decodeTick(pair, 0);
+  const last = decodeTick(pair, LIP_SYNC_WORDS);
+  const mix = pairFraction(first, last, seconds);
+  if (mix === 0 || mix === 1) {
+    return writeLipSyncWordSlice(pair, values, mix * LIP_SYNC_WORDS, frame);
+  }
+  frame.tick = first;
+  frame.seconds = seconds;
+  for (let i = 0; i < 5; i++) frame.vowels[i] = mixWord(values, 2 + i, LIP_SYNC_WORDS, mix);
+  frame.voice = mixWord(values, 7, LIP_SYNC_WORDS, mix);
+  frame.closure = mixWord(values, 8, LIP_SYNC_WORDS, mix);
+  frame.accent = mixWord(values, 9, LIP_SYNC_WORDS, mix);
+  frame.breath = mixWord(values, 10, LIP_SYNC_WORDS, mix);
+  frame.level = mixWord(values, 11, LIP_SYNC_WORDS, mix);
+  return frame;
+}
+
+export function writePairToFrame(pair, valuesView, seconds, frame) {
   const first = decodeTick(pair, 0);
   const last = decodeTick(pair, FRAME_WORDS);
-  const time = audioRelativeSeconds >= last / 100
-    ? last
-    : Math.max(first, audioRelativeSeconds * 100);
-  const mix = first === last ? 1 : (time - first) / (last - first);
-  for (let i = 0; i < Parameters.length; i++) {
-    const index = VALUES_WORD + i;
-    frame.weights[Parameters[i]] = valuesView[index]
-      + (valuesView[FRAME_WORDS + index] - valuesView[index]) * mix;
+  const mix = pairFraction(first, last, seconds);
+  if (mix === 0 || mix === 1) {
+    return writeFrameWordSlice(pair, valuesView, mix * FRAME_WORDS, frame);
   }
-  writeState(pair, mix === 1 ? FRAME_WORDS : 0, frame);
-  frame.seconds = time / 100;
-  const level = valuesView[LEVEL_WORD];
-  frame.volume = level + (valuesView[FRAME_WORDS + LEVEL_WORD] - level) * mix;
+  for (let i = 0; i < Parameters.length; i++) {
+    frame.weights[Parameters[i]] = mixWord(valuesView, VALUES_WORD + i, FRAME_WORDS, mix);
+  }
+  writeState(pair, 0, frame);
+  frame.seconds = seconds;
+  frame.volume = mixWord(valuesView, LEVEL_WORD, FRAME_WORDS, mix);
   return frame;
 }

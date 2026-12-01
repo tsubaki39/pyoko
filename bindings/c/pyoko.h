@@ -15,6 +15,7 @@ typedef enum {
 } PyokoParameter;
 typedef enum { PYOKO_MICRO, PYOKO_DSP } PyokoFrontend;
 typedef enum { PYOKO_BALANCED, PYOKO_LIVELY, PYOKO_RESERVED } PyokoPersona;
+typedef enum { PYOKO_KEEP, PYOKO_PAD, PYOKO_DISCARD } PyokoPartialTick;
 typedef enum {
     PYOKO_AUTOMATIC, PYOKO_LISTEN, PYOKO_THINK, PYOKO_SPEAK, PYOKO_INTERRUPT,
     PYOKO_PARTNER_STARTED, PYOKO_PARTNER_STOPPED
@@ -46,9 +47,8 @@ enum PyokoStatus
   PYOKO_STATUS_MISSING_WEIGHTS = 4,
   PYOKO_STATUS_INVALID_WEIGHTS = 5,
   PYOKO_STATUS_INVALID_ARGUMENT = 6,
-  PYOKO_STATUS_STREAM_FINISHED = 7,
-  PYOKO_STATUS_CONTROL_LATE = 8,
-  PYOKO_STATUS_CONTROL_QUEUE_FULL = 9,
+  PYOKO_STATUS_CONTROL_LATE = 7,
+  PYOKO_STATUS_CONTROL_QUEUE_FULL = 8,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -58,7 +58,11 @@ typedef uint32_t PyokoStatus;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
-typedef struct Pyoko Pyoko;
+typedef struct PyokoAnimator PyokoAnimator;
+
+typedef struct PyokoCharacter PyokoCharacter;
+
+typedef struct PyokoLipSync PyokoLipSync;
 
 typedef struct PyokoProfile PyokoProfile;
 
@@ -68,9 +72,25 @@ typedef struct PyokoFrame {
   uint32_t mouth;
   uint32_t eyes_closed;
   uint32_t dialogue;
+  float level;
 } PyokoFrame;
 
-typedef void (*PyokoEmit)(void *user, const struct PyokoFrame *frame);
+typedef void (*PyokoFrameEmit)(void *user, const struct PyokoFrame *frame);
+
+typedef struct PyokoLipSyncFrame {
+  uint64_t tick;
+  /*
+   A, I, U, E and O, in that order.
+   */
+  float vowels[5];
+  float voice;
+  float closure;
+  float accent;
+  float breath;
+  float level;
+} PyokoLipSyncFrame;
+
+typedef void (*PyokoLipSyncEmit)(void *user, const struct PyokoLipSyncFrame *frame);
 
 #ifdef __cplusplus
 extern "C" {
@@ -86,10 +106,10 @@ uint32_t pyoko_abi_version(void);
  # Safety
  A non-null status pointer must be aligned and writable.
  */
-struct Pyoko *pyoko_create(uint32_t sample_rate,
-                           uint32_t frontend,
-                           uint32_t persona,
-                           PyokoStatus *status);
+struct PyokoCharacter *pyoko_character_create(uint32_t sample_rate,
+                                              uint32_t frontend,
+                                              uint32_t persona,
+                                              PyokoStatus *status);
 
 /*
  Writes a status on success or failure when `status` is non-null.
@@ -97,17 +117,24 @@ struct Pyoko *pyoko_create(uint32_t sample_rate,
  For nonzero len, weights must point to len readable bytes of a PYKO model.
  A non-null status pointer must be aligned, writable, and disjoint from the weights.
  */
-struct Pyoko *pyoko_create_with_weights(uint32_t sample_rate,
-                                        const uint8_t *weights,
-                                        size_t len,
-                                        uint32_t persona,
-                                        PyokoStatus *status);
+struct PyokoCharacter *pyoko_character_create_with_weights(uint32_t sample_rate,
+                                                           const uint8_t *weights,
+                                                           size_t len,
+                                                           uint32_t persona,
+                                                           PyokoStatus *status);
 
 /*
  # Safety
  A non-null handle must have been created by a Pyoko engine constructor and be exclusively owned.
  */
-void pyoko_destroy(struct Pyoko *handle);
+void pyoko_character_destroy(struct PyokoCharacter *handle);
+
+/*
+ Returns the lookahead in 10 ms ticks.
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+size_t pyoko_character_lookahead_ticks(const struct PyokoCharacter *handle);
 
 /*
  # Safety
@@ -115,58 +142,64 @@ void pyoko_destroy(struct Pyoko *handle);
  the call and must never re-enter the handle. The sample array must be aligned,
  readable for len floats and disjoint from the handle. It may be null if len is zero.
  */
-PyokoStatus pyoko_push(struct Pyoko *handle,
-                       const float *data,
-                       size_t len,
-                       PyokoEmit emit,
-                       void *user);
+PyokoStatus pyoko_character_push(struct PyokoCharacter *handle,
+                                 const float *data,
+                                 size_t len,
+                                 PyokoFrameEmit emit,
+                                 void *user);
 
 /*
- Drains lookahead for complete ticks and leaves the stream open.
+ Drains lookahead and leaves the stream open. A PyokoPartialTick selects how
+ to handle incomplete PCM.
  # Safety
- The handle must be valid and exclusively accessible. Callback safety follows `pyoko_push`.
+ The handle must be valid and exclusively accessible. Callback safety follows `pyoko_character_push`.
  */
-PyokoStatus pyoko_flush(struct Pyoko *handle, PyokoEmit emit, void *user);
+PyokoStatus pyoko_character_flush(struct PyokoCharacter *handle,
+                                  uint32_t partial,
+                                  PyokoFrameEmit emit,
+                                  void *user);
 
 /*
- Ends the stream. If `pad_partial_tick` is true, pads an incomplete tick with silence.
- Repeated calls emit nothing. Create a new handle to start another stream.
+ Discards pending audio and controls and restarts the clock.
  # Safety
- The handle and callback must follow the safety rules of pyoko_flush.
+ A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_finish(struct Pyoko *handle, bool pad_partial_tick, PyokoEmit emit, void *user);
+PyokoStatus pyoko_character_reset(struct PyokoCharacter *handle, bool preserve_cmvn);
 
 /*
  Schedules an event for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_event(struct Pyoko *handle, uint32_t event);
+PyokoStatus pyoko_character_event(struct PyokoCharacter *handle, uint32_t event);
 
 /*
  Schedules an event at a 100 Hz audio tick. Zero selects the next input tick.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_event_at(struct Pyoko *handle, uint64_t tick, uint32_t event);
+PyokoStatus pyoko_character_event_at(struct PyokoCharacter *handle, uint64_t tick, uint32_t event);
 
 /*
  Schedules emotion for the first tick after the accepted PCM.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_emotion(struct Pyoko *handle, float warmth, float tension, float surprise);
+PyokoStatus pyoko_character_emotion(struct PyokoCharacter *handle,
+                                    float warmth,
+                                    float tension,
+                                    float surprise);
 
 /*
  Schedules emotion at a 100 Hz audio tick. Zero selects the next input tick.
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_emotion_at(struct Pyoko *handle,
-                             uint64_t tick,
-                             float warmth,
-                             float tension,
-                             float surprise);
+PyokoStatus pyoko_character_emotion_at(struct PyokoCharacter *handle,
+                                       uint64_t tick,
+                                       float warmth,
+                                       float tension,
+                                       float surprise);
 
 /*
  Samples the latest pair at a finite, analysis-relative time in seconds.
@@ -175,7 +208,123 @@ PyokoStatus pyoko_emotion_at(struct Pyoko *handle,
  A non-null handle must be valid and exclusively accessible. Output must be
  writable and may not alias the handle.
  */
-PyokoStatus pyoko_sample(const struct Pyoko *handle, double seconds, struct PyokoFrame *output);
+PyokoStatus pyoko_character_sample(const struct PyokoCharacter *handle,
+                                   double seconds,
+                                   struct PyokoFrame *output);
+
+/*
+ # Safety
+ A non-null status pointer must be aligned and writable.
+ */
+struct PyokoLipSync *pyoko_lip_sync_create(uint32_t sample_rate,
+                                           uint32_t frontend,
+                                           PyokoStatus *status);
+
+/*
+ # Safety
+ Weights and status pointers follow the rules of pyoko_character_create_with_weights.
+ */
+struct PyokoLipSync *pyoko_lip_sync_create_with_weights(uint32_t sample_rate,
+                                                        const uint8_t *weights,
+                                                        size_t len,
+                                                        PyokoStatus *status);
+
+/*
+ # Safety
+ A non-null handle must come from an acoustic constructor and be exclusively owned.
+ */
+void pyoko_lip_sync_destroy(struct PyokoLipSync *handle);
+
+/*
+ Returns the lookahead in 10 ms ticks.
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+size_t pyoko_lip_sync_lookahead_ticks(const struct PyokoLipSync *handle);
+
+/*
+ # Safety
+ The handle, PCM and callback follow the rules of pyoko_character_push.
+ */
+PyokoStatus pyoko_lip_sync_push(struct PyokoLipSync *handle,
+                                const float *data,
+                                size_t len,
+                                PyokoLipSyncEmit emit,
+                                void *user);
+
+/*
+ # Safety
+ The handle and callback follow the rules of pyoko_character_flush.
+ */
+PyokoStatus pyoko_lip_sync_flush(struct PyokoLipSync *handle,
+                                 uint32_t partial,
+                                 PyokoLipSyncEmit emit,
+                                 void *user);
+
+/*
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+PyokoStatus pyoko_lip_sync_reset(struct PyokoLipSync *handle, bool preserve_cmvn);
+
+/*
+ # Safety
+ The handle and output follow the rules of pyoko_character_sample.
+ */
+PyokoStatus pyoko_lip_sync_sample(const struct PyokoLipSync *handle,
+                                  double seconds,
+                                  struct PyokoLipSyncFrame *output);
+
+/*
+ # Safety
+ A non-null status pointer must be aligned and writable.
+ */
+struct PyokoAnimator *pyoko_animator_create(uint32_t persona, PyokoStatus *status);
+
+/*
+ # Safety
+ A non-null handle must come from pyoko_animator_create and be exclusively owned.
+ */
+void pyoko_animator_destroy(struct PyokoAnimator *handle);
+
+/*
+ Advances performance by one 10 ms tick using caller-supplied acoustics.
+ # Safety
+ Non-null pointers must be valid, aligned and disjoint. The handle and output
+ must be exclusively accessible and the input readable for one frame.
+ */
+PyokoStatus pyoko_animator_step(struct PyokoAnimator *handle,
+                                const struct PyokoLipSyncFrame *input,
+                                struct PyokoFrame *output);
+
+/*
+ # Safety
+ The handle and output follow the rules of pyoko_character_sample.
+ */
+PyokoStatus pyoko_animator_sample(const struct PyokoAnimator *handle,
+                                  double seconds,
+                                  struct PyokoFrame *output);
+
+/*
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_event(struct PyokoAnimator *handle, uint32_t event);
+
+/*
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_emotion(struct PyokoAnimator *handle,
+                                   float warmth,
+                                   float tension,
+                                   float surprise);
+
+/*
+ # Safety
+ A non-null handle must be valid and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_reset(struct PyokoAnimator *handle);
 
 struct PyokoProfile *pyoko_profile_create(uint32_t kind);
 
@@ -214,6 +363,17 @@ PyokoStatus pyoko_profile_apply(const struct PyokoProfile *handle,
                                 uint8_t bits,
                                 float *output,
                                 size_t len);
+
+/*
+ Applies a lip-sync frame to the selected mouth tracks.
+ # Safety
+ The arguments follow the rules of pyoko_profile_apply.
+ */
+PyokoStatus pyoko_profile_apply_lip_sync(const struct PyokoProfile *handle,
+                                         const struct PyokoLipSyncFrame *frame,
+                                         uint8_t bits,
+                                         float *output,
+                                         size_t len);
 
 /*
  Returns the number of rows written, or -1 for invalid input or insufficient output space.

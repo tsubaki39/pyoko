@@ -1,216 +1,172 @@
-const MOUTH_WORD = 17;
-const FRAME_WORDS = 21;
-const PAIR_WORDS = FRAME_WORDS * 2;
-const PAIR_START = 1;
-const ORIGIN_WORD = PAIR_START + PAIR_WORDS;
-const STARTED_WORD = ORIGIN_WORD + 2;
-const CAPACITY = 4096;
-const PROTOCOL_VERSION = 1;
-// At 8 kHz a tick takes 80 samples, which is the largest batch of frames.
-const BATCH_FRAMES = Math.ceil(CAPACITY / 80) + 1;
-const BATCH_BYTES = BATCH_FRAMES * FRAME_WORDS * Int32Array.BYTES_PER_ELEMENT;
+import { createCharacter, createLipSync } from "./core.mjs";
+import { decodeTick, DialogueEvent, PROTOCOL_VERSION, WORKLET_LAYOUT } from "./protocol.mjs";
 
-function createHandle(api, { frontend, persona, weightsBytes }) {
-  if (!weightsBytes) {
-    return api.engine_create(sampleRate, frontend, persona);
-  }
-  const bytes = weightsBytes instanceof Uint8Array ? weightsBytes : new Uint8Array(weightsBytes);
-  const staging = api.wasm_alloc(bytes.length);
-  if (!staging) {
-    throw new Error("Failed to allocate Pyoko WASM staging buffer for model weights");
-  }
-  try {
-    new Uint8Array(api.memory.buffer, staging, bytes.length).set(bytes);
-    return api.engine_create_with_weights(sampleRate, staging, bytes.length, persona);
-  } finally {
-    api.wasm_free(staging, bytes.length);
-  }
-}
+const { CAPACITY, MOUTH_WORD, PAIR_START } = WORKLET_LAYOUT;
+const eventNames = Object.keys(DialogueEvent);
 
 class PyokoProcessor extends AudioWorkletProcessor {
-  constructor({ processorOptions: options }) {
+  constructor({ processorOptions: options = {} }) {
     super();
-    this.handle = 0;
-    this.batchPtr = 0;
     try {
-      const {
-        module,
-        weightsBytes,
-        mailbox,
-        frontend,
-        persona,
-        protocolVersion,
-        inputGain = 1,
-        mouthSmoothing = 0,
-      } = options;
+      const { module, mailbox, mode = "lip-sync", protocolVersion = PROTOCOL_VERSION } = options;
       if (protocolVersion !== PROTOCOL_VERSION) {
         throw new Error("Incompatible Pyoko AudioWorklet protocol");
       }
-      this.api = new WebAssembly.Instance(module).exports;
-      if (this.api.engine_protocol_version?.() !== PROTOCOL_VERSION) {
-        throw new Error("Incompatible Pyoko WASM protocol");
+      if (mode !== "lip-sync" && mode !== "character") {
+        throw new RangeError("Invalid Pyoko AudioWorklet mode");
       }
-      this.handle = createHandle(this.api, { frontend, persona, weightsBytes });
-      if (!this.handle) {
-        throw new Error(
-          weightsBytes
-            ? "Invalid Pyoko sample rate, persona, or PYKO weights payload"
-            : "Invalid Pyoko sample rate, frontend, or persona (or weights not bundled in WASM)",
-        );
-      }
-      this.batchPtr = this.api.wasm_alloc(BATCH_BYTES);
-      if (!this.batchPtr) throw new Error("Failed to allocate Pyoko worklet frame buffer");
-      this.api.engine_configure(this.handle, inputGain, mouthSmoothing);
-      this.cachedBuffer = null;
-      this.pcm = null;
-      this.frames = null;
-      this.syncViews();
+      this.lipSync = mode === "lip-sync";
+      this.stream = (this.lipSync ? createLipSync : createCharacter)(
+        module,
+        { ...options, sampleRate },
+      );
       this.mailbox = mailbox ? new Int32Array(mailbox) : null;
-      this.started = false;
-      this.finished = false;
-      this.originLow = 0;
-      this.originHigh = 0;
-      this.lastMouth = -1;
-      this.lastEyes = -1;
-      this.lastDialogue = -1;
-
-      this.port.onmessage = ({ data }) => {
-        if (!this.handle) return;
-        if (data.kind === "event" || data.kind === "emotion") {
-          const status = data.kind === "event"
-            ? this.api.engine_event(this.handle, data.event, data.tick)
-            : this.api.engine_emotion(
-              this.handle,
-              data.warmth,
-              data.tension,
-              data.surprise,
-              data.tick,
-            );
-          if (status !== 0) {
-            this.port.postMessage({ kind: "controlerror", status, tick: data.tick });
-          }
-        } else if (data.kind === "configure") {
-          this.api.engine_configure(this.handle, data.inputGain, data.mouthSmoothing);
-        } else if (data.kind === "finish") {
-          const emitted = this.api.engine_finish_batch(
-            this.handle,
-            data.padPartialTick,
-            this.batchPtr,
-            BATCH_FRAMES,
-          );
-          this.finished = true;
-          if (emitted > 0) this.publishUpdate(emitted);
-          this.port.postMessage({ kind: "finished", ok: emitted >= 0 });
-        } else if (data.kind === "dispose") {
-          this.release();
-          this.port.postMessage({ kind: "disposed" });
-        }
+      const words = this.stream.pairWords;
+      if (this.mailbox && this.mailbox.length < PAIR_START + words.length) {
+        throw new RangeError("Pyoko AudioWorklet mailbox is too small");
+      }
+      this.snapshot = this.mailbox ? null : { kind: "frames", words: new Int32Array(words.length) };
+      this.state = {
+        kind: "state",
+        tick: 0,
+        mouth: 0,
+        eyesClosed: false,
+        dialogue: 0,
+        mouthChanged: false,
+        eyesChanged: false,
+        dialogueChanged: false,
       };
-
+      this.lastMouth = 0;
+      this.lastEyes = 0;
+      this.lastDialogue = 0;
+      this.port.onmessage = ({ data }) => this.receive(data);
       this.port.postMessage({
         kind: "ready",
         protocolVersion: PROTOCOL_VERSION,
-        lookaheadTicks: this.api.engine_lookahead_ticks(this.handle),
+        lookaheadTicks: this.stream.lookaheadTicks,
       });
-    } catch (err) {
+    } catch (error) {
       this.release();
-      this.port.postMessage({
-        kind: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
+      this.port.postMessage({ kind: "error", message: String(error.message ?? error) });
+      throw error;
     }
   }
 
   release() {
-    if (this.batchPtr) this.api.wasm_free(this.batchPtr, BATCH_BYTES);
-    if (this.handle) this.api.engine_destroy(this.handle);
-    this.handle = 0;
-    this.batchPtr = 0;
+    this.stream?.dispose();
+    this.stream = null;
   }
 
-  syncViews() {
-    const buffer = this.api.memory.buffer;
-    if (buffer !== this.cachedBuffer) {
-      this.cachedBuffer = buffer;
-      this.pcm = new Float32Array(buffer, this.api.engine_pcm_ptr(this.handle), CAPACITY);
-      this.frames = new Int32Array(buffer, this.api.engine_out_ptr(this.handle), PAIR_WORDS);
-      this.batch = new Int32Array(buffer, this.batchPtr, BATCH_FRAMES * FRAME_WORDS);
-    }
-  }
-
-  emitStateTransitions(offset) {
-    const mouth = this.batch[offset + MOUTH_WORD];
-    const eyes = this.batch[offset + MOUTH_WORD + 1];
-    const dialogue = this.batch[offset + MOUTH_WORD + 2];
-    if (mouth !== this.lastMouth || eyes !== this.lastEyes || dialogue !== this.lastDialogue) {
-      const tickLow = this.batch[offset] >>> 0;
-      const tickHigh = this.batch[offset + 1] >>> 0;
-      this.port.postMessage({
-        kind: "state",
-        tick: tickLow + tickHigh * 0x100000000,
-        mouth,
-        eyesClosed: eyes !== 0,
-        dialogue,
-        mouthChanged: mouth !== this.lastMouth,
-        eyesChanged: eyes !== this.lastEyes,
-        dialogueChanged: dialogue !== this.lastDialogue,
-      });
-      this.lastMouth = mouth;
-      this.lastEyes = eyes;
-      this.lastDialogue = dialogue;
-    }
-  }
-
-  publishUpdate(emitted) {
-    this.syncViews();
-    if (this.mailbox) {
-      Atomics.add(this.mailbox, 0, 1);
-      for (let i = 0; i < PAIR_WORDS; i++) {
-        Atomics.store(this.mailbox, PAIR_START + i, this.frames[i]);
+  receive(data) {
+    const stream = this.stream;
+    if (!stream || !data) return;
+    const { kind, id, tick } = data;
+    try {
+      switch (kind) {
+        case "snapshot":
+          this.sendSnapshot();
+          break;
+        case "event":
+          if (
+            data.event === DialogueEvent.partnerStarted
+            || data.event === DialogueEvent.partnerStopped
+          ) {
+            stream.setPartnerSpeaking(
+              data.event === DialogueEvent.partnerStarted,
+              tick || undefined,
+            );
+          } else {
+            stream.setDialogue(eventNames[data.event], tick || undefined);
+          }
+          break;
+        case "emotion":
+          stream.setEmotion(data, tick || undefined);
+          break;
+        case "configure":
+          stream.configure(data);
+          break;
+        case "flush": {
+          this.publish(stream.flushPcm(data.partialTick));
+          this.sendSnapshot();
+          this.port.postMessage({ kind: "ack", id });
+          break;
+        }
+        case "reset":
+          stream.reset(data);
+          this.publish(0);
+          this.emitTransitions(stream.pairWords, stream.frameWords);
+          this.sendSnapshot();
+          this.port.postMessage({ kind: "ack", id });
+          break;
+        case "dispose":
+          this.release();
+          this.port.postMessage({ kind: "ack", id });
+          break;
       }
-      Atomics.add(this.mailbox, 0, 1);
-    } else {
-      const packet = new Int32Array(PAIR_WORDS + 2);
-      packet.set(this.frames, 0);
-      packet[PAIR_WORDS] = this.originLow;
-      packet[PAIR_WORDS + 1] = this.originHigh;
-      this.port.postMessage({ kind: "frames", words: packet }, [packet.buffer]);
-    }
-    for (let i = 0; i < emitted; i++) this.emitStateTransitions(i * FRAME_WORDS);
-  }
-
-  process(inputs, outputs) {
-    if (!this.handle) return false;
-    if (this.finished) return true;
-    const channel = inputs[0]?.[0];
-    const output = outputs[0]?.[0];
-    const size = channel?.length ?? output?.length ?? 128;
-
-    if (!this.started) {
-      this.started = true;
-      this.originLow = currentFrame | 0;
-      this.originHigh = Math.floor(currentFrame / 0x100000000);
-      if (this.mailbox) {
-        Atomics.store(this.mailbox, ORIGIN_WORD, this.originLow);
-        Atomics.store(this.mailbox, ORIGIN_WORD + 1, this.originHigh);
-        Atomics.store(this.mailbox, STARTED_WORD, 1);
-      }
-    }
-
-    for (let offset = 0; offset < size; offset += CAPACITY) {
-      this.syncViews();
-      const count = Math.min(CAPACITY, size - offset);
-      if (!channel) {
-        this.pcm.fill(0, 0, count);
-      } else if (offset === 0 && size <= CAPACITY) {
-        this.pcm.set(channel);
+    } catch (error) {
+      if (id !== undefined) {
+        this.port.postMessage({ kind: "ack", id, error: String(error.message ?? error) });
       } else {
-        for (let i = 0; i < count; i++) this.pcm[i] = channel[offset + i];
+        this.port.postMessage({ kind: "controlerror", code: error.code ?? "invalid", tick });
       }
-      const emitted = this.api.engine_push_batch(this.handle, count, this.batchPtr, BATCH_FRAMES);
-      if (emitted < 0) throw new Error("Pyoko worklet PCM push failed");
-      if (emitted > 0) this.publishUpdate(emitted);
+    }
+  }
+
+  sendSnapshot() {
+    if (!this.snapshot) return;
+    this.snapshot.words.set(this.stream.pairWords);
+    this.port.postMessage(this.snapshot);
+  }
+
+  emitTransitions(words, offset) {
+    if (this.lipSync) return;
+    const mouth = words[offset + MOUTH_WORD];
+    const eyes = words[offset + MOUTH_WORD + 1];
+    const dialogue = words[offset + MOUTH_WORD + 2];
+    const mouthChanged = mouth !== this.lastMouth;
+    const eyesChanged = eyes !== this.lastEyes;
+    const dialogueChanged = dialogue !== this.lastDialogue;
+    if (!mouthChanged && !eyesChanged && !dialogueChanged) return;
+    const state = this.state;
+    state.tick = decodeTick(words, offset);
+    state.mouth = this.lastMouth = mouth;
+    this.lastEyes = eyes;
+    state.eyesClosed = eyes !== 0;
+    state.dialogue = this.lastDialogue = dialogue;
+    state.mouthChanged = mouthChanged;
+    state.eyesChanged = eyesChanged;
+    state.dialogueChanged = dialogueChanged;
+    this.port.postMessage(state);
+  }
+
+  publish(emitted) {
+    const stream = this.stream;
+    const mailbox = this.mailbox;
+    if (mailbox) {
+      const words = stream.pairWords;
+      Atomics.add(mailbox, 0, 1);
+      for (let i = 0; i < words.length; i++) Atomics.store(mailbox, PAIR_START + i, words[i]);
+      Atomics.add(mailbox, 0, 1);
+    }
+    if (!this.lipSync && emitted > 0) {
+      const batch = stream.batchWords;
+      const stride = stream.frameWords;
+      for (let i = 0; i < emitted; i++) this.emitTransitions(batch, i * stride);
+    }
+  }
+
+  process(inputs) {
+    const stream = this.stream;
+    if (!stream) return false;
+    const channel = inputs[0]?.[0];
+    if (!channel?.length) return true;
+    const pcm = stream.pcm;
+    for (let offset = 0; offset < channel.length; offset += CAPACITY) {
+      const count = Math.min(CAPACITY, channel.length - offset);
+      if (offset === 0 && count === channel.length) pcm.set(channel);
+      else for (let i = 0; i < count; i++) pcm[i] = channel[offset + i];
+      const emitted = stream.pushPcm(count);
+      if (emitted > 0) this.publish(emitted);
     }
     return true;
   }

@@ -1,6 +1,6 @@
 //! Shared causal feature extraction and interchangeable acoustic estimators.
 
-use crate::rig::TICK_HZ;
+use crate::{TICK_HZ, TICK_SECONDS};
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use half::f16;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
@@ -30,13 +30,53 @@ const MEL_MIN_HZ: f32 = 60.0;
 const MEL_MAX_HZ: f32 = 7_600.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AcousticFrame {
+pub struct LipSyncFrame {
+    /// Audio tick assigned by the stream. The first emitted tick is 1.
+    pub tick: u64,
     /// Activation of A, I, U, E and O, in that order.
     pub vowels: [f32; 5],
     pub voice: f32,
     pub closure: f32,
     pub accent: f32,
     pub breath: f32,
+    pub level: f32,
+}
+
+impl LipSyncFrame {
+    pub fn seconds(self) -> f64 {
+        self.tick as f64 * TICK_SECONDS
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LipSyncPair {
+    pub previous: LipSyncFrame,
+    pub current: LipSyncFrame,
+}
+
+impl LipSyncPair {
+    /// Interpolates all acoustic channels between the two frame times.
+    pub fn sample(self, seconds: f64) -> LipSyncFrame {
+        let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
+        if fraction == 1.0 {
+            return self.current;
+        }
+        if fraction == 0.0 {
+            return self.previous;
+        }
+        let a = self.previous;
+        let b = self.current;
+        let mix = |previous, current| previous + (current - previous) * fraction as f32;
+        LipSyncFrame {
+            tick: a.tick,
+            vowels: std::array::from_fn(|i| mix(a.vowels[i], b.vowels[i])),
+            voice: mix(a.voice, b.voice),
+            closure: mix(a.closure, b.closure),
+            accent: mix(a.accent, b.accent),
+            breath: mix(a.breath, b.breath),
+            level: mix(a.level, b.level),
+        }
+    }
 }
 
 pub trait Frontend {
@@ -45,21 +85,28 @@ pub trait Frontend {
         0
     }
 
+    /// Clears inference history. Stateless frontends can use the default.
+    fn reset(&mut self) {}
+
     /// Called once per 10 ms with a 25 ms trailing analysis window.
     ///
     /// Features `0..32` are speech-gated EMA-CMVN centered Log-Mel bands (`60–7600 Hz`, 1024-FFT),
     /// `32..48` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c16`),
     /// `48..64` are causal cepstral velocity deltas (`0.5 * (c[t] - c[t-2])`),
     /// and `64..70` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
-    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame;
+    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> LipSyncFrame;
 }
 
-impl Frontend for Box<dyn Frontend + Send + Sync> {
+impl<F: Frontend + ?Sized> Frontend for Box<F> {
     fn lookahead(&self) -> usize {
         (**self).lookahead()
     }
 
-    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+
+    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
         (**self).infer(features)
     }
 }
@@ -87,6 +134,17 @@ pub enum PartialTick {
     Pad,
     /// Emit only complete ticks.
     Discard,
+    /// Drain complete ticks, retaining incomplete PCM for the next push.
+    #[cfg_attr(feature = "offline", value(skip))]
+    Keep,
+}
+
+/// Treatment of the adaptive normalization statistics when resetting a stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cmvn {
+    #[default]
+    Clear,
+    Preserve,
 }
 
 pub(crate) fn complete_ticks(samples: u64, rate: u32) -> u64 {
@@ -172,56 +230,135 @@ fn spectral_basis() -> &'static SpectralBasis {
     })
 }
 
-pub struct Acoustic<F> {
+/// Streaming acoustic inference from mono PCM at 100 Hz.
+pub struct LipSync<F = Micro> {
     analyzer: PcmAnalyzer,
     frontend: F,
-    last_features: [f32; FEATURE_COUNT],
-    pushed_frames: usize,
     input_samples: u64,
+    input_tick_base: u64,
+    output: LipSyncOutput,
 }
 
-impl<F: Frontend> Acoustic<F> {
-    pub fn new(sample_rate: u32, frontend: F) -> Result<Self, SampleRateError> {
+struct LipSyncOutput {
+    frames: LipSyncPair,
+    last_features: [f32; FEATURE_COUNT],
+    // The stream owns the clock and level alignment even for a custom frontend.
+    levels: Box<[f32]>,
+    cursor: usize,
+    primed: usize,
+}
+
+impl LipSyncOutput {
+    fn step(
+        &mut self,
+        frontend: &mut impl Frontend,
+        row: &[f32; FEATURE_COUNT],
+        emit: &mut impl FnMut(LipSyncFrame),
+    ) {
+        let level = row[SCALAR_START];
+        let aligned_level = if self.levels.is_empty() {
+            level
+        } else {
+            let old = std::mem::replace(&mut self.levels[self.cursor], level);
+            self.cursor = (self.cursor + 1) % self.levels.len();
+            old
+        };
+        let mut frame = frontend.infer(row);
+        if self.primed == self.levels.len() {
+            frame.tick = self.frames.current.tick + 1;
+            frame.level = aligned_level;
+            self.frames = LipSyncPair {
+                previous: self.frames.current,
+                current: frame,
+            };
+            emit(frame);
+        } else {
+            self.primed += 1;
+        }
+    }
+
+    fn reset_history(&mut self) {
+        self.last_features.fill(0.0);
+        self.levels.fill(0.0);
+        self.cursor = 0;
+        self.primed = 0;
+    }
+}
+
+impl LipSync<Micro> {
+    #[cfg(feature = "bundled-weights")]
+    pub fn new(sample_rate: u32) -> Result<Self, SampleRateError> {
+        SampleRateError::check(sample_rate)?;
+        Self::with_frontend(sample_rate, Micro::default())
+    }
+
+    pub fn with_weights(sample_rate: u32, weights: &[u8]) -> Result<Self, LipSyncLoadError> {
+        SampleRateError::check(sample_rate)?;
+        Ok(Self::with_frontend(
+            sample_rate,
+            Micro::from_bytes(weights)?,
+        )?)
+    }
+}
+
+impl LipSync<Dsp> {
+    pub fn dsp(sample_rate: u32) -> Result<Self, SampleRateError> {
+        Self::with_frontend(sample_rate, Dsp)
+    }
+}
+
+impl<F: Frontend> LipSync<F> {
+    pub fn with_frontend(sample_rate: u32, frontend: F) -> Result<Self, SampleRateError> {
+        let analyzer = PcmAnalyzer::new(sample_rate)?;
+        let levels = vec![0.0; frontend.lookahead()].into_boxed_slice();
         Ok(Self {
-            analyzer: PcmAnalyzer::new(sample_rate)?,
+            analyzer,
             frontend,
-            last_features: [0.0; FEATURE_COUNT],
-            pushed_frames: 0,
             input_samples: 0,
+            input_tick_base: 0,
+            output: LipSyncOutput {
+                frames: LipSyncPair::default(),
+                last_features: [0.0; FEATURE_COUNT],
+                levels,
+                cursor: 0,
+                primed: 0,
+            },
         })
     }
 
-    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(AcousticFrame)) {
+    pub fn frames(&self) -> LipSyncPair {
+        self.output.frames
+    }
+
+    pub fn sample(&self, seconds: f64) -> LipSyncFrame {
+        self.frames().sample(seconds)
+    }
+
+    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(LipSyncFrame)) {
         self.input_samples += pcm.len() as u64;
-        let lookahead = self.frontend.lookahead();
         let frontend = &mut self.frontend;
-        let last = &mut self.last_features;
-        let pushed = &mut self.pushed_frames;
+        let output = &mut self.output;
         self.analyzer.push(pcm, |row| {
-            *last = *row;
-            let frame = frontend.infer(row);
-            *pushed += 1;
-            if *pushed > lookahead {
-                emit(frame);
-            }
+            output.last_features = *row;
+            output.step(frontend, row, &mut emit);
         });
     }
 
-    pub(crate) fn lookahead_ticks(&self) -> usize {
-        self.frontend.lookahead()
+    pub fn lookahead_ticks(&self) -> usize {
+        self.output.levels.len()
     }
 
-    pub(crate) fn input_ticks(&self) -> u64 {
-        complete_ticks(self.input_samples, self.analyzer.input_rate)
+    pub fn input_ticks(&self) -> u64 {
+        self.input_tick_base + complete_ticks(self.input_samples, self.analyzer.input_rate)
     }
 
-    pub(crate) fn pad_to_tick(&mut self, extra_ticks: u16, mut emit: impl FnMut(AcousticFrame)) {
+    pub(crate) fn pad_to_tick(&mut self, extra_ticks: u16, mut emit: impl FnMut(LipSyncFrame)) {
         let rate = self.analyzer.input_rate;
         // For rates not divisible by TICK_HZ, a complete tick ends at the next sample.
-        let rounded_down = samples_for_tick(self.input_ticks(), rate);
-        let ticks = self.input_ticks()
-            + u64::from(self.input_samples != rounded_down)
-            + u64::from(extra_ticks);
+        let complete = complete_ticks(self.input_samples, rate);
+        let rounded_down = samples_for_tick(complete, rate);
+        let ticks =
+            complete + u64::from(self.input_samples != rounded_down) + u64::from(extra_ticks);
         let mut remaining = samples_for_tick(ticks, rate) - self.input_samples;
         let silence = [0.0; 1024];
         while remaining != 0 {
@@ -231,21 +368,41 @@ impl<F: Frontend> Acoustic<F> {
         }
     }
 
-    /// Flushes any pending lookahead frames at the end of a stream.
-    pub fn flush(&mut self, mut emit: impl FnMut(AcousticFrame)) {
-        let lookahead = self.frontend.lookahead();
-        if self.pushed_frames == 0 || lookahead == 0 {
-            return;
+    /// Drains lookahead. Tick numbering continues on the next push.
+    /// Pad and Discard close the current segment and retain CMVN for the next one.
+    /// Keep retains the PCM analysis history and any partial tick. Draining
+    /// restarts model lookahead so synthetic tail features stay in this segment.
+    pub fn flush(&mut self, partial: PartialTick, mut emit: impl FnMut(LipSyncFrame)) {
+        if partial == PartialTick::Pad {
+            self.pad_to_tick(0, &mut emit);
         }
-        let tail = self.last_features;
-        for _ in 0..lookahead {
-            let frame = self.frontend.infer(&tail);
-            self.pushed_frames += 1;
-            if self.pushed_frames > lookahead {
-                emit(frame);
+        let ticks = self.input_ticks();
+        let pending = self.output.frames.current.tick < ticks;
+        if pending {
+            let tail = self.output.last_features;
+            for _ in 0..self.lookahead_ticks() {
+                self.output.step(&mut self.frontend, &tail, &mut emit);
             }
         }
-        self.pushed_frames = 0;
+        if pending || partial != PartialTick::Keep {
+            self.frontend.reset();
+            self.output.reset_history();
+        }
+        if partial != PartialTick::Keep {
+            self.analyzer.reset(Cmvn::Preserve);
+            self.input_tick_base = ticks;
+            self.input_samples = 0;
+        }
+    }
+
+    /// Discards pending PCM and restarts the clock at tick zero.
+    pub fn reset(&mut self, cmvn: Cmvn) {
+        self.analyzer.reset(cmvn);
+        self.frontend.reset();
+        self.output.reset_history();
+        self.output.frames = LipSyncPair::default();
+        self.input_samples = 0;
+        self.input_tick_base = 0;
     }
 }
 
@@ -355,6 +512,27 @@ impl PcmAnalyzer {
                 self.phase -= self.input_rate;
             }
             self.last = sample;
+        }
+    }
+
+    pub fn reset(&mut self, cmvn: Cmvn) {
+        self.decimate_left = self.decimate;
+        self.phase = 0;
+        self.last = 0.0;
+        if let Some(filter) = &mut self.filter {
+            filter.reset_state();
+        }
+        self.samples.fill(0.0);
+        self.head = 0;
+        self.since_tick = 0;
+        self.previous_level = 0.0;
+        self.recent_level = 0.0;
+        self.prev_cep.fill([0.0; CEPSTRAL_DIMS]);
+        self.cep_initialized = false;
+        if cmvn == Cmvn::Clear {
+            self.ema_mel.fill(0.0);
+            self.var_mel.fill(0.5);
+            self.ema_initialized = false;
         }
     }
 
@@ -541,7 +719,7 @@ impl Dsp {
 }
 
 impl Frontend for Dsp {
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
         let scalars = f[SCALAR_START..].try_into().unwrap();
         controls(&scalars, Self::vowels(f), None)
     }
@@ -577,11 +755,20 @@ pub struct Micro {
     hist_pos: [usize; TCN_BLOCKS],
     scalar_ring: [[f32; SCALAR_COUNT]; MAX_LOOKAHEAD],
     scalar_pos: usize,
+    quiet_ticks: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid PYKO acoustic weights")]
 pub struct WeightError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LipSyncLoadError {
+    #[error(transparent)]
+    SampleRate(#[from] SampleRateError),
+    #[error(transparent)]
+    Weights(#[from] WeightError),
+}
 
 #[cfg(feature = "bundled-weights")]
 impl Default for Micro {
@@ -724,7 +911,17 @@ impl Micro {
             hist_pos: [0; TCN_BLOCKS],
             scalar_ring: [[0.0; SCALAR_COUNT]; MAX_LOOKAHEAD],
             scalar_pos: 0,
+            quiet_ticks: 0,
         })
+    }
+
+    fn clear_convolution(&mut self) {
+        self.hist_b0.fill([0.0; TCN_CHANNELS]);
+        self.hist_b1.fill([0.0; TCN_CHANNELS]);
+        self.hist_b2.fill([0.0; TCN_CHANNELS]);
+        self.hist_b3.fill([0.0; TCN_CHANNELS]);
+        self.hist_b4.fill([0.0; TCN_CHANNELS]);
+        self.hist_pos.fill(0);
     }
 }
 
@@ -769,7 +966,44 @@ impl Frontend for Micro {
         self.lookahead
     }
 
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> AcousticFrame {
+    fn reset(&mut self) {
+        self.clear_convolution();
+        self.scalar_ring.fill([0.0; SCALAR_COUNT]);
+        self.scalar_pos = 0;
+        self.quiet_ticks = 0;
+    }
+
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
+        let incoming: [f32; SCALAR_COUNT] = f[SCALAR_START..].try_into().unwrap();
+        let aligned_scalars = if self.lookahead == 0 {
+            incoming
+        } else {
+            let old = self.scalar_ring[self.scalar_pos];
+            self.scalar_ring[self.scalar_pos] = incoming;
+            self.scalar_pos = (self.scalar_pos + 1) % self.lookahead;
+            old
+        };
+
+        // Run the full 63-tick receptive field before sleeping. The scalar
+        // clock keeps running while the convolution is asleep.
+        let sleep_after = 64;
+        if incoming[0] <= 0.04 {
+            if self.quiet_ticks < sleep_after {
+                self.quiet_ticks += 1;
+                if self.quiet_ticks == sleep_after {
+                    self.clear_convolution();
+                }
+            }
+            if self.quiet_ticks == sleep_after {
+                return LipSyncFrame {
+                    level: aligned_scalars[0],
+                    ..LipSyncFrame::default()
+                };
+            }
+        } else {
+            self.quiet_ticks = 0;
+        }
+
         let mut h = self.proj_b;
         for (i, &val) in f.iter().enumerate() {
             if val != 0.0 {
@@ -838,16 +1072,6 @@ impl Frontend for Micro {
             }
         }
 
-        let incoming: [f32; SCALAR_COUNT] = f[SCALAR_START..].try_into().unwrap();
-        let aligned_scalars = if self.lookahead == 0 {
-            incoming
-        } else {
-            let old = self.scalar_ring[self.scalar_pos];
-            self.scalar_ring[self.scalar_pos] = incoming;
-            self.scalar_pos = (self.scalar_pos + 1) % self.lookahead;
-            old
-        };
-
         let peak = logits[..5]
             .iter()
             .copied()
@@ -881,7 +1105,7 @@ fn controls(
     scalars: &[f32; SCALAR_COUNT],
     vowels: [f32; 5],
     learned: Option<[f32; 4]>,
-) -> AcousticFrame {
+) -> LipSyncFrame {
     let [level, crossings, periodicity, delta, high, drop] = *scalars;
     let activity = ((level - 0.14) * 2.4_f32).clamp(0.0, 1.0);
     let heur_voice = activity * (0.35 + 0.65 * periodicity);
@@ -905,11 +1129,51 @@ fn controls(
 
     let vowel_gain =
         (0.35 * voice + 0.65 * voice * periodicity.sqrt()).clamp(0.0, 1.0) * (1.0 - 0.8 * closure);
-    AcousticFrame {
+    LipSyncFrame {
+        tick: 0,
         vowels: vowels.map(|v| v * vowel_gain),
         voice,
         closure,
         accent,
         breath,
+        level,
+    }
+}
+
+#[cfg(all(test, feature = "bundled-weights"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn micro_sleeps_after_the_full_receptive_field_without_a_closure_spike() {
+        let mut micro = Micro::default();
+        let mut row = [0.0; FEATURE_COUNT];
+        row[SCALAR_START] = 0.8;
+        micro.infer(&row);
+        micro.infer(&row);
+        row[SCALAR_START] = 0.02;
+        row[SCALAR_START + 5] = 0.20; // Residual energy drop would trigger heuristic closure.
+        for quiet_ticks in 1..=63 {
+            let frame = micro.infer(&row);
+            assert_eq!(micro.hist_pos[4], (2 + quiet_ticks) % 32);
+            if quiet_ticks == 63 {
+                assert!(frame.closure > 0.0);
+            }
+        }
+        let silent = LipSyncFrame {
+            level: 0.02,
+            ..LipSyncFrame::default()
+        };
+        for _ in 0..12 {
+            assert_eq!(micro.infer(&row), silent);
+            assert_eq!(micro.hist_pos, [0; TCN_BLOCKS]);
+        }
+        row[SCALAR_START] = 0.8;
+        micro.infer(&row);
+        assert_eq!(micro.hist_pos, [1; TCN_BLOCKS]);
+        for _ in 0..micro.lookahead() - 1 {
+            assert_eq!(micro.infer(&row).level, silent.level);
+        }
+        assert_eq!(micro.infer(&row).level, 0.8);
     }
 }

@@ -43,8 +43,8 @@ class RustFrontend:
         self.lib = ctypes.CDLL(str(resolved))
         self.lib.pyoko_abi_version.argtypes = []
         self.lib.pyoko_abi_version.restype = ctypes.c_uint32
-        if self.lib.pyoko_abi_version() != 2:
-            raise RuntimeError(f"{resolved} must use Pyoko C ABI 2")
+        if self.lib.pyoko_abi_version() != 4:
+            raise RuntimeError(f"{resolved} must use Pyoko C ABI 4")
         self.lib.pyoko_extract_features.argtypes = [
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_float),
@@ -59,16 +59,15 @@ class RustFrontend:
             ctypes.POINTER(ctypes.c_uint8),
         ]
         self.lib.pyoko_dsp_vowels.restype = ctypes.c_uint32
-        self.lib.pyoko_create_with_weights.argtypes = [
+        self.lib.pyoko_lip_sync_create_with_weights.argtypes = [
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.c_size_t,
-            ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        self.lib.pyoko_create_with_weights.restype = ctypes.c_void_p
-        self.lib.pyoko_destroy.argtypes = [ctypes.c_void_p]
-        self.lib.pyoko_destroy.restype = None
+        self.lib.pyoko_lip_sync_create_with_weights.restype = ctypes.c_void_p
+        self.lib.pyoko_lip_sync_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.pyoko_lip_sync_destroy.restype = None
 
     def extract_features(self, audio: np.ndarray, sample_rate: int = RATE) -> np.ndarray:
         pcm = np.ascontiguousarray(audio, dtype=np.float32)
@@ -104,14 +103,14 @@ class RustFrontend:
     def verify_weights(self, payload: bytes) -> None:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
         status = ctypes.c_uint32()
-        handle = self.lib.pyoko_create_with_weights(
-            RATE, buf, len(payload), 0, ctypes.byref(status)
+        handle = self.lib.pyoko_lip_sync_create_with_weights(
+            RATE, buf, len(payload), ctypes.byref(status)
         )
         if not handle:
             raise RuntimeError(
-                f"pyoko_create_with_weights rejected trained PYKO payload ({status.value})"
+                f"pyoko_lip_sync_create_with_weights rejected trained PYKO payload ({status.value})"
             )
-        self.lib.pyoko_destroy(handle)
+        self.lib.pyoko_lip_sync_destroy(handle)
 
 
 def read_audio(raw: dict | str | Path) -> np.ndarray:
