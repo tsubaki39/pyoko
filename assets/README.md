@@ -34,11 +34,16 @@ tags: [rust, viseme, audio, vrm, live2d]
 Bundled automatically in default Rust and WASM builds, or loaded from bytes at runtime:
 
 ```rust
-let micro = pyoko::Micro::from_bytes(include_bytes!("acoustic.pyk"))?;
-let engine = pyoko::Engine::with_frontend(48_000, micro, pyoko::Persona::Balanced)?;
+let lip_sync = pyoko::LipSync::with_weights(48_000, include_bytes!("acoustic.pyk"))?;
+// Or with animation and persona controls:
+let character = pyoko::Character::with_weights(
+    48_000,
+    include_bytes!("acoustic.pyk"),
+    pyoko::Persona::Balanced,
+)?;
 ```
 
-Also supported via the offline CLI (`--weights`), C ABI (`pyoko_create_with_weights`), and Web SDK (`{ weights }`).
+Also supported via the offline CLI (`--weights`), C ABI (`pyoko_lip_sync_create_with_weights` / `pyoko_character_create_with_weights`), and Web SDK (`{ weights }`).
 
 ## Evaluation
 

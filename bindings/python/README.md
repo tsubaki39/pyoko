@@ -16,14 +16,14 @@ pip install pyoko-py
 ```python
 import pyoko
 
-engine = pyoko.Engine(48_000)
+lip_sync = pyoko.LipSync(48_000)
 profile = pyoko.Profile.live2d()
-for frame in engine.push(pcm) + engine.finish():
+for frame in lip_sync.push(pcm) + lip_sync.flush(partial_tick="pad"):
     values = profile.map(frame)
     # Apply the values to your rig.
 ```
 
-Pass a list of samples, an `array('f')`, or a one-dimensional NumPy `float32` array to `push`.
+Pass a list of samples, an `array('f')`, or a 1D NumPy `float32` array to `push`. Use `pyoko.Character` for full facial and head animation, or `pyoko.Animator` to drive expressions from existing lip-sync frames.
 
 See the [pyoko repository](https://github.com/tsubaki39/pyoko#readme) for model details and other bindings.
 

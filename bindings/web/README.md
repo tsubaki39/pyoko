@@ -14,13 +14,13 @@ npm install pyoko-web
 ## Quick Start
 
 ```js
-import { createFrame, createLipSync, Profile } from "pyoko-web";
+import { createLipSyncFrame, createLipSyncWorklet, Profile } from "pyoko-web";
 
-const lipSync = await createLipSync(audioCtx);
+const lipSync = await createLipSyncWorklet(audioCtx);
 source.connect(audioCtx.destination);
 lipSync.attach(source);
 const profile = Profile.live2d();
-const frame = createFrame();
+const frame = createLipSyncFrame();
 
 function render() {
   profile.apply(lipSync.read(frame), (id, value) => {
@@ -31,7 +31,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Use `analyzeAudio` for batch analysis.
+Use `createCharacterWorklet` for full facial and head animation, `analyzeLipSync` or `analyzeCharacter` for `AudioBuffer` analysis, or `pyoko-web/core` in custom workers and non-worklet streams.
 
 See the [pyoko repository](https://github.com/tsubaki39/pyoko) for Live2D / VRM profile details, custom weights, and Rust/Bevy/C bindings.
 

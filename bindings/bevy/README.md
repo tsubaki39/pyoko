@@ -15,13 +15,13 @@ cargo add bevy_pyoko
 ```rust
 use bevy_pyoko::prelude::*;
 
-let (mut audio, frames) = connect(Engine::new(48_000)?);
+let (mut audio, frames) = connect_lip_sync(LipSync::new(48_000)?);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Feed PCM with `audio.push(&pcm)?` and read `Res<PerformanceFrames>` in `Update`. Call `audio.finish(PartialTick::Pad)` at the end of the stream.
+Feed PCM via `audio.push` / `audio.flush` and read `Res<LipSyncFrames>` in `Update`, or use `connect_character` with `Res<CharacterFrames>` for full facial and head animation.
 
-The full engine API is available through `bevy_pyoko::pyoko`. See the [pyoko repository](https://github.com/tsubaki39/pyoko) for engine configuration, retargeting profiles (`Live2D` / `VRM`), and custom weights.
+The full engine API is available through `bevy_pyoko::pyoko`. See the [pyoko repository](https://github.com/tsubaki39/pyoko) for configuration, retargeting profiles (`Live2D` / `VRM`), and custom weights.
 
 ## License
 
