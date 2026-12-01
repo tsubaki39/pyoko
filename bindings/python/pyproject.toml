@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "pyoko-py"
 dynamic = ["version"]
-description = "Python bindings for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
+description = "Python bindings for pyoko — CPU-only real-time lip-sync for Mandarin, Japanese, and English"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"

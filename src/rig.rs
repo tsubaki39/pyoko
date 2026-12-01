@@ -107,7 +107,7 @@ pub struct Sprite {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "offline", derive(serde::Serialize, serde::Deserialize))]
-pub struct Frame {
+pub struct AnimatorFrame {
     pub tick: u64,
     pub values: [f32; PARAMETER_COUNT],
     pub sprite: Sprite,
@@ -115,7 +115,7 @@ pub struct Frame {
     pub level: f32,
 }
 
-impl Frame {
+impl AnimatorFrame {
     /// Time of this frame's discrete state, in seconds since analysis started.
     pub fn seconds(self) -> f64 {
         self.tick as f64 * TICK_SECONDS
@@ -127,17 +127,17 @@ impl Frame {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FramePair {
-    pub previous: Frame,
-    pub current: Frame,
+pub struct AnimatorFramePair {
+    pub previous: AnimatorFrame,
+    pub current: AnimatorFrame,
 }
 
-impl FramePair {
+impl AnimatorFramePair {
     /// Samples at an audio-relative render time. Keep this pair bracketing that
     /// time, typically by rendering one tick behind the audio analysis clock.
     /// The returned tick and sprite come from the previous frame until the current
     /// frame's exact time. The continuous values are interpolated between the two.
-    pub fn sample(self, seconds: f64) -> Frame {
+    pub fn sample(self, seconds: f64) -> AnimatorFrame {
         let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
         if fraction == 1.0 {
             return self.current;

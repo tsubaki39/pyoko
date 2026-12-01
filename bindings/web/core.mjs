@@ -1,30 +1,31 @@
 // @ts-self-types="./core.d.mts"
 import {
   controlError,
+  createAnimatorFrame,
   createFrame,
-  createLipSyncFrame,
   DialogueEvent,
   encodeEmotion,
   Frontend,
   Persona,
   PROTOCOL_VERSION,
   resolveEnum,
+  resolveInputGain,
+  resolveMouthSmoothing,
   resolvePartialTick,
-  resolveSettings,
   resolveTick,
   validateSampleRate,
   WORKLET_LAYOUT,
+  writeAnimatorPair,
+  writeAnimatorWordSlice,
+  writeFramePair,
   writeFrameWordSlice,
-  writeLipSyncPair,
-  writeLipSyncWordSlice,
-  writePairToFrame,
 } from "./protocol.mjs";
 
-export { createFrame, createLipSyncFrame, Parameters } from "./protocol.mjs";
+export { createAnimatorFrame, createFrame, Parameters } from "./protocol.mjs";
 export { LIVE2D_PROFILE, Profile, VRM0_PROFILE, VRM1_PROFILE } from "./retargeter.mjs";
 
-const { LIP_SYNC_WORDS, BATCH_CAPACITY, CAPACITY, FRAME_WORDS, PAIR_WORDS } = WORKLET_LAYOUT;
-const call = Symbol();
+const { FRAME_WORDS, BATCH_CAPACITY, CAPACITY, ANIMATOR_FRAME_WORDS, ANIMATOR_PAIR_WORDS } =
+  WORKLET_LAYOUT;
 
 function apiFor(wasm) {
   const instance = wasm instanceof WebAssembly.Module ? new WebAssembly.Instance(wasm) : wasm;
@@ -35,13 +36,11 @@ function apiFor(wasm) {
   return api;
 }
 
-function createHandle(api, { sampleRate, frontend = "micro", weights }, persona) {
+function createHandle(api, { sampleRate, frontend = "micro", weights }) {
   validateSampleRate(sampleRate);
   const estimator = resolveEnum(frontend, Frontend, "frontend");
   if (weights === undefined) {
-    const handle = persona === undefined
-      ? api.lip_sync_create(sampleRate, estimator)
-      : api.character_create(sampleRate, estimator, persona);
+    const handle = api.lip_sync_create(sampleRate, estimator);
     if (!handle) throw new Error("Pyoko stream creation failed (or weights not bundled in WASM)");
     return handle;
   }
@@ -59,9 +58,7 @@ function createHandle(api, { sampleRate, frontend = "micro", weights }, persona)
   if (!ptr) throw new Error("Failed to allocate Pyoko weights staging buffer");
   try {
     new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
-    const handle = persona === undefined
-      ? api.lip_sync_create_with_weights(sampleRate, ptr, bytes.length)
-      : api.character_create_with_weights(sampleRate, ptr, bytes.length, persona);
+    const handle = api.lip_sync_create_with_weights(sampleRate, ptr, bytes.length);
     if (!handle) throw new Error("Invalid PYKO weights payload");
     return handle;
   } finally {
@@ -69,15 +66,11 @@ function createHandle(api, { sampleRate, frontend = "micro", weights }, persona)
   }
 }
 
-class Stream {
+class LipSync {
   #api;
   #handle;
   #sampleRate;
   #lookahead;
-  #stride;
-  #create;
-  #decode;
-  #samplePair;
   #buffer;
   #pcm;
   #pairWords;
@@ -86,15 +79,12 @@ class Stream {
   #batchFloats;
   #count = 0;
 
-  constructor(api, handle, sampleRate, lipSync) {
+  constructor(api, handle, sampleRate, inputGain) {
     this.#api = api;
     this.#handle = handle;
     this.#sampleRate = sampleRate;
     this.#lookahead = api.stream_lookahead_ticks(handle);
-    this.#stride = lipSync ? LIP_SYNC_WORDS : FRAME_WORDS;
-    this.#create = lipSync ? createLipSyncFrame : createFrame;
-    this.#decode = lipSync ? writeLipSyncWordSlice : writeFrameWordSlice;
-    this.#samplePair = lipSync ? writeLipSyncPair : writePairToFrame;
+    this.#call("stream_set_input_gain", inputGain);
   }
 
   get sampleRate() {
@@ -106,7 +96,7 @@ class Stream {
   }
 
   get frameWords() {
-    return this.#stride;
+    return FRAME_WORDS;
   }
 
   get disposed() {
@@ -121,10 +111,10 @@ class Stream {
     const pair = api.stream_pair_ptr(this.#handle);
     const batch = api.stream_batch_ptr(this.#handle);
     this.#pcm = new Float32Array(buffer, api.stream_pcm_ptr(this.#handle), CAPACITY);
-    this.#pairWords = new Int32Array(buffer, pair, 2 * this.#stride);
-    this.#pairFloats = new Float32Array(buffer, pair, 2 * this.#stride);
-    this.#batchWords = new Int32Array(buffer, batch, BATCH_CAPACITY * this.#stride);
-    this.#batchFloats = new Float32Array(buffer, batch, BATCH_CAPACITY * this.#stride);
+    this.#pairWords = new Int32Array(buffer, pair, 2 * FRAME_WORDS);
+    this.#pairFloats = new Float32Array(buffer, pair, 2 * FRAME_WORDS);
+    this.#batchWords = new Int32Array(buffer, batch, BATCH_CAPACITY * FRAME_WORDS);
+    this.#batchFloats = new Float32Array(buffer, batch, BATCH_CAPACITY * FRAME_WORDS);
     this.#buffer = buffer;
   }
 
@@ -147,24 +137,24 @@ class Stream {
     if (!Number.isInteger(count) || count < 0 || count > CAPACITY) {
       throw new RangeError("Pyoko PCM sample count exceeds stream capacity");
     }
-    return this.#count = this[call]("stream_push", count);
+    return this.#count = this.#call("stream_push", count);
   }
 
   flushPcm(partialTick = "keep") {
-    return this.#count = this[call]("stream_flush", resolvePartialTick(partialTick));
+    return this.#count = this.#call("stream_flush", resolvePartialTick(partialTick));
   }
 
-  readFrame(index, frame = this.#create()) {
+  readFrame(index, frame = createFrame()) {
     this.#syncViews();
     if (!Number.isInteger(index) || index < 0 || index >= this.#count) {
       throw new RangeError("Pyoko frame index outside the current batch");
     }
-    return this.#decode(this.#batchWords, this.#batchFloats, index * this.#stride, frame);
+    return writeFrameWordSlice(this.#batchWords, this.#batchFloats, index * FRAME_WORDS, frame);
   }
 
-  read(frame = this.#create()) {
+  read(frame = createFrame()) {
     this.#syncViews();
-    return this.#decode(this.#pairWords, this.#pairFloats, this.#stride, frame);
+    return writeFrameWordSlice(this.#pairWords, this.#pairFloats, FRAME_WORDS, frame);
   }
 
   push(pcm) {
@@ -186,7 +176,7 @@ class Stream {
   }
 
   reset({ preserveCmvn = false } = {}) {
-    this[call]("stream_reset", preserveCmvn);
+    this.#call("stream_reset", preserveCmvn);
     this.#count = 0;
   }
 
@@ -200,49 +190,21 @@ class Stream {
     this.dispose();
   }
 
-  [call](operation, a, b, c, d) {
+  #call(operation, value) {
     if (this.disposed) throw new Error("Pyoko stream has been disposed");
-    const status = this.#api[operation](this.#handle, a, b, c, d);
-    if (status < 0) throw controlError(status);
+    const status = this.#api[operation](this.#handle, value);
+    if (status < 0) throw new Error("Invalid Pyoko stream operation");
     return status;
   }
 
-  sample(seconds, frame = this.#create()) {
+  configure({ inputGain } = {}) {
+    this.#call("stream_set_input_gain", resolveInputGain(inputGain));
+  }
+
+  sample(seconds, frame = createFrame()) {
     this.#syncViews();
     if (!Number.isFinite(seconds)) throw new RangeError("Pyoko frame time must be finite");
-    return this.#samplePair(this.#pairWords, this.#pairFloats, seconds, frame);
-  }
-}
-
-class Character extends Stream {
-  #tuning;
-
-  constructor(api, handle, sampleRate, tuning) {
-    super(api, handle, sampleRate, false);
-    this.configure(tuning);
-  }
-
-  setDialogue(mode, tick) {
-    this[call]("character_event", resolveEnum(mode, DialogueEvent, "dialogue"), resolveTick(tick));
-  }
-
-  setPartnerSpeaking(speaking, tick) {
-    this[call](
-      "character_event",
-      speaking ? DialogueEvent.partnerStarted : DialogueEvent.partnerStopped,
-      resolveTick(tick),
-    );
-  }
-
-  setEmotion(emotion, tick) {
-    const { warmth, tension, surprise } = encodeEmotion(emotion);
-    this[call]("character_emotion", warmth, tension, surprise, resolveTick(tick));
-  }
-
-  configure(options) {
-    const settings = resolveSettings({ ...this.#tuning, ...options });
-    this[call]("character_configure", settings.inputGain, settings.mouthSmoothing);
-    this.#tuning = settings;
+    return writeFramePair(this.#pairWords, this.#pairFloats, seconds, frame);
   }
 }
 
@@ -254,9 +216,10 @@ class Animator {
   #words;
   #floats;
 
-  constructor(api, handle) {
+  constructor(api, handle, mouthSmoothing) {
     this.#api = api;
     this.#handle = handle;
+    this.#call("animator_set_mouth_smoothing", mouthSmoothing);
   }
 
   #check() {
@@ -271,10 +234,10 @@ class Animator {
     this.#input = new Float32Array(
       buffer,
       this.#api.animator_input_ptr(this.#handle),
-      LIP_SYNC_WORDS - 2,
+      FRAME_WORDS - 2,
     );
-    this.#words = new Int32Array(buffer, pointer, PAIR_WORDS);
-    this.#floats = new Float32Array(buffer, pointer, PAIR_WORDS);
+    this.#words = new Int32Array(buffer, pointer, ANIMATOR_PAIR_WORDS);
+    this.#floats = new Float32Array(buffer, pointer, ANIMATOR_PAIR_WORDS);
     this.#buffer = buffer;
   }
 
@@ -282,46 +245,57 @@ class Animator {
     return this.#handle === 0;
   }
 
-  step(lipSync, frame = createFrame()) {
+  step(lipSync, frame = createAnimatorFrame()) {
     this.#syncViews();
     if (lipSync.vowels?.length !== 5) throw new TypeError("Pyoko expects five vowel activations");
     const tick = lipSync.tick ?? 0;
     if (!Number.isSafeInteger(tick) || tick < 0) {
       throw new RangeError("Pyoko lip sync tick must be a nonnegative safe integer");
     }
-    this.#input.set(lipSync.vowels, 0);
-    this.#input[5] = lipSync.voice;
-    this.#input[6] = lipSync.closure;
-    this.#input[7] = lipSync.accent;
-    this.#input[8] = lipSync.breath;
-    this.#input[9] = lipSync.level;
-    this.#api.animator_step(this.#handle, tick >>> 0, Math.floor(tick / 0x100000000));
-    return writeFrameWordSlice(this.#words, this.#floats, FRAME_WORDS, frame);
+    // A stamped tick of zero is the worklet snapshot before its first frame.
+    if (lipSync.tick !== 0) {
+      this.#input.set(lipSync.vowels, 0);
+      this.#input[5] = lipSync.voice;
+      this.#input[6] = lipSync.closure;
+      this.#input[7] = lipSync.accent;
+      this.#input[8] = lipSync.breath;
+      this.#input[9] = lipSync.level;
+      this.#api.animator_step(this.#handle, tick >>> 0, Math.floor(tick / 0x100000000));
+    }
+    return writeAnimatorWordSlice(this.#words, this.#floats, ANIMATOR_FRAME_WORDS, frame);
   }
 
-  sample(seconds, frame = createFrame()) {
+  sample(seconds, frame = createAnimatorFrame()) {
     this.#syncViews();
     if (!Number.isFinite(seconds)) throw new RangeError("Pyoko frame time must be finite");
-    return writePairToFrame(this.#words, this.#floats, seconds, frame);
+    return writeAnimatorPair(this.#words, this.#floats, seconds, frame);
   }
 
-  setDialogue(mode) {
+  #call(operation, ...args) {
     this.#check();
-    this.#api.animator_event(this.#handle, resolveEnum(mode, DialogueEvent, "dialogue"));
+    const status = this.#api[operation](this.#handle, ...args);
+    if (status < 0) throw controlError(status);
   }
 
-  setPartnerSpeaking(speaking) {
-    this.#check();
-    this.#api.animator_event(
-      this.#handle,
+  setDialogue(mode, tick) {
+    this.#call("animator_event", resolveEnum(mode, DialogueEvent, "dialogue"), resolveTick(tick));
+  }
+
+  setPartnerSpeaking(speaking, tick) {
+    this.#call(
+      "animator_event",
       speaking ? DialogueEvent.partnerStarted : DialogueEvent.partnerStopped,
+      resolveTick(tick),
     );
   }
 
-  setEmotion(emotion) {
-    this.#check();
+  setEmotion(emotion, tick) {
     const { warmth, tension, surprise } = encodeEmotion(emotion);
-    this.#api.animator_emotion(this.#handle, warmth, tension, surprise);
+    this.#call("animator_emotion", warmth, tension, surprise, resolveTick(tick));
+  }
+
+  configure({ mouthSmoothing } = {}) {
+    this.#call("animator_set_mouth_smoothing", resolveMouthSmoothing(mouthSmoothing));
   }
 
   reset() {
@@ -341,25 +315,20 @@ class Animator {
 }
 
 export function createLipSync(wasm, options) {
+  const gain = resolveInputGain(options.inputGain);
   const api = apiFor(wasm);
-  return new Stream(api, createHandle(api, options), options.sampleRate, true);
+  return new LipSync(api, createHandle(api, options), options.sampleRate, gain);
 }
 
-export function createCharacter(wasm, options) {
-  const { persona = "balanced", tuning } = options;
-  const settings = resolveSettings(tuning);
+export function createAnimator(wasm, { persona = "balanced", mouthSmoothing } = {}) {
+  const smoothing = resolveMouthSmoothing(mouthSmoothing);
   const api = apiFor(wasm);
-  const handle = createHandle(api, options, resolveEnum(persona, Persona, "persona"));
-  return new Character(api, handle, options.sampleRate, settings);
+  const handle = api.animator_create(resolveEnum(persona, Persona, "persona"));
+  return new Animator(api, handle, smoothing);
 }
 
-export function createAnimator(wasm, { persona = "balanced" } = {}) {
-  const api = apiFor(wasm);
-  return new Animator(api, api.animator_create(resolveEnum(persona, Persona, "persona")));
-}
-
-function analyze(wasm, pcm, options, create) {
-  const stream = create(wasm, options);
+export function analyzeAudio(wasm, pcm, options) {
+  const stream = createLipSync(wasm, options);
   try {
     const frames = stream.push(pcm);
     frames.push(...stream.flush({ partialTick: options.partialTick ?? "pad" }));
@@ -367,12 +336,4 @@ function analyze(wasm, pcm, options, create) {
   } finally {
     stream.dispose();
   }
-}
-
-export function analyzeLipSync(wasm, pcm, options) {
-  return analyze(wasm, pcm, options, createLipSync);
-}
-
-export function analyzeCharacter(wasm, pcm, options) {
-  return analyze(wasm, pcm, options, createCharacter);
 }

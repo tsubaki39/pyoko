@@ -1,7 +1,7 @@
 [project]
 name = "pyoko-training"
 version = "0.3.1"
-description = "Training pipeline for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
+description = "Acoustic model training pipeline for pyoko lip-sync"
 license = "MIT OR Apache-2.0"
 requires-python = ">=3.14,<3.15"
 dependencies = [

@@ -6,11 +6,12 @@ license.workspace = true
 publish = false
 repository.workspace = true
 rust-version.workspace = true
-description = "C ABI for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
+description = "C ABI for pyoko — CPU-only real-time lip-sync for Mandarin, Japanese, and English"
 
 [features]
 default = ["bundled-weights"]
 bundled-weights = ["pyoko/bundled-weights"]
+training = []
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

@@ -1,7 +1,7 @@
 use pyoko::{
-    Animator, Character, Cmvn, ControlError, Dialogue, DialogueEvent, Frame, LipSync, LipSyncFrame,
-    LipSyncPair, Mouth, Parameter, PartialTick, Persona,
-    frontend::{Dsp, Frontend, Micro, PcmAnalyzer},
+    Animator, AnimatorFrame, Cmvn, ControlError, Dialogue, DialogueEvent, Frame, FramePair,
+    LipSync, Mouth, Parameter, PartialTick, Persona,
+    frontend::{Frontend, Micro, PcmAnalyzer},
     profile::{Profile, Track, TrackMask},
 };
 use std::{
@@ -56,24 +56,30 @@ fn signal(rate: u32) -> Vec<f32> {
 fn streams_at_audio_clock_without_allocating() {
     for rate in [8_000, 16_000, 22_050, 44_100, 48_000, 192_000] {
         let pcm = signal(rate);
-        let mut whole = Character::new(rate).unwrap();
+        let mut whole = LipSync::new(rate).unwrap();
         let mut expected = Vec::with_capacity(100);
-        whole.push(&pcm, |frame| expected.push(frame));
-        whole.flush(PartialTick::Keep, |frame| expected.push(frame));
+        let mut animator = Animator::default();
+        whole.push(&pcm, |frame| expected.push(animator.step(frame)));
+        whole.flush(PartialTick::Keep, |frame| {
+            expected.push(animator.step(frame))
+        });
         assert_eq!(expected.len(), 100);
-        let mut chunked = Character::new(rate).unwrap();
+        let mut chunked = LipSync::new(rate).unwrap();
         let profile = Profile::vrm1();
         let mut output = vec![0.0; profile.mappings().len()];
         let mut actual = Vec::with_capacity(100);
+        let mut animator = Animator::default();
         ALLOCATIONS.set(Some(0));
         for batch in pcm.chunks(137) {
             chunked.push(batch, |frame| {
-                profile.apply(frame, TrackMask::ALL, &mut output);
+                let frame = animator.step(frame);
+                profile.apply_animator(frame, TrackMask::ALL, &mut output);
                 actual.push(frame);
             });
         }
         chunked.flush(PartialTick::Keep, |frame| {
-            profile.apply(frame, TrackMask::ALL, &mut output);
+            let frame = animator.step(frame);
+            profile.apply_animator(frame, TrackMask::ALL, &mut output);
             actual.push(frame);
         });
         let allocations = ALLOCATIONS.replace(None);
@@ -82,28 +88,32 @@ fn streams_at_audio_clock_without_allocating() {
         assert_eq!(chunked.frames().current.tick, 100);
         assert!(actual.iter().any(|f| f.get(Parameter::JawOpen) > 0.15));
     }
-    let mut dsp = Character::with_frontend(48_000, Dsp, Persona::Lively).unwrap();
+    let mut dsp = LipSync::dsp(48_000).unwrap();
+    let mut animator = Animator::new(Persona::Lively);
     let pcm = signal(48_000);
     let mut dsp_open = false;
     ALLOCATIONS.set(Some(0));
     dsp.push(&pcm, |frame| {
-        dsp_open |= frame.get(Parameter::JawOpen) > 0.15
+        dsp_open |= animator.step(frame).get(Parameter::JawOpen) > 0.15
     });
     let allocations = ALLOCATIONS.replace(None);
     assert_eq!(allocations, Some(0));
     assert!(dsp_open);
-    assert!(Character::new(7_999).is_err());
+    assert!(LipSync::new(7_999).is_err());
 }
 
 #[test]
-fn controls_follow_input_ticks_and_flush_leaves_the_stream_open() {
-    fn check(mut engine: Character<impl Frontend>) {
+fn controls_follow_audio_ticks_and_flush_leaves_the_stream_open() {
+    fn check(mut stream: LipSync<impl Frontend>) {
+        let mut animator = Animator::default();
         let mut frames = Vec::new();
-        engine.push(&[0.0; 1_600], |f| frames.push(f));
-        engine.event_at(12, DialogueEvent::Listen).unwrap();
-        engine.event(DialogueEvent::Think).unwrap();
-        engine.push(&[0.0; 80], |f| frames.push(f));
-        engine.flush(PartialTick::Pad, |f| frames.push(f));
+        stream.push(&[0.0; 1_600], |f| frames.push(animator.step(f)));
+        animator.event_at(12, DialogueEvent::Listen).unwrap();
+        animator
+            .event_at(stream.input_ticks() + 1, DialogueEvent::Think)
+            .unwrap();
+        stream.push(&[0.0; 80], |f| frames.push(animator.step(f)));
+        stream.flush(PartialTick::Pad, |f| frames.push(animator.step(f)));
         assert_eq!(frames.len(), 11);
         assert!(
             frames[..10]
@@ -111,37 +121,49 @@ fn controls_follow_input_ticks_and_flush_leaves_the_stream_open() {
                 .all(|f| f.sprite.dialogue == Dialogue::Listening)
         );
         assert_eq!(frames[10].sprite.dialogue, Dialogue::Thinking);
-        engine.flush(PartialTick::Pad, |_| unreachable!());
-        engine.push(&[0.0; 160], |f| frames.push(f));
-        engine.flush(PartialTick::Keep, |f| frames.push(f));
+        assert_eq!(
+            animator.event_at(11, DialogueEvent::Think),
+            Err(ControlError::Late)
+        );
+        stream.flush(PartialTick::Pad, |_| unreachable!());
+        stream.push(&[0.0; 160], |f| frames.push(animator.step(f)));
+        stream.flush(PartialTick::Keep, |f| frames.push(animator.step(f)));
         assert_eq!(frames[11].tick, 12);
         assert_eq!(frames[11].sprite.dialogue, Dialogue::Listening);
-        engine.event(DialogueEvent::Speak).unwrap();
-        engine.reset(Cmvn::Preserve);
-        assert_eq!(engine.frames().current, Frame::default());
-        engine.push(&[0.0; 160], |f| frames.push(f));
-        engine.flush(PartialTick::Keep, |f| frames.push(f));
+        animator.event_at(13, DialogueEvent::Speak).unwrap();
+        stream.reset(Cmvn::Preserve);
+        animator.reset();
+        assert_eq!(animator.frames().current, AnimatorFrame::default());
+        stream.push(&[0.0; 160], |f| frames.push(animator.step(f)));
+        stream.flush(PartialTick::Keep, |f| frames.push(animator.step(f)));
         assert_eq!(frames[12].tick, 1);
         assert_eq!(frames[12].sprite.dialogue, Dialogue::Listening);
+        assert_eq!(
+            animator
+                .step(Frame {
+                    tick: 13,
+                    ..Frame::default()
+                })
+                .sprite
+                .dialogue,
+            Dialogue::Listening
+        );
     }
-    check(Character::with_frontend(16_000, Dsp, Persona::Balanced).unwrap());
-    check(Character::new(16_000).unwrap());
+    check(LipSync::dsp(16_000).unwrap());
+    check(LipSync::new(16_000).unwrap());
 
-    let mut engine = Character::with_frontend(22_050, Dsp, Persona::Balanced).unwrap();
-    engine.push(&[0.0; 221], |_| {});
-    assert_eq!(
-        engine.event_at(1, DialogueEvent::Think),
-        Err(ControlError::Late)
-    );
-    engine.flush(PartialTick::Pad, |_| {
+    let mut stream = LipSync::dsp(22_050).unwrap();
+    assert_eq!(stream.sample_rate(), 22_050);
+    stream.push(&[0.0; 221], |_| {});
+    stream.flush(PartialTick::Pad, |_| {
         panic!("sample 221 already ends tick 1")
     });
-    assert_eq!(engine.frames().current.tick, 1);
+    assert_eq!(stream.frames().current.tick, 1);
 
-    let mut engine = Character::new(16_000).unwrap();
-    engine.push(&[0.0; 240], |_| unreachable!());
-    engine.flush(PartialTick::Discard, |_| {});
-    assert_eq!(engine.frames().current.tick, 1);
+    let mut stream = LipSync::new(16_000).unwrap();
+    stream.push(&[0.0; 240], |_| unreachable!());
+    stream.flush(PartialTick::Discard, |_| {});
+    assert_eq!(stream.frames().current.tick, 1);
 }
 
 #[test]
@@ -149,22 +171,21 @@ fn lip_sync_frames_compose_with_animator_and_keep_contiguous_ticks() {
     let weights = include_bytes!("../assets/acoustic.pyk");
     let mut acoustic = LipSync::with_weights(22_050, weights).unwrap();
     let mut bundled = LipSync::new(22_050).unwrap();
-    let mut engine = Character::with_persona(22_050, Persona::Lively).unwrap();
     let mut performance = Animator::new(Persona::Lively);
     let pcm = signal(22_050);
     let mut raw = Vec::new();
     let mut expected_raw = Vec::new();
-    let mut composed = Vec::new();
-    let mut embedded = Vec::new();
+
+    let mut bundled_animator = Animator::new(Persona::Lively);
     for stream in [&mut acoustic, &mut bundled] {
         assert_eq!(stream.lookahead_ticks(), 3);
     }
     acoustic.push(&pcm, |frame| raw.push(frame));
     bundled.push(&pcm, |frame| expected_raw.push(frame));
-    engine.push(&pcm, |frame| embedded.push(frame));
+
     acoustic.flush(PartialTick::Discard, |frame| raw.push(frame));
     bundled.flush(PartialTick::Discard, |frame| expected_raw.push(frame));
-    engine.flush(PartialTick::Discard, |frame| embedded.push(frame));
+
     assert_eq!(raw, expected_raw);
     assert_eq!(
         raw.iter().map(|frame| frame.tick).collect::<Vec<_>>(),
@@ -174,8 +195,9 @@ fn lip_sync_frames_compose_with_animator_and_keep_contiguous_ticks() {
         raw.iter()
             .any(|frame| frame.level > 0.5 && frame.vowels.iter().any(|&v| v > 0.1))
     );
-    composed.extend(raw.iter().map(|frame| performance.step(*frame)));
-    assert_eq!(composed, embedded);
+    for (raw, bundled) in raw.into_iter().zip(expected_raw) {
+        assert_eq!(performance.step(raw), bundled_animator.step(bundled));
+    }
 
     acoustic.push(&[0.0; 220], |_| unreachable!());
     acoustic.flush(PartialTick::Keep, |_| unreachable!());
@@ -213,7 +235,7 @@ fn reset_can_keep_only_the_cmvn_statistics() {
 
 #[test]
 fn lip_sync_pair_interpolates_channels_and_animator_follows_input_time() {
-    let a = LipSyncFrame {
+    let a = Frame {
         tick: 10,
         vowels: [0.0, 0.25, 0.5, 0.75, 1.0],
         voice: 0.0,
@@ -222,7 +244,7 @@ fn lip_sync_pair_interpolates_channels_and_animator_follows_input_time() {
         breath: 0.75,
         level: 1.0,
     };
-    let b = LipSyncFrame {
+    let b = Frame {
         tick: 12,
         vowels: [1.0, 0.75, 0.5, 0.25, 0.0],
         voice: 1.0,
@@ -231,7 +253,7 @@ fn lip_sync_pair_interpolates_channels_and_animator_follows_input_time() {
         breath: 0.25,
         level: 0.0,
     };
-    let pair = LipSyncPair {
+    let pair = FramePair {
         previous: a,
         current: b,
     };
@@ -249,30 +271,30 @@ fn lip_sync_pair_interpolates_channels_and_animator_follows_input_time() {
     assert_eq!(animator.step(a).tick, 10);
     assert_eq!(animator.step(b).tick, 12);
     assert_eq!(animator.frames().sample(0.11).tick, 10);
-    assert_eq!(animator.step(LipSyncFrame::default()).tick, 13);
+    assert_eq!(animator.step(Frame::default()).tick, 13);
     assert_eq!(animator.step(a).tick, 10);
     assert_eq!(animator.frames().sample(1.0).tick, 10);
 }
 
 #[test]
 fn profiles_retarget_lip_sync_only_to_mouth_slots() {
-    let voice = LipSyncFrame {
+    let voice = Frame {
         vowels: [0.5, 0.4, 0.2, 0.3, 0.25],
         voice: 0.75,
         closure: 0.25,
         breath: 0.2,
-        ..LipSyncFrame::default()
+        ..Frame::default()
     };
     let live2d = Profile::live2d();
     let mut values = vec![-1.0; live2d.mappings().len()];
-    assert!(live2d.apply_lip_sync(voice, TrackMask::ALL, &mut values));
+    assert!(live2d.apply(voice, &mut values));
     assert!((values[0] - 0.6417).abs() < 1e-6);
     assert!((values[1] - 0.1775).abs() < 1e-6);
     assert!(values[2..].iter().all(|&value| value == -1.0));
     let vrm = Profile::vrm1();
     values.fill(-1.0);
     values.resize(vrm.mappings().len(), -1.0);
-    assert!(vrm.apply_lip_sync(voice, TrackMask::ALL, &mut values));
+    assert!(vrm.apply(voice, &mut values));
     assert!((values[..5].iter().sum::<f32>() - 1.0).abs() < 1e-6);
     assert!(values[5..].iter().all(|&value| value == -1.0));
 }
@@ -289,11 +311,11 @@ fn profile_json_uses_the_shared_validation_contract() {
             continue;
         };
         let profile = profile.unwrap();
-        let mut frame = Frame::default();
+        let mut frame = AnimatorFrame::default();
         frame.values[Parameter::A as usize] = 1.0;
         frame.values[Parameter::LipSeal as usize] = 0.5;
         let mut output = vec![0.0; profile.mappings().len()];
-        assert!(profile.apply(frame, TrackMask::ALL, &mut output));
+        assert!(profile.apply_animator(frame, TrackMask::ALL, &mut output));
         assert_eq!(
             output,
             expected
@@ -306,7 +328,7 @@ fn profile_json_uses_the_shared_validation_contract() {
 
 #[test]
 fn interrupt_releases_the_jaw_and_render_preserves_discrete_transition() {
-    let sound = LipSyncFrame {
+    let sound = Frame {
         vowels: [0.8, 0.0, 0.0, 0.0, 0.0],
         voice: 0.9,
         accent: 0.5,
@@ -348,13 +370,13 @@ fn interrupt_releases_the_jaw_and_render_preserves_discrete_transition() {
     assert_eq!(performance.frames().current.sprite.mouth, Mouth::Closed);
     performance.event(DialogueEvent::PartnerStopped);
     performance.event(DialogueEvent::Automatic);
-    let spike = LipSyncFrame {
+    let spike = Frame {
         voice: 0.50,
         ..Default::default()
     };
     assert_eq!(performance.step(spike).sprite.dialogue, Dialogue::Listening);
     assert_eq!(performance.step(spike).sprite.dialogue, Dialogue::Listening);
-    let quiet = LipSyncFrame::default();
+    let quiet = Frame::default();
     assert_eq!(performance.step(quiet).sprite.dialogue, Dialogue::Listening);
     assert_eq!(performance.step(sound).sprite.dialogue, Dialogue::Listening);
     assert_eq!(performance.step(sound).sprite.dialogue, Dialogue::Speaking);
@@ -364,16 +386,16 @@ fn interrupt_releases_the_jaw_and_render_preserves_discrete_transition() {
 fn profiles_mask_and_limit_destinations() {
     let vrm = Profile::vrm1();
     let mut output = vec![-9.0; vrm.mappings().len()];
-    let mut frame = Frame::default();
+    let mut frame = AnimatorFrame::default();
     for vowel in Parameter::VOWELS {
         frame.values[vowel as usize] = 1.0;
     }
-    assert!(!vrm.apply(frame, TrackMask::ALL, &mut output[..1]));
-    assert!(vrm.apply(frame, TrackMask::NONE.with(Track::Mouth), &mut output));
+    assert!(!vrm.apply_animator(frame, TrackMask::ALL, &mut output[..1]));
+    assert!(vrm.apply_animator(frame, TrackMask::NONE.with(Track::Mouth), &mut output));
     assert!((output[..5].iter().sum::<f32>() - 1.0).abs() < 1e-6);
     assert!(output[5..].iter().all(|&x| x == -9.0));
     frame.values[Parameter::LipSeal as usize] = 1.0;
-    vrm.apply(frame, TrackMask::ALL, &mut output);
+    vrm.apply_animator(frame, TrackMask::ALL, &mut output);
     assert_eq!(&output[..5], &[0.0; 5]);
     assert!(Micro::from_bytes(b"PYK1").is_err());
     assert!(Micro::from_bytes(b"PYK2").is_err());
@@ -435,7 +457,7 @@ fn vrm0_retargets_legacy_preset_names() {
         ]
     );
 
-    let mut frame = Frame::default();
+    let mut frame = AnimatorFrame::default();
     for (vowel, value) in Parameter::VOWELS
         .into_iter()
         .zip([0.25, 0.5, 0.75, 1.0, 0.125])
@@ -448,14 +470,14 @@ fn vrm0_retargets_legacy_preset_names() {
     frame.values[Parameter::HeadYaw as usize] = -0.25;
 
     let mut output = [-1.0; 9];
-    assert!(profile.apply(frame, TrackMask::NONE.with(Track::Mouth), &mut output));
+    assert!(profile.apply_animator(frame, TrackMask::NONE.with(Track::Mouth), &mut output));
     for (actual, numerator) in output[..5].iter().zip([10.0, 20.0, 30.0, 32.0, 5.0]) {
         assert!((actual - numerator / 97.0).abs() < 1e-6);
     }
     assert_eq!(output[5..], [-1.0; 4]);
 
     frame.values[Parameter::LipSeal as usize] = 1.0;
-    assert!(profile.apply(frame, TrackMask::ALL, &mut output));
+    assert!(profile.apply_animator(frame, TrackMask::ALL, &mut output));
     assert_eq!(output[..5], [0.0; 5]);
     assert_eq!(output[5..], [0.625, 0.375, 11.25, -5.625]);
 }

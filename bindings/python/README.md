@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pyoko-py.svg)](https://pypi.org/project/pyoko-py/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/tsubaki39/pyoko/blob/main/LICENSE-MIT)
 
-Python bindings for [pyoko](https://github.com/tsubaki39/pyoko) — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English.
+Python bindings for [pyoko](https://github.com/tsubaki39/pyoko) — CPU-only real-time lip-sync for Mandarin, Japanese, and English.
 
 ## Usage
 
@@ -23,7 +23,7 @@ for frame in lip_sync.push(pcm) + lip_sync.flush(partial_tick="pad"):
     # Apply the values to your rig.
 ```
 
-Pass a list of samples, an `array('f')`, or a 1D NumPy `float32` array to `push`. Use `pyoko.Character` for full facial and head animation, or `pyoko.Animator` to drive expressions from existing lip-sync frames.
+Pass a list of samples, an `array('f')`, or a 1D NumPy `float32` array to `push`. Pair with `pyoko.Animator` for facial and head animation.
 
 See the [pyoko repository](https://github.com/tsubaki39/pyoko#readme) for model details and other bindings.
 

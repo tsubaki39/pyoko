@@ -89,10 +89,17 @@ fn partner_event(speaking: bool) -> DialogueEvent {
 }
 
 #[pyclass(frozen, module = "pyoko")]
-struct LipSyncFrame(pyoko::LipSyncFrame);
+struct Frame(pyoko::Frame);
 
 #[pymethods]
-impl LipSyncFrame {
+impl Frame {
+    fn __repr__(&self) -> String {
+        format!(
+            "Frame(tick={}, vowels={:?}, voice={:.3}, level={:.3})",
+            self.0.tick, self.0.vowels, self.0.voice, self.0.level
+        )
+    }
+
     #[new]
     #[pyo3(signature = (*, tick = 0, vowels = [0.0; 5], voice = 0.0, closure = 0.0, accent = 0.0, breath = 0.0, level = 0.0))]
     fn new(
@@ -104,7 +111,7 @@ impl LipSyncFrame {
         breath: f32,
         level: f32,
     ) -> Self {
-        Self(pyoko::LipSyncFrame {
+        Self(pyoko::Frame {
             tick,
             vowels,
             voice,
@@ -170,31 +177,43 @@ impl LipSync {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
+    fn __repr__(&self) -> String {
+        format!(
+            "LipSync(sample_rate={}, lookahead_ticks={})",
+            self.sample_rate(),
+            self.lookahead_ticks()
+        )
+    }
+
+    #[getter]
+    fn sample_rate(&self) -> u32 {
+        self.0.sample_rate()
+    }
+
     #[getter]
     fn lookahead_ticks(&self) -> usize {
         self.0.lookahead_ticks()
     }
 
-    fn sample(&self, seconds: f64) -> LipSyncFrame {
-        LipSyncFrame(self.0.sample(seconds))
+    fn sample(&self, seconds: f64) -> Frame {
+        Frame(self.0.sample(seconds))
     }
 
-    fn push(&mut self, py: Python<'_>, pcm: &Bound<'_, PyAny>) -> PyResult<Vec<LipSyncFrame>> {
+    fn push(&mut self, py: Python<'_>, pcm: &Bound<'_, PyAny>) -> PyResult<Vec<Frame>> {
         let pcm = pcm_samples(py, pcm)?;
         Ok(py.detach(|| {
             let mut frames = Vec::new();
-            self.0.push(&pcm, |frame| frames.push(LipSyncFrame(frame)));
+            self.0.push(&pcm, |frame| frames.push(Frame(frame)));
             frames
         }))
     }
 
     #[pyo3(signature = (*, partial_tick = "keep"))]
-    fn flush(&mut self, py: Python<'_>, partial_tick: &str) -> PyResult<Vec<LipSyncFrame>> {
+    fn flush(&mut self, py: Python<'_>, partial_tick: &str) -> PyResult<Vec<Frame>> {
         let partial = self::partial_tick(partial_tick)?;
         Ok(py.detach(|| {
             let mut frames = Vec::new();
-            self.0
-                .flush(partial, |frame| frames.push(LipSyncFrame(frame)));
+            self.0.flush(partial, |frame| frames.push(Frame(frame)));
             frames
         }))
     }
@@ -207,10 +226,20 @@ impl LipSync {
 
 /// A snapshot of the canonical weights and sprite state.
 #[pyclass(frozen, module = "pyoko")]
-struct Frame(pyoko::Frame);
+struct AnimatorFrame(pyoko::AnimatorFrame);
 
 #[pymethods]
-impl Frame {
+impl AnimatorFrame {
+    fn __repr__(&self) -> String {
+        format!(
+            "AnimatorFrame(tick={}, mouth={:?}, dialogue={:?}, level={:.3})",
+            self.tick(),
+            self.mouth(),
+            self.dialogue(),
+            self.level()
+        )
+    }
+
     #[getter]
     fn tick(&self) -> u64 {
         self.0.tick
@@ -264,81 +293,58 @@ impl Frame {
     }
 }
 
-/// Streaming analysis of mono PCM with 100 Hz output.
 #[pyclass(module = "pyoko")]
-struct Character(pyoko::Character<Estimator>);
+struct Animator(pyoko::Animator);
 
-impl Character {
-    fn schedule_event(&mut self, event: DialogueEvent, tick: Option<u64>) -> PyResult<()> {
-        match tick {
-            Some(tick) => self.0.event_at(tick, event),
-            None => self.0.event(event),
+impl Animator {
+    fn apply_event(&mut self, event: DialogueEvent, tick: Option<u64>) -> PyResult<()> {
+        if let Some(tick) = tick {
+            self.0
+                .event_at(tick, event)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+        } else {
+            self.0.event(event);
         }
-        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+        Ok(())
     }
 }
 
 #[pymethods]
-impl Character {
+impl Animator {
     #[new]
-    #[pyo3(signature = (sample_rate, *, frontend = "micro", persona = "balanced", weights = None))]
-    fn new(
-        sample_rate: u32,
-        frontend: &str,
-        persona: &str,
-        weights: Option<&[u8]>,
-    ) -> PyResult<Self> {
-        let persona = parse_persona(persona)?;
-        let frontend = load_frontend(frontend, weights)?;
-        pyoko::Character::with_frontend(sample_rate, frontend, persona)
-            .map(Self)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+    #[pyo3(signature = (*, persona = "balanced"))]
+    fn new(persona: &str) -> PyResult<Self> {
+        Ok(Self(pyoko::Animator::new(parse_persona(persona)?)))
     }
 
-    /// Analyze PCM and return newly emitted frames.
-    fn push(&mut self, py: Python<'_>, pcm: &Bound<'_, PyAny>) -> PyResult<Vec<Frame>> {
-        let pcm = pcm_samples(py, pcm)?;
-        Ok(py.detach(|| {
-            let mut frames = Vec::new();
-            self.0.push(&pcm, |frame| frames.push(Frame(frame)));
-            frames
-        }))
+    fn step(&mut self, acoustic: &Frame) -> AnimatorFrame {
+        AnimatorFrame(self.0.step(acoustic.0))
     }
 
-    #[getter]
-    fn lookahead_ticks(&self) -> usize {
-        self.0.lookahead_ticks()
+    fn sample(&self, seconds: f64) -> AnimatorFrame {
+        AnimatorFrame(self.0.frames().sample(seconds))
     }
 
-    /// Drain lookahead while keeping the stream reusable.
-    #[pyo3(signature = (*, partial_tick = "keep"))]
-    fn flush(&mut self, py: Python<'_>, partial_tick: &str) -> PyResult<Vec<Frame>> {
-        let partial = self::partial_tick(partial_tick)?;
-        Ok(py.detach(|| {
-            let mut frames = Vec::new();
-            self.0.flush(partial, |frame| frames.push(Frame(frame)));
-            frames
-        }))
-    }
-
-    #[pyo3(signature = (*, preserve_cmvn = false))]
-    fn reset(&mut self, preserve_cmvn: bool) {
-        self.0.reset(cmvn_mode(preserve_cmvn));
-    }
-
-    /// Interpolate continuous weights between the two latest frames.
-    fn sample(&self, seconds: f64) -> Frame {
-        Frame(self.0.frames().sample(seconds))
+    fn __repr__(&self) -> String {
+        let persona = match self.0.persona() {
+            Persona::Balanced => "balanced",
+            Persona::Lively => "lively",
+            Persona::Reserved => "reserved",
+        };
+        format!(
+            "Animator(persona={persona:?}, tick={})",
+            self.0.frames().current.tick
+        )
     }
 
     #[pyo3(signature = (mode, *, tick = None))]
     fn set_dialogue(&mut self, mode: &str, tick: Option<u64>) -> PyResult<()> {
-        self.schedule_event(dialogue_event(mode)?, tick)
+        self.apply_event(dialogue_event(mode)?, tick)
     }
 
     #[pyo3(signature = (speaking, *, tick = None))]
     fn set_partner_speaking(&mut self, speaking: bool, tick: Option<u64>) -> PyResult<()> {
-        self.schedule_event(partner_event(speaking), tick)
+        self.apply_event(partner_event(speaking), tick)
     }
 
     #[pyo3(signature = (*, warmth = 0.0, tension = 0.0, surprise = 0.0, tick = None))]
@@ -354,49 +360,14 @@ impl Character {
             tension,
             surprise,
         };
-        match tick {
-            Some(tick) => self.0.set_emotion_at(tick, emotion),
-            None => self.0.set_emotion(emotion),
+        if let Some(tick) = tick {
+            self.0
+                .set_emotion_at(tick, emotion)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+        } else {
+            self.0.set_emotion(emotion);
         }
-        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
-    }
-}
-
-#[pyclass(module = "pyoko")]
-struct Animator(pyoko::Animator);
-
-#[pymethods]
-impl Animator {
-    #[new]
-    #[pyo3(signature = (*, persona = "balanced"))]
-    fn new(persona: &str) -> PyResult<Self> {
-        Ok(Self(pyoko::Animator::new(parse_persona(persona)?)))
-    }
-
-    fn step(&mut self, acoustic: &LipSyncFrame) -> Frame {
-        Frame(self.0.step(acoustic.0))
-    }
-
-    fn sample(&self, seconds: f64) -> Frame {
-        Frame(self.0.frames().sample(seconds))
-    }
-
-    fn set_dialogue(&mut self, mode: &str) -> PyResult<()> {
-        self.0.event(dialogue_event(mode)?);
         Ok(())
-    }
-
-    fn set_partner_speaking(&mut self, speaking: bool) {
-        self.0.event(partner_event(speaking));
-    }
-
-    #[pyo3(signature = (*, warmth = 0.0, tension = 0.0, surprise = 0.0))]
-    fn set_emotion(&mut self, warmth: f32, tension: f32, surprise: f32) {
-        self.0.set_emotion(Emotion {
-            warmth,
-            tension,
-            surprise,
-        });
     }
 
     fn reset(&mut self) {
@@ -431,6 +402,16 @@ impl Profile {
 
 #[pymethods]
 impl Profile {
+    fn __repr__(&self) -> String {
+        let destinations = self
+            .profile
+            .mappings()
+            .iter()
+            .filter(|m| self.mask.contains(m.track))
+            .count();
+        format!("Profile(destinations={destinations})")
+    }
+
     #[staticmethod]
     #[pyo3(signature = (*, tracks = None))]
     fn live2d(tracks: Option<Vec<String>>) -> PyResult<Self> {
@@ -461,15 +442,15 @@ impl Profile {
     fn map<'py>(&self, py: Python<'py>, frame: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
         let mappings = self.profile.mappings();
         let mut values = vec![0.0; mappings.len()];
-        let lip_sync = if let Ok(frame) = frame.cast::<LipSyncFrame>() {
-            self.profile
-                .apply_lip_sync(frame.get().0, self.mask, &mut values);
+        let lip_sync = if let Ok(frame) = frame.cast::<Frame>() {
+            self.profile.apply(frame.get().0, &mut values);
             true
-        } else if let Ok(frame) = frame.cast::<Frame>() {
-            self.profile.apply(frame.get().0, self.mask, &mut values);
+        } else if let Ok(frame) = frame.cast::<AnimatorFrame>() {
+            self.profile
+                .apply_animator(frame.get().0, self.mask, &mut values);
             false
         } else {
-            return Err(PyTypeError::new_err("expected a Frame or LipSyncFrame"));
+            return Err(PyTypeError::new_err("expected a Frame or AnimatorFrame"));
         };
 
         let output = PyDict::new(py);
@@ -485,9 +466,8 @@ impl Profile {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<LipSync>()?;
-    module.add_class::<LipSyncFrame>()?;
-    module.add_class::<Character>()?;
     module.add_class::<Frame>()?;
+    module.add_class::<AnimatorFrame>()?;
     module.add_class::<Animator>()?;
     module.add_class::<Profile>()?;
     Ok(())

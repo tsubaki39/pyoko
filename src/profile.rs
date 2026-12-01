@@ -1,8 +1,8 @@
 //! Per-character retargeting. Preparing a profile may allocate; applying one does not.
 
 use crate::{
-    LipSyncFrame,
-    rig::{Frame, Parameter, jaw_open, unit},
+    Frame,
+    rig::{AnimatorFrame, Parameter, jaw_open, unit},
 };
 
 #[repr(u8)]
@@ -167,20 +167,15 @@ impl Profile {
         &self.mappings
     }
 
-    /// Each destination occupies one output slot, in mapping order.
-    /// Masked slots are left untouched. Returns false if the slice is too short.
-    pub fn apply(&self, frame: Frame, mask: TrackMask, output: &mut [f32]) -> bool {
-        self.apply_sources(mask, output, |parameter| frame.get(parameter))
-    }
-
-    /// Retargets lip-sync estimates directly. Only selected mouth slots are written.
-    pub fn apply_lip_sync(&self, frame: LipSyncFrame, mask: TrackMask, output: &mut [f32]) -> bool {
+    /// Retargets lip-sync estimates to mouth slots in mapping order.
+    /// Returns false if the slice has fewer slots than the profile has destinations.
+    pub fn apply(&self, frame: Frame, output: &mut [f32]) -> bool {
         let vowels = frame.vowels.map(unit);
         let seal = unit(frame.closure);
         let breath = unit(frame.breath);
         let jaw = jaw_open(unit(frame.voice), vowels, breath, seal);
         self.apply_sources(
-            TrackMask(mask.0 & Track::Mouth as u8),
+            TrackMask::NONE.with(Track::Mouth),
             output,
             |parameter| match parameter {
                 Parameter::JawOpen => jaw,
@@ -194,6 +189,17 @@ impl Profile {
                 _ => 0.0,
             },
         )
+    }
+
+    /// Each destination occupies one output slot, in mapping order.
+    /// Masked slots are left untouched. Returns false if the slice is too short.
+    pub fn apply_animator(
+        &self,
+        frame: AnimatorFrame,
+        mask: TrackMask,
+        output: &mut [f32],
+    ) -> bool {
+        self.apply_sources(mask, output, |parameter| frame.get(parameter))
     }
 
     fn apply_sources(

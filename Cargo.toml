@@ -36,7 +36,7 @@ license.workspace = true
 readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
-description = "Pure-Rust, CPU-only PCM-driven lip-sync and character performance engine for Mandarin, Japanese, and English"
+description = "Pure-Rust, CPU-only real-time lip-sync engine for Mandarin, Japanese, and English, with optional animation and Live2D/VRM retargeting"
 
 [features]
 default = ["bundled-weights"]

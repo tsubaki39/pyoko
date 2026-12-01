@@ -1,7 +1,9 @@
-use crate::LipSyncFrame;
+use std::collections::VecDeque;
+
+use crate::Frame;
 use crate::rig::{
-    Dialogue, Frame, FramePair, Mouth, PARAMETER_COUNT, Parameter, Sprite, TICK_SECONDS, jaw_open,
-    unit,
+    AnimatorFrame, AnimatorFramePair, Dialogue, Mouth, PARAMETER_COUNT, Parameter, Sprite,
+    TICK_SECONDS, jaw_open, unit,
 };
 
 #[repr(u32)]
@@ -68,6 +70,22 @@ impl TryFrom<u32> for DialogueEvent {
     }
 }
 
+const CONTROL_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ControlError {
+    #[error("the control tick has already been emitted")]
+    Late,
+    #[error("the animation control queue is full")]
+    Full,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Event(DialogueEvent),
+    Emotion(Emotion),
+}
+
 #[derive(Clone, Copy)]
 struct Spring {
     position: f32,
@@ -120,8 +138,9 @@ impl Spring {
 /// Fixed-step animation kernel. Independently useful for precomputed features.
 pub struct Animator {
     persona: Persona,
+    controls: VecDeque<(u64, Control)>,
     springs: [Spring; PARAMETER_COUNT],
-    frames: FramePair,
+    frames: AnimatorFramePair,
     emotion: Emotion,
     dialogue: Dialogue,
     automatic: bool,
@@ -143,6 +162,10 @@ impl Default for Animator {
 
 impl Animator {
     pub fn new(persona: Persona) -> Self {
+        Self::with_controls(persona, VecDeque::with_capacity(CONTROL_CAPACITY))
+    }
+
+    fn with_controls(persona: Persona, controls: VecDeque<(u64, Control)>) -> Self {
         let (speed, damping, expression_gain) = match persona {
             Persona::Balanced => (1.0, 1.0, 1.0),
             Persona::Lively => (1.20, 0.77, 1.18),
@@ -162,8 +185,9 @@ impl Animator {
         });
         Self {
             persona,
+            controls,
             springs,
-            frames: FramePair::default(),
+            frames: AnimatorFramePair::default(),
             emotion: Emotion::default(),
             dialogue: Dialogue::Listening,
             automatic: true,
@@ -178,12 +202,18 @@ impl Animator {
         }
     }
 
-    pub fn frames(&self) -> FramePair {
+    pub fn frames(&self) -> AnimatorFramePair {
         self.frames
     }
 
+    pub fn persona(&self) -> Persona {
+        self.persona
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::new(self.persona);
+        let mut controls = std::mem::take(&mut self.controls);
+        controls.clear();
+        *self = Self::with_controls(self.persona, controls);
     }
 
     pub fn set_emotion(&mut self, emotion: Emotion) {
@@ -214,6 +244,30 @@ impl Animator {
         }
     }
 
+    /// Schedules an event on a future audio tick. Controls on the same tick run in
+    /// submission order. Up to 64 controls can be pending.
+    pub fn event_at(&mut self, tick: u64, event: DialogueEvent) -> Result<(), ControlError> {
+        self.schedule(tick, Control::Event(event))
+    }
+
+    /// Schedules emotion on a future audio tick.
+    pub fn set_emotion_at(&mut self, tick: u64, emotion: Emotion) -> Result<(), ControlError> {
+        self.schedule(tick, Control::Emotion(emotion))
+    }
+
+    fn schedule(&mut self, tick: u64, control: Control) -> Result<(), ControlError> {
+        if tick <= self.frames.current.tick {
+            return Err(ControlError::Late);
+        }
+        if self.controls.len() == CONTROL_CAPACITY {
+            return Err(ControlError::Full);
+        }
+        let index = self.controls.iter().position(|(at, _)| *at > tick);
+        self.controls
+            .insert(index.unwrap_or(self.controls.len()), (tick, control));
+        Ok(())
+    }
+
     fn set_dialogue(&mut self, dialogue: Dialogue) {
         self.automatic = false;
         self.dialogue = dialogue;
@@ -228,7 +282,19 @@ impl Animator {
     }
 
     /// Steps the animation by 10 ms and uses the input tick when it is nonzero.
-    pub fn step(&mut self, acoustic: LipSyncFrame) -> Frame {
+    pub fn step(&mut self, acoustic: Frame) -> AnimatorFrame {
+        let tick = if acoustic.tick == 0 {
+            self.frames.current.tick.saturating_add(1)
+        } else {
+            acoustic.tick
+        };
+        while let Some(&(_, control)) = self.controls.front().filter(|(at, _)| *at <= tick) {
+            self.controls.pop_front();
+            match control {
+                Control::Event(event) => self.event(event),
+                Control::Emotion(emotion) => self.set_emotion(emotion),
+            }
+        }
         let voice = unit(acoustic.voice);
         if self.recovery_ticks != 0 {
             self.recovery_ticks -= 1;
@@ -264,11 +330,6 @@ impl Animator {
                 }
             }
         }
-        let tick = if acoustic.tick == 0 {
-            self.frames.current.tick.saturating_add(1)
-        } else {
-            acoustic.tick
-        };
         let speaking = self.dialogue == Dialogue::Speaking;
         let thinking = self.dialogue == Dialogue::Thinking;
         let recovering = self.dialogue == Dialogue::Recovering;
@@ -414,7 +475,7 @@ impl Animator {
                 shapes[best]
             };
         }
-        let current = Frame {
+        let current = AnimatorFrame {
             level: unit(acoustic.level),
             tick,
             values,
@@ -429,7 +490,7 @@ impl Animator {
                     },
             },
         };
-        self.frames = FramePair {
+        self.frames = AnimatorFramePair {
             previous: if previous.tick > tick {
                 current
             } else {

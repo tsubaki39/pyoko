@@ -3,7 +3,7 @@
 mod export;
 
 use crate::{
-    Animator, DialogueEvent, Frame, LipSync, LipSyncFrame, Parameter, PartialTick, Persona,
+    Animator, AnimatorFrame, DialogueEvent, Frame, LipSync, Parameter, PartialTick, Persona,
     frontend::{Frontend, complete_ticks, samples_for_tick},
     rig::{TICK_HZ, TICK_SECONDS},
 };
@@ -112,7 +112,7 @@ impl Alignment {
 }
 
 pub struct Clip {
-    frames: Vec<Frame>,
+    frames: Vec<AnimatorFrame>,
     source_seconds: f64,
     alignment: Alignment,
 }
@@ -127,12 +127,12 @@ pub struct AnimationIr {
     pub duration_seconds: f64,
     pub parameters: Vec<String>,
     /// Keyframes with discrete states and continuous values in `parameters` order.
-    pub keyframes: Vec<Frame>,
+    pub keyframes: Vec<AnimatorFrame>,
     pub alignment: Alignment,
 }
 
 impl Clip {
-    pub fn frames(&self) -> &[Frame] {
+    pub fn frames(&self) -> &[AnimatorFrame] {
         &self.frames
     }
 
@@ -196,7 +196,7 @@ pub fn compile<F: Frontend>(
     acoustic.flush(PartialTick::Keep, |f| measured.push(f));
     let mut performance = Animator::new(options.persona);
     let mut frames = Vec::with_capacity(measured.len() + 1);
-    frames.push(Frame::default());
+    frames.push(AnimatorFrame::default());
     let mut events = alignment.events.iter().peekable();
     let mut cues = alignment.cues.iter().peekable();
     for (i, &current) in measured.iter().enumerate() {
@@ -291,7 +291,7 @@ fn text_viseme(text: &str) -> Option<Viseme> {
     }
 }
 
-fn apply_cue(value: &mut LipSyncFrame, cue: &Cue, time: f64) {
+fn apply_cue(value: &mut Frame, cue: &Cue, time: f64) {
     let shape = cue.viseme.or_else(|| text_viseme(&cue.text));
     let ramp = (0.015_f64).min((cue.end - cue.start) / 2.0);
     let blend =

@@ -45,14 +45,56 @@ def smoke_c(sdk, scratch, shared, static, windows):
     source.write_text(
         """#include "pyoko.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef PYOKO_FEATURE_COUNT
+#error Training helpers must not be part of the public SDK
+#endif
+
 int main(void) {
+    PyokoConfig config = {0};
+    config.sample_rate = 48000;
     PyokoStatus status = PYOKO_STATUS_INVALID_ARGUMENT;
-    Pyoko *engine = pyoko_create(48000, PYOKO_MICRO, PYOKO_BALANCED, &status);
-    if (engine == NULL) {
+    Pyoko *stream = pyoko_create(&config, &status);
+    if (stream == NULL || status != PYOKO_STATUS_OK) {
         return 1;
     }
-    pyoko_destroy(engine);
-    return status == PYOKO_STATUS_OK ? 0 : 1;
+
+    float pcm[480] = {0};
+    PyokoFrame frame = {0};
+    PyokoAnimatorFrame animated = {0};
+    PyokoEmotion emotion = {0};
+    PyokoAnimator *animator = pyoko_animator_create(PYOKO_PERSONA_BALANCED, NULL);
+    PyokoProfile *profile = pyoko_profile_create(PYOKO_PROFILE_KIND_LIVE2D);
+    const char *id = pyoko_profile_id(profile, 0);
+    int ok = animator != NULL && id != NULL && strcmp(id, "ParamMouthOpenY") == 0
+        && strcmp(pyoko_status_message(status), "success") == 0
+        && strcmp(pyoko_status_message(UINT32_MAX), "unknown status") == 0
+        && pyoko_sample_rate(stream) == 48000
+        && pyoko_push(stream, pcm, 480, NULL, NULL) == PYOKO_STATUS_OK
+        && pyoko_flush(stream, PYOKO_PARTIAL_TICK_KEEP, NULL, NULL) == PYOKO_STATUS_OK
+        && pyoko_sample(stream, 1.0, &frame) == PYOKO_STATUS_OK && frame.tick == 1
+        && pyoko_animator_emotion(animator, emotion) == PYOKO_STATUS_OK
+        && pyoko_animator_step(animator, &frame, &animated) == PYOKO_STATUS_OK
+        && animated.tick == frame.tick;
+    size_t mapped_len = pyoko_profile_count(profile);
+    float *mapped = (float *)calloc(mapped_len, sizeof *mapped);
+    if (ok && mapped != NULL && mapped_len > 2) {
+        mapped[2] = -1.0f;
+        ok = pyoko_profile_apply(profile, &frame, mapped, mapped_len) == PYOKO_STATUS_OK
+            && mapped[2] == -1.0f
+            && pyoko_profile_apply_animator(profile, &animated, PYOKO_TRACK_FACE, mapped, mapped_len)
+               == PYOKO_STATUS_OK
+            && mapped[2] >= 0.0f;
+    } else {
+        ok = 0;
+    }
+    free(mapped);
+    pyoko_profile_destroy(profile);
+    pyoko_animator_destroy(animator);
+    pyoko_destroy(stream);
+    return ok ? 0 : 1;
 }
 """,
         encoding="utf-8",
@@ -75,7 +117,7 @@ int main(void) {
     else:
         static_exe = scratch / "smoke-static"
         dynamic_exe = scratch / "smoke-dynamic"
-        command = ["cc", "-I", include, source]
+        command = ["cc", "-std=c99", "-I", include, source]
         subprocess.run(
             [*command, lib / static, *static_flags, "-o", static_exe], check=True, cwd=scratch
         )

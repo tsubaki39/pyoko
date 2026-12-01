@@ -30,7 +30,7 @@ const MEL_MIN_HZ: f32 = 60.0;
 const MEL_MAX_HZ: f32 = 7_600.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LipSyncFrame {
+pub struct Frame {
     /// Audio tick assigned by the stream. The first emitted tick is 1.
     pub tick: u64,
     /// Activation of A, I, U, E and O, in that order.
@@ -42,21 +42,21 @@ pub struct LipSyncFrame {
     pub level: f32,
 }
 
-impl LipSyncFrame {
+impl Frame {
     pub fn seconds(self) -> f64 {
         self.tick as f64 * TICK_SECONDS
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LipSyncPair {
-    pub previous: LipSyncFrame,
-    pub current: LipSyncFrame,
+pub struct FramePair {
+    pub previous: Frame,
+    pub current: Frame,
 }
 
-impl LipSyncPair {
+impl FramePair {
     /// Interpolates all acoustic channels between the two frame times.
-    pub fn sample(self, seconds: f64) -> LipSyncFrame {
+    pub fn sample(self, seconds: f64) -> Frame {
         let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
         if fraction == 1.0 {
             return self.current;
@@ -67,7 +67,7 @@ impl LipSyncPair {
         let a = self.previous;
         let b = self.current;
         let mix = |previous, current| previous + (current - previous) * fraction as f32;
-        LipSyncFrame {
+        Frame {
             tick: a.tick,
             vowels: std::array::from_fn(|i| mix(a.vowels[i], b.vowels[i])),
             voice: mix(a.voice, b.voice),
@@ -94,7 +94,7 @@ pub trait Frontend {
     /// `32..48` are orthonormal DCT-II vocal-tract cepstral coefficients (`c1..c16`),
     /// `48..64` are causal cepstral velocity deltas (`0.5 * (c[t] - c[t-2])`),
     /// and `64..70` are `[level, zcr, periodicity, delta_level, high_ratio, drop]`.
-    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> LipSyncFrame;
+    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> Frame;
 }
 
 impl<F: Frontend + ?Sized> Frontend for Box<F> {
@@ -106,7 +106,7 @@ impl<F: Frontend + ?Sized> Frontend for Box<F> {
         (**self).reset();
     }
 
-    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
+    fn infer(&mut self, features: &[f32; FEATURE_COUNT]) -> Frame {
         (**self).infer(features)
     }
 }
@@ -240,7 +240,7 @@ pub struct LipSync<F = Micro> {
 }
 
 struct LipSyncOutput {
-    frames: LipSyncPair,
+    frames: FramePair,
     last_features: [f32; FEATURE_COUNT],
     // The stream owns the clock and level alignment even for a custom frontend.
     levels: Box<[f32]>,
@@ -253,7 +253,7 @@ impl LipSyncOutput {
         &mut self,
         frontend: &mut impl Frontend,
         row: &[f32; FEATURE_COUNT],
-        emit: &mut impl FnMut(LipSyncFrame),
+        emit: &mut impl FnMut(Frame),
     ) {
         let level = row[SCALAR_START];
         let aligned_level = if self.levels.is_empty() {
@@ -267,7 +267,7 @@ impl LipSyncOutput {
         if self.primed == self.levels.len() {
             frame.tick = self.frames.current.tick + 1;
             frame.level = aligned_level;
-            self.frames = LipSyncPair {
+            self.frames = FramePair {
                 previous: self.frames.current,
                 current: frame,
             };
@@ -317,7 +317,7 @@ impl<F: Frontend> LipSync<F> {
             input_samples: 0,
             input_tick_base: 0,
             output: LipSyncOutput {
-                frames: LipSyncPair::default(),
+                frames: FramePair::default(),
                 last_features: [0.0; FEATURE_COUNT],
                 levels,
                 cursor: 0,
@@ -326,15 +326,19 @@ impl<F: Frontend> LipSync<F> {
         })
     }
 
-    pub fn frames(&self) -> LipSyncPair {
+    pub fn sample_rate(&self) -> u32 {
+        self.analyzer.input_rate
+    }
+
+    pub fn frames(&self) -> FramePair {
         self.output.frames
     }
 
-    pub fn sample(&self, seconds: f64) -> LipSyncFrame {
+    pub fn sample(&self, seconds: f64) -> Frame {
         self.frames().sample(seconds)
     }
 
-    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(LipSyncFrame)) {
+    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(Frame)) {
         self.input_samples += pcm.len() as u64;
         let frontend = &mut self.frontend;
         let output = &mut self.output;
@@ -352,7 +356,7 @@ impl<F: Frontend> LipSync<F> {
         self.input_tick_base + complete_ticks(self.input_samples, self.analyzer.input_rate)
     }
 
-    pub(crate) fn pad_to_tick(&mut self, extra_ticks: u16, mut emit: impl FnMut(LipSyncFrame)) {
+    pub(crate) fn pad_to_tick(&mut self, extra_ticks: u16, mut emit: impl FnMut(Frame)) {
         let rate = self.analyzer.input_rate;
         // For rates not divisible by TICK_HZ, a complete tick ends at the next sample.
         let complete = complete_ticks(self.input_samples, rate);
@@ -372,7 +376,7 @@ impl<F: Frontend> LipSync<F> {
     /// Pad and Discard close the current segment and retain CMVN for the next one.
     /// Keep retains the PCM analysis history and any partial tick. Draining
     /// restarts model lookahead so synthetic tail features stay in this segment.
-    pub fn flush(&mut self, partial: PartialTick, mut emit: impl FnMut(LipSyncFrame)) {
+    pub fn flush(&mut self, partial: PartialTick, mut emit: impl FnMut(Frame)) {
         if partial == PartialTick::Pad {
             self.pad_to_tick(0, &mut emit);
         }
@@ -400,7 +404,7 @@ impl<F: Frontend> LipSync<F> {
         self.analyzer.reset(cmvn);
         self.frontend.reset();
         self.output.reset_history();
-        self.output.frames = LipSyncPair::default();
+        self.output.frames = FramePair::default();
         self.input_samples = 0;
         self.input_tick_base = 0;
     }
@@ -719,7 +723,7 @@ impl Dsp {
 }
 
 impl Frontend for Dsp {
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> Frame {
         let scalars = f[SCALAR_START..].try_into().unwrap();
         controls(&scalars, Self::vowels(f), None)
     }
@@ -973,7 +977,7 @@ impl Frontend for Micro {
         self.quiet_ticks = 0;
     }
 
-    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> LipSyncFrame {
+    fn infer(&mut self, f: &[f32; FEATURE_COUNT]) -> Frame {
         let incoming: [f32; SCALAR_COUNT] = f[SCALAR_START..].try_into().unwrap();
         let aligned_scalars = if self.lookahead == 0 {
             incoming
@@ -995,9 +999,9 @@ impl Frontend for Micro {
                 }
             }
             if self.quiet_ticks == sleep_after {
-                return LipSyncFrame {
+                return Frame {
                     level: aligned_scalars[0],
-                    ..LipSyncFrame::default()
+                    ..Frame::default()
                 };
             }
         } else {
@@ -1101,11 +1105,7 @@ fn autocorr_sq(centered: &[f32; WINDOW], a: f32, lag: usize) -> f32 {
     }
 }
 
-fn controls(
-    scalars: &[f32; SCALAR_COUNT],
-    vowels: [f32; 5],
-    learned: Option<[f32; 4]>,
-) -> LipSyncFrame {
+fn controls(scalars: &[f32; SCALAR_COUNT], vowels: [f32; 5], learned: Option<[f32; 4]>) -> Frame {
     let [level, crossings, periodicity, delta, high, drop] = *scalars;
     let activity = ((level - 0.14) * 2.4_f32).clamp(0.0, 1.0);
     let heur_voice = activity * (0.35 + 0.65 * periodicity);
@@ -1129,7 +1129,7 @@ fn controls(
 
     let vowel_gain =
         (0.35 * voice + 0.65 * voice * periodicity.sqrt()).clamp(0.0, 1.0) * (1.0 - 0.8 * closure);
-    LipSyncFrame {
+    Frame {
         tick: 0,
         vowels: vowels.map(|v| v * vowel_gain),
         voice,
@@ -1160,9 +1160,9 @@ mod tests {
                 assert!(frame.closure > 0.0);
             }
         }
-        let silent = LipSyncFrame {
+        let silent = Frame {
             level: 0.02,
-            ..LipSyncFrame::default()
+            ..Frame::default()
         };
         for _ in 0..12 {
             assert_eq!(micro.infer(&row), silent);

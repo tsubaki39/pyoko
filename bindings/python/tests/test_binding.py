@@ -7,16 +7,16 @@ from pathlib import Path
 import pyoko
 
 
-class CharacterTests(unittest.TestCase):
+class LipSyncTests(unittest.TestCase):
     def test_frames_match_across_chunks_and_pcm_formats(self):
         pcm = array(
             "f", (0.4 * math.sin(i * math.tau * 220 / 16_000) for i in range(1_680))
         )
         for frontend in ("micro", "dsp"):
             with self.subTest(frontend=frontend):
-                whole = pyoko.Character(16_000, frontend=frontend)
+                whole = pyoko.LipSync(16_000, frontend=frontend)
                 expected = whole.push(list(pcm)) + whole.flush(partial_tick="pad")
-                chunked = pyoko.Character(16_000, frontend=frontend)
+                chunked = pyoko.LipSync(16_000, frontend=frontend)
                 view = memoryview(pcm)
                 interleaved = array("f", [0.0]) * (2 * len(pcm))
                 interleaved[::2] = pcm
@@ -28,13 +28,15 @@ class CharacterTests(unittest.TestCase):
                 for actual, reference in zip(frames, expected, strict=True):
                     self.assertIsInstance(actual, pyoko.Frame)
                     self.assertAlmostEqual(actual.seconds, actual.tick / 100)
-                    self.assertEqual(actual.weights, reference.weights)
-                    self.assertEqual(actual.mouth, reference.mouth)
-                    self.assertEqual(actual.eyes_closed, reference.eyes_closed)
-                    self.assertEqual(actual.dialogue, reference.dialogue)
+                    self.assertEqual(actual.vowels, reference.vowels)
+                    self.assertEqual(actual.voice, reference.voice)
+                    self.assertEqual(actual.closure, reference.closure)
+                    self.assertEqual(actual.accent, reference.accent)
+                    self.assertEqual(actual.breath, reference.breath)
+                    self.assertEqual(actual.level, reference.level)
 
     def test_flush_keeps_or_closes_the_partial_tick_and_reset_restarts_the_clock(self):
-        engine = pyoko.Character(16_000)
+        engine = pyoko.LipSync(16_000)
         self.assertEqual(engine.push([0.0] * 240), [])
         self.assertEqual([frame.tick for frame in engine.flush()], [1])
         self.assertEqual(
@@ -46,18 +48,19 @@ class CharacterTests(unittest.TestCase):
         engine.reset(preserve_cmvn=True)
         self.assertEqual(engine.sample(1.0).tick, 0)
 
-        engine = pyoko.Character(16_000)
+        engine = pyoko.LipSync(16_000)
         engine.push([0.0] * 240)
         self.assertEqual(
             [frame.tick for frame in engine.flush(partial_tick="discard")], [1]
         )
 
     def test_controls_take_effect_at_the_scheduled_tick(self):
-        engine = pyoko.Character(16_000, frontend="dsp", persona="lively")
+        stream = pyoko.LipSync(16_000, frontend="dsp")
+        engine = pyoko.Animator(persona="lively")
         engine.set_dialogue("think", tick=2)
         engine.set_emotion(surprise=1.0, tick=2)
         engine.set_partner_speaking(True, tick=2)
-        first, second = engine.push([0.0] * 320)
+        first, second = map(engine.step, stream.push([0.0] * 320))
         self.assertEqual((first.dialogue, second.dialogue), ("listening", "thinking"))
         self.assertGreater(second.weights["eye_wide"], first.weights["eye_wide"])
         self.assertGreater(second.weights["smile"], first.weights["smile"])
@@ -72,12 +75,12 @@ class CharacterTests(unittest.TestCase):
         ):
             engine.set_dialogue("listen", tick=2)
         engine.set_dialogue("listen")
-        (third,) = engine.push([0.0] * 160)
+        (third,) = map(engine.step, stream.push([0.0] * 160))
         self.assertEqual((third.tick, third.dialogue), (3, "listening"))
 
     def test_custom_micro_weights(self):
         weights = Path(__file__).resolve().parents[3] / "assets" / "acoustic.pyk"
-        engine = pyoko.Character(16_000, weights=weights.read_bytes())
+        engine = pyoko.LipSync(16_000, weights=weights.read_bytes())
         frames = engine.push([0.0] * 160) + engine.flush()
         self.assertEqual([frame.tick for frame in frames], [1])
 
@@ -90,6 +93,12 @@ class CharacterTests(unittest.TestCase):
             "f", (0.4 * math.sin(i * math.tau * 220 / 16_000) for i in range(800))
         )
         self.assertEqual(stream.lookahead_ticks, 3)
+        self.assertEqual(stream.sample_rate, 16_000)
+        with self.assertRaises(AttributeError):
+            stream.sample_rate = 22_050
+        self.assertIn("sample_rate=16000", repr(stream))
+        self.assertIn('persona="balanced"', repr(performance))
+        self.assertIn("Profile(destinations=", repr(pyoko.Profile.live2d()))
         raw = stream.push(pcm) + stream.flush()
         self.assertEqual([frame.tick for frame in raw], list(range(1, 6)))
         self.assertTrue(
@@ -97,13 +106,14 @@ class CharacterTests(unittest.TestCase):
         )
         for frame in raw:
             rendered = performance.step(frame)
+            self.assertIsInstance(rendered, pyoko.AnimatorFrame)
+            self.assertIn(f"AnimatorFrame(tick={frame.tick},", repr(rendered))
+            self.assertIn(f"Frame(tick={frame.tick},", repr(frame))
             self.assertEqual(rendered.tick, frame.tick)
             self.assertEqual(rendered.level, frame.level)
             self.assertEqual(rendered.dialogue, "thinking")
         performance.reset()
-        self.assertEqual(
-            performance.step(pyoko.LipSyncFrame(vowels=(1, 0, 0, 0, 0))).tick, 1
-        )
+        self.assertEqual(performance.step(pyoko.Frame(vowels=(1, 0, 0, 0, 0))).tick, 1)
         stream.reset()
         stream.push(pcm)
         self.assertEqual(stream.flush()[-1].tick, 5)
@@ -118,7 +128,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(middle.tick, a.tick)
         self.assertAlmostEqual(middle.level, (a.level + b.level) / 2)
         animator = pyoko.Animator()
-        frame = pyoko.LipSyncFrame(
+        frame = pyoko.Frame(
             tick=42,
             vowels=(0.5, 0.4, 0.2, 0.3, 0.25),
             voice=0.75,
@@ -126,7 +136,7 @@ class ProfileTests(unittest.TestCase):
             breath=0.2,
         )
         self.assertEqual(animator.step(frame).tick, 42)
-        self.assertEqual(animator.step(pyoko.LipSyncFrame()).tick, 43)
+        self.assertEqual(animator.step(pyoko.Frame()).tick, 43)
         mapped = pyoko.Profile.live2d().map(frame)
         self.assertEqual(list(mapped), ["ParamMouthOpenY", "ParamMouthForm"])
         self.assertAlmostEqual(mapped["ParamMouthOpenY"], 0.6417)
@@ -134,7 +144,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(pyoko.Profile.live2d(tracks=("face",)).map(frame), {})
 
     def test_builtin_profiles_select_tracks_in_mapping_order(self):
-        frame = pyoko.Character(16_000, frontend="dsp").sample(0.0)
+        frame = pyoko.Animator().sample(0.0)
         self.assertEqual(
             list(pyoko.Profile.live2d(tracks=("mouth",)).map(frame)),
             ["ParamMouthOpenY", "ParamMouthForm"],
@@ -148,8 +158,8 @@ class ProfileTests(unittest.TestCase):
         )
 
     def test_custom_json_uses_canonical_weights(self):
-        engine = pyoko.Character(16_000, frontend="dsp")
-        (frame,) = engine.push([0.0] * 160)
+        engine = pyoko.LipSync(16_000, frontend="dsp")
+        (frame,) = map(pyoko.Animator().step, engine.push([0.0] * 160))
         profile = pyoko.Profile.from_json(
             json.dumps(
                 {

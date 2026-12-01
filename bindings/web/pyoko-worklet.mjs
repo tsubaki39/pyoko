@@ -1,44 +1,23 @@
-import { createCharacter, createLipSync } from "./core.mjs";
-import { decodeTick, DialogueEvent, PROTOCOL_VERSION, WORKLET_LAYOUT } from "./protocol.mjs";
+import { createLipSync } from "./core.mjs";
+import { PROTOCOL_VERSION, WORKLET_LAYOUT } from "./protocol.mjs";
 
-const { CAPACITY, MOUTH_WORD, PAIR_START } = WORKLET_LAYOUT;
-const eventNames = Object.keys(DialogueEvent);
+const { CAPACITY, PAIR_START } = WORKLET_LAYOUT;
 
 class PyokoProcessor extends AudioWorkletProcessor {
   constructor({ processorOptions: options = {} }) {
     super();
     try {
-      const { module, mailbox, mode = "lip-sync", protocolVersion = PROTOCOL_VERSION } = options;
+      const { module, mailbox, protocolVersion = PROTOCOL_VERSION } = options;
       if (protocolVersion !== PROTOCOL_VERSION) {
         throw new Error("Incompatible Pyoko AudioWorklet protocol");
       }
-      if (mode !== "lip-sync" && mode !== "character") {
-        throw new RangeError("Invalid Pyoko AudioWorklet mode");
-      }
-      this.lipSync = mode === "lip-sync";
-      this.stream = (this.lipSync ? createLipSync : createCharacter)(
-        module,
-        { ...options, sampleRate },
-      );
+      this.stream = createLipSync(module, { ...options, sampleRate });
       this.mailbox = mailbox ? new Int32Array(mailbox) : null;
       const words = this.stream.pairWords;
       if (this.mailbox && this.mailbox.length < PAIR_START + words.length) {
         throw new RangeError("Pyoko AudioWorklet mailbox is too small");
       }
       this.snapshot = this.mailbox ? null : { kind: "frames", words: new Int32Array(words.length) };
-      this.state = {
-        kind: "state",
-        tick: 0,
-        mouth: 0,
-        eyesClosed: false,
-        dialogue: 0,
-        mouthChanged: false,
-        eyesChanged: false,
-        dialogueChanged: false,
-      };
-      this.lastMouth = 0;
-      this.lastEyes = 0;
-      this.lastDialogue = 0;
       this.port.onmessage = ({ data }) => this.receive(data);
       this.port.postMessage({
         kind: "ready",
@@ -60,41 +39,26 @@ class PyokoProcessor extends AudioWorkletProcessor {
   receive(data) {
     const stream = this.stream;
     if (!stream || !data) return;
-    const { kind, id, tick } = data;
+    const { kind, id } = data;
     try {
       switch (kind) {
         case "snapshot":
           this.sendSnapshot();
           break;
-        case "event":
-          if (
-            data.event === DialogueEvent.partnerStarted
-            || data.event === DialogueEvent.partnerStopped
-          ) {
-            stream.setPartnerSpeaking(
-              data.event === DialogueEvent.partnerStarted,
-              tick || undefined,
-            );
-          } else {
-            stream.setDialogue(eventNames[data.event], tick || undefined);
-          }
-          break;
-        case "emotion":
-          stream.setEmotion(data, tick || undefined);
-          break;
         case "configure":
           stream.configure(data);
+          this.port.postMessage({ kind: "ack", id });
           break;
         case "flush": {
-          this.publish(stream.flushPcm(data.partialTick));
+          stream.flushPcm(data.partialTick);
+          this.publish();
           this.sendSnapshot();
           this.port.postMessage({ kind: "ack", id });
           break;
         }
         case "reset":
           stream.reset(data);
-          this.publish(0);
-          this.emitTransitions(stream.pairWords, stream.frameWords);
+          this.publish();
           this.sendSnapshot();
           this.port.postMessage({ kind: "ack", id });
           break;
@@ -106,8 +70,6 @@ class PyokoProcessor extends AudioWorkletProcessor {
     } catch (error) {
       if (id !== undefined) {
         this.port.postMessage({ kind: "ack", id, error: String(error.message ?? error) });
-      } else {
-        this.port.postMessage({ kind: "controlerror", code: error.code ?? "invalid", tick });
       }
     }
   }
@@ -118,28 +80,7 @@ class PyokoProcessor extends AudioWorkletProcessor {
     this.port.postMessage(this.snapshot);
   }
 
-  emitTransitions(words, offset) {
-    if (this.lipSync) return;
-    const mouth = words[offset + MOUTH_WORD];
-    const eyes = words[offset + MOUTH_WORD + 1];
-    const dialogue = words[offset + MOUTH_WORD + 2];
-    const mouthChanged = mouth !== this.lastMouth;
-    const eyesChanged = eyes !== this.lastEyes;
-    const dialogueChanged = dialogue !== this.lastDialogue;
-    if (!mouthChanged && !eyesChanged && !dialogueChanged) return;
-    const state = this.state;
-    state.tick = decodeTick(words, offset);
-    state.mouth = this.lastMouth = mouth;
-    this.lastEyes = eyes;
-    state.eyesClosed = eyes !== 0;
-    state.dialogue = this.lastDialogue = dialogue;
-    state.mouthChanged = mouthChanged;
-    state.eyesChanged = eyesChanged;
-    state.dialogueChanged = dialogueChanged;
-    this.port.postMessage(state);
-  }
-
-  publish(emitted) {
+  publish() {
     const stream = this.stream;
     const mailbox = this.mailbox;
     if (mailbox) {
@@ -147,11 +88,6 @@ class PyokoProcessor extends AudioWorkletProcessor {
       Atomics.add(mailbox, 0, 1);
       for (let i = 0; i < words.length; i++) Atomics.store(mailbox, PAIR_START + i, words[i]);
       Atomics.add(mailbox, 0, 1);
-    }
-    if (!this.lipSync && emitted > 0) {
-      const batch = stream.batchWords;
-      const stride = stream.frameWords;
-      for (let i = 0; i < emitted; i++) this.emitTransitions(batch, i * stride);
     }
   }
 
@@ -166,7 +102,7 @@ class PyokoProcessor extends AudioWorkletProcessor {
       if (offset === 0 && count === channel.length) pcm.set(channel);
       else for (let i = 0; i < count; i++) pcm[i] = channel[offset + i];
       const emitted = stream.pushPcm(count);
-      if (emitted > 0) this.publish(emitted);
+      if (emitted > 0) this.publish();
     }
     return true;
   }

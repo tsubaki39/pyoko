@@ -77,6 +77,10 @@ build-c:
     cargo build -p pyoko-c --release
 
 [group('build')]
+build-c-training:
+    cargo build -p pyoko-c --release --features training --target-dir target/training
+
+[group('build')]
 build-wasm:
     cargo build --manifest-path {{ wasm_manifest }} --target wasm32-unknown-unknown --release
     cp {{ wasm_out }} {{ web_wasm }}

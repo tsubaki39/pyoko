@@ -10,7 +10,7 @@ license.workspace = true
 readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
-description = "Bevy plugin for pyoko — CPU-only PCM-driven lip-sync and character performance for Mandarin, Japanese, and English"
+description = "Bevy plugin for pyoko — CPU-only real-time lip-sync for Mandarin, Japanese, and English"
 
 [dependencies]
 bevy_app = { version = "0.20", default-features = false, features = ["std"] }

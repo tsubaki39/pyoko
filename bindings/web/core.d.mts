@@ -36,27 +36,30 @@ export interface LipSyncValues {
   level: number;
 }
 
-export interface LipSyncFrame extends LipSyncValues {
+export interface Frame extends LipSyncValues {
   tick: number;
   seconds: number;
   vowels: [number, number, number, number, number];
 }
 
-export interface Frame {
+export interface AnimatorFrame {
   tick: number;
   seconds: number;
-  volume: number;
+  level: number;
   weights: Record<ParameterName, number>;
   mouth: MouthShape;
   eyesClosed: boolean;
   dialogue: DialogueState;
 }
 
-export function createLipSyncFrame(): LipSyncFrame;
 export function createFrame(): Frame;
+export function createAnimatorFrame(): AnimatorFrame;
 
-export interface Tuning {
+export interface InputTuning {
   inputGain?: number;
+}
+
+export interface AnimatorTuning {
   mouthSmoothing?: number;
 }
 
@@ -66,17 +69,13 @@ export interface Emotion {
   surprise?: number;
 }
 
-export interface LipSyncOptions {
+export interface LipSyncOptions extends InputTuning {
   sampleRate: number;
   frontend?: "micro" | "dsp";
   weights?: BufferSource;
 }
 
-export interface CharacterOptions extends LipSyncOptions, AnimatorOptions {
-  tuning?: Tuning;
-}
-
-export interface AnimatorOptions {
+export interface AnimatorOptions extends AnimatorTuning {
   persona?: Persona;
 }
 
@@ -97,14 +96,7 @@ export interface ControlError extends Error {
   readonly code: ControlErrorCode;
 }
 
-export interface CharacterControls {
-  setDialogue(mode: DialogueMode, tick?: number): void;
-  setPartnerSpeaking(speaking: boolean, tick?: number): void;
-  setEmotion(emotion?: Emotion, tick?: number): void;
-  configure(tuning: Tuning): void;
-}
-
-export interface PcmStream<T> extends Disposable {
+export interface LipSync extends Disposable {
   readonly sampleRate: number;
   readonly lookaheadTicks: number;
   readonly disposed: boolean;
@@ -118,26 +110,28 @@ export interface PcmStream<T> extends Disposable {
   /** Returns the number of frames written to the start of the batch view. */
   pushPcm(count: number): number;
   flushPcm(partialTick?: PartialTick): number;
-  readFrame(index: number, into?: T): T;
-  read(into?: T): T;
-  sample(seconds: number, into?: T): T;
-  push(pcm: Float32Array): T[];
-  flush(options?: FlushOptions): T[];
+  readFrame(index: number, into?: Frame): Frame;
+  read(into?: Frame): Frame;
+  sample(seconds: number, into?: Frame): Frame;
+  configure(tuning: InputTuning): void;
+  push(pcm: Float32Array): Frame[];
+  flush(options?: FlushOptions): Frame[];
   reset(options?: ResetOptions): void;
   dispose(): void;
 }
 
-export type LipSync = PcmStream<LipSyncFrame>;
-
-export interface Character extends PcmStream<Frame>, CharacterControls {}
-
 export interface Animator extends Disposable {
   readonly disposed: boolean;
-  step(lipSync: LipSyncValues, into?: Frame): Frame;
-  sample(seconds: number, into?: Frame): Frame;
-  setDialogue(mode: DialogueMode): void;
-  setPartnerSpeaking(speaking: boolean): void;
-  setEmotion(emotion?: Emotion): void;
+  /** Advance to the incoming tick. Unstamped inputs advance one tick.
+   * For skipped ticks, hold the last input for up to one second. Reset when
+   * the source restarts its clock. Zero, repeated and older ticks leave state unchanged.
+   */
+  step(lipSync: LipSyncValues, into?: AnimatorFrame): AnimatorFrame;
+  sample(seconds: number, into?: AnimatorFrame): AnimatorFrame;
+  setDialogue(mode: DialogueMode, tick?: number): void;
+  setPartnerSpeaking(speaking: boolean, tick?: number): void;
+  setEmotion(emotion?: Emotion, tick?: number): void;
+  configure(tuning: AnimatorTuning): void;
   reset(): void;
   dispose(): void;
 }
@@ -146,17 +140,11 @@ export function createLipSync(
   wasm: CompiledWasm,
   options: LipSyncOptions,
 ): LipSync;
-export function createCharacter(wasm: CompiledWasm, options: CharacterOptions): Character;
 export function createAnimator(wasm: CompiledWasm, options?: AnimatorOptions): Animator;
-export function analyzeLipSync(
+export function analyzeAudio(
   wasm: CompiledWasm,
   pcm: Float32Array,
   options: LipSyncOptions & FlushOptions,
-): LipSyncFrame[];
-export function analyzeCharacter(
-  wasm: CompiledWasm,
-  pcm: Float32Array,
-  options: CharacterOptions & FlushOptions,
 ): Frame[];
 
 export type Track = "mouth" | "face" | "body";
@@ -195,12 +183,15 @@ export declare class Profile {
   static vrm1(options?: ProfileOptions): Profile;
   /** Destination IDs belonging to the selected tracks, in profile order. */
   readonly ids: readonly string[];
-  apply(
-    frame: Pick<Frame, "weights"> | LipSyncValues,
+  /** Writes values for mouth destinations. */
+  apply(frame: LipSyncValues, write: (id: string, value: number) => void): void;
+  /** Writes values for the selected animation tracks. */
+  applyAnimator(
+    frame: Pick<AnimatorFrame, "weights">,
     write: (id: string, value: number) => void,
   ): void;
   map(
-    frame: Pick<Frame, "weights"> | LipSyncValues,
+    frame: Pick<AnimatorFrame, "weights"> | LipSyncValues,
     into?: Record<string, number>,
   ): Record<string, number>;
 }

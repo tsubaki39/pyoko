@@ -1,5 +1,5 @@
 use pyoko::{
-    Character, Persona,
+    LipSync,
     frontend::{Dsp, Frontend, Micro},
 };
 use std::time::Instant;
@@ -19,7 +19,7 @@ fn main() {
 }
 
 fn run(name: &str, frontend: impl Frontend, pcm: &[f32], rate: u32) {
-    let mut engine = Character::with_frontend(rate, frontend, Persona::Balanced).unwrap();
+    let mut engine = LipSync::with_frontend(rate, frontend).unwrap();
     let mut elapsed = Vec::with_capacity(5_000);
     engine.push(pcm, |frame| {
         std::hint::black_box(frame);

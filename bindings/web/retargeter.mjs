@@ -358,23 +358,9 @@ export class Profile {
     return this.#ids;
   }
 
-  #evaluate(frame, mask, result) {
-    const { weights, vowels } = frame;
-    const jaw = weights ? 0 : lipSyncJaw(frame);
-    const lipSyncValue = (name) => {
-      switch (name) {
-        case "jaw_open":
-          return jaw;
-        case "lip_seal":
-          return frame.closure;
-        case "breath":
-          return frame.breath;
-        default:
-          return vowels[vowelIndices.get(name)];
-      }
-    };
+  #evaluate(valueFor, mask, result) {
     const source = (name) => {
-      const v = weights ? weights[name] : lipSyncValue(name);
+      const v = valueFor(name);
       return Number.isFinite(v) ? clamp(Math.fround(v), PARAMETER_MINS[name], 1) : 0;
     };
 
@@ -422,12 +408,34 @@ export class Profile {
   }
 
   apply(frame, write) {
-    const mask = frame.weights ? this.#mask : this.#mask & Tracks.mouth;
+    const mask = this.#mask & Tracks.mouth;
+    if (!mask) return;
+    const jaw = lipSyncJaw(frame);
+    const { vowels, closure, breath } = frame;
+    this.#apply(mask, (name) => {
+      switch (name) {
+        case "jaw_open":
+          return jaw;
+        case "lip_seal":
+          return closure;
+        case "breath":
+          return breath;
+        default:
+          return vowels[vowelIndices.get(name)];
+      }
+    }, write);
+  }
+
+  applyAnimator({ weights }, write) {
+    this.#apply(this.#mask, (name) => weights[name], write);
+  }
+
+  #apply(mask, valueFor, write) {
     if (!mask) return;
     const result = this.#scratch ?? new Float32Array(this.#mappings.length);
     this.#scratch = null;
     try {
-      this.#evaluate(frame, mask, result);
+      this.#evaluate(valueFor, mask, result);
       for (let i = 0; i < this.#mappings.length; i++) {
         const { id, trackBit } = this.#mappings[i];
         if (trackBit & mask) write(id, result[i]);
@@ -438,7 +446,7 @@ export class Profile {
   }
 
   map(frame, into = {}) {
-    this.apply(frame, (id, value) => {
+    const write = (id, value) => {
       if (id === "__proto__") {
         Object.defineProperty(into, id, {
           value,
@@ -449,7 +457,9 @@ export class Profile {
       } else {
         into[id] = value;
       }
-    });
+    };
+    if (frame.weights) this.applyAnimator(frame, write);
+    else this.apply(frame, write);
     return into;
   }
 }

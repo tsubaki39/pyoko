@@ -144,7 +144,7 @@ impl Clip {
         }
         let mut output = vec![0.0; profile.mappings().len()];
         for &frame in &self.frames {
-            profile.apply(frame, mask, &mut output);
+            profile.apply_animator(frame, mask, &mut output);
             for (i, track) in &mut tracks {
                 track.values.push(output[*i]);
             }

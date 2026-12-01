@@ -28,7 +28,16 @@ def default_library_path() -> Path:
         name = "libpyoko_c.dylib"
     else:
         name = "libpyoko_c.so"
-    return Path("target/release") / name
+    return Path("target/training/release") / name
+
+
+class _PyokoConfig(ctypes.Structure):
+    _fields_ = [
+        ("sample_rate", ctypes.c_uint32),
+        ("frontend", ctypes.c_uint32),
+        ("weights", ctypes.c_void_p),
+        ("weights_len", ctypes.c_size_t),
+    ]
 
 
 class RustFrontend:
@@ -37,37 +46,39 @@ class RustFrontend:
     def __init__(self, library_path: str | Path):
         resolved = Path(library_path).resolve()
         if not resolved.is_file():
-            raise FileNotFoundError(
-                f"missing {resolved}; run `just build-c` or `cargo build -p pyoko-c --release` first"
-            )
+            raise FileNotFoundError(f"missing {resolved}; run the build-c-training recipe first")
         self.lib = ctypes.CDLL(str(resolved))
         self.lib.pyoko_abi_version.argtypes = []
         self.lib.pyoko_abi_version.restype = ctypes.c_uint32
-        if self.lib.pyoko_abi_version() != 4:
-            raise RuntimeError(f"{resolved} must use Pyoko C ABI 4")
-        self.lib.pyoko_extract_features.argtypes = [
+        if self.lib.pyoko_abi_version() != 5:
+            raise RuntimeError(f"{resolved} must use Pyoko C ABI 5")
+        try:
+            extract_features = self.lib.pyoko_extract_features
+        except AttributeError as exc:
+            raise RuntimeError(
+                f"{resolved} must be built with the pyoko-c training feature"
+            ) from exc
+        extract_features.argtypes = [
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
         ]
-        self.lib.pyoko_extract_features.restype = ctypes.c_ssize_t
+        extract_features.restype = ctypes.c_ssize_t
         self.lib.pyoko_dsp_vowels.argtypes = [
             ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_uint8),
         ]
         self.lib.pyoko_dsp_vowels.restype = ctypes.c_uint32
-        self.lib.pyoko_lip_sync_create_with_weights.argtypes = [
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
+        self.lib.pyoko_create.argtypes = [
+            ctypes.POINTER(_PyokoConfig),
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        self.lib.pyoko_lip_sync_create_with_weights.restype = ctypes.c_void_p
-        self.lib.pyoko_lip_sync_destroy.argtypes = [ctypes.c_void_p]
-        self.lib.pyoko_lip_sync_destroy.restype = None
+        self.lib.pyoko_create.restype = ctypes.c_void_p
+        self.lib.pyoko_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.pyoko_destroy.restype = None
 
     def extract_features(self, audio: np.ndarray, sample_rate: int = RATE) -> np.ndarray:
         pcm = np.ascontiguousarray(audio, dtype=np.float32)
@@ -103,14 +114,13 @@ class RustFrontend:
     def verify_weights(self, payload: bytes) -> None:
         buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
         status = ctypes.c_uint32()
-        handle = self.lib.pyoko_lip_sync_create_with_weights(
-            RATE, buf, len(payload), ctypes.byref(status)
+        config = _PyokoConfig(
+            sample_rate=RATE, weights=ctypes.addressof(buf), weights_len=len(payload)
         )
+        handle = self.lib.pyoko_create(ctypes.byref(config), ctypes.byref(status))
         if not handle:
-            raise RuntimeError(
-                f"pyoko_lip_sync_create_with_weights rejected trained PYKO payload ({status.value})"
-            )
-        self.lib.pyoko_lip_sync_destroy(handle)
+            raise RuntimeError(f"pyoko_create rejected trained PYKO payload ({status.value})")
+        self.lib.pyoko_destroy(handle)
 
 
 def read_audio(raw: dict | str | Path) -> np.ndarray:

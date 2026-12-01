@@ -1,7 +1,7 @@
 #![cfg(feature = "offline")]
 
 use pyoko::{
-    Character, Dialogue, DialogueEvent, Mouth, PartialTick, Persona,
+    Animator, Dialogue, DialogueEvent, LipSync, Mouth, PartialTick, Persona,
     frontend::Dsp,
     offline::{Alignment, CompileOptions, Cue, TimedEvent, Viseme, compile},
     profile::{Profile, Track, TrackMask},
@@ -50,9 +50,10 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
         partial_tick: PartialTick::Pad,
     };
     let clip = compile(&pcm, 22_050, Dsp, options, Alignment::default()).unwrap();
-    let mut live = Character::with_frontend(22_050, Dsp, Persona::Balanced).unwrap();
-    let mut streamed = vec![live.frames().current];
-    live.push(&pcm, |frame| streamed.push(frame));
+    let mut live = LipSync::dsp(22_050).unwrap();
+    let mut animator = Animator::default();
+    let mut streamed = vec![animator.frames().current];
+    live.push(&pcm, |frame| streamed.push(animator.step(frame)));
     assert_eq!(clip.frames(), streamed);
     let ir = clip.ir(0.012).unwrap();
     assert!(ir.keyframes.len() < clip.frames().len());

@@ -35,15 +35,9 @@ Bundled automatically in default Rust and WASM builds, or loaded from bytes at r
 
 ```rust
 let lip_sync = pyoko::LipSync::with_weights(48_000, include_bytes!("acoustic.pyk"))?;
-// Or with animation and persona controls:
-let character = pyoko::Character::with_weights(
-    48_000,
-    include_bytes!("acoustic.pyk"),
-    pyoko::Persona::Balanced,
-)?;
 ```
 
-Also supported via the offline CLI (`--weights`), C ABI (`pyoko_lip_sync_create_with_weights` / `pyoko_character_create_with_weights`), and Web SDK (`{ weights }`).
+Also supported via the offline CLI (`--weights`), C ABI (`PyokoConfig.weights` in `pyoko_create`), and Web SDK (`{ weights }`).
 
 ## Evaluation
 
