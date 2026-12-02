@@ -5,6 +5,8 @@
 
 WebAssembly AudioWorklet and CPU-only lip-sync engine for Mandarin, Japanese, and English, with optional animation and Live2D/VRM retargeting.
 
+Try the [live web demo](https://pyoko-demo.tsubaki39.workers.dev/).
+
 ## Installation
 
 ```sh

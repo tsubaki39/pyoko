@@ -12,6 +12,8 @@ Pure-Rust, CPU-only real-time lip-sync engine for Mandarin, Japanese, and Englis
 
 Pyoko runs in real time from mono speech audio using a bundled ~1.17 MiB neural model or a weight-free DSP baseline — with no ML runtime dependencies.
 
+Try the [live web demo](https://pyoko-demo.tsubaki39.workers.dev/).
+
 ## Architecture
 
 - **Lip sync** (`LipSync`): estimates real-time mouth and vowel shapes from speech audio.
