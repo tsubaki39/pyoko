@@ -18,7 +18,7 @@ import pyoko
 
 lip_sync = pyoko.LipSync(48_000)
 profile = pyoko.Profile.live2d()
-for frame in lip_sync.push(pcm) + lip_sync.flush(partial_tick="pad"):
+for frame in lip_sync.push(pcm) + lip_sync.flush(flush_mode="pad"):
     values = profile.map(frame)
     # Apply the values to your rig.
 ```

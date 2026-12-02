@@ -6,8 +6,8 @@ import {
 import {
   createFrame,
   PROTOCOL_VERSION,
+  resolveFlushMode,
   resolveInputGain,
-  resolvePartialTick,
   validateSampleRate,
   WORKLET_LAYOUT,
   writeFramePair,
@@ -138,6 +138,10 @@ class LipSyncWorklet extends EventTarget {
     return this.#node;
   }
 
+  get sampleRate() {
+    return this.#context.sampleRate;
+  }
+
   get lookaheadTicks() {
     return this.#lookaheadTicks;
   }
@@ -181,6 +185,7 @@ class LipSyncWorklet extends EventTarget {
   async configure({ inputGain } = {}) {
     this.#check();
     if (this.#context.state === "closed") throw new Error("The AudioContext is closed");
+    if (inputGain === undefined) return;
     await this.#operation("configure", { inputGain: resolveInputGain(inputGain) });
   }
 
@@ -206,11 +211,11 @@ class LipSyncWorklet extends EventTarget {
     });
   }
 
-  async flush({ partialTick = "keep" } = {}) {
+  async flush({ flushMode = "pad" } = {}) {
     this.#check();
-    resolvePartialTick(partialTick);
+    resolveFlushMode(flushMode);
     if (this.#context.state === "closed") throw new Error("The AudioContext is closed");
-    await this.#operation("flush", { partialTick });
+    await this.#operation("flush", { flushMode });
   }
 
   async reset({ preserveCmvn = false } = {}) {
@@ -332,7 +337,7 @@ export async function createAnimator({ wasm, ...options } = {}) {
 }
 
 /** Analyze an AudioBuffer from time zero, using the buffer's sample rate. */
-export async function analyzeAudio(audio, { wasm, weights, partialTick = "pad", ...options } = {}) {
+export async function analyzeAudio(audio, { wasm, weights, flushMode = "pad", ...options } = {}) {
   if (
     !audio || typeof audio.getChannelData !== "function"
     || !Number.isInteger(audio.numberOfChannels)
@@ -366,7 +371,7 @@ export async function analyzeAudio(audio, { wasm, weights, partialTick = "pad", 
       }
       frames.push(...analyzer.push(pcm));
     }
-    frames.push(...analyzer.flush({ partialTick }));
+    frames.push(...analyzer.flush({ flushMode }));
     return frames;
   } finally {
     analyzer.dispose();

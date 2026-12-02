@@ -201,6 +201,7 @@ Deno.test("the synchronous core reuses PCM and output views and composes raw fra
   animator.setDialogue("speak");
   const pcm = tone(1_600, 16_000);
   pcm.fill(0, 0, 160);
+  assertEquals(raw.sampleRate, 16_000);
   const input = raw.pcm;
   const words = raw.batchWords;
   input.set(pcm);
@@ -218,6 +219,7 @@ Deno.test("the synchronous core reuses PCM and output views and composes raw fra
     frames.map(({ tick, level }) => [tick, level]),
   );
   assert(animation.every(({ dialogue }) => dialogue === "speaking"));
+  assertEquals(animator.read(), animation.at(-1));
   assertEquals(frames[1].vowels.length, 5);
   assert(frames[1].level > 0.6);
   const previous = frames.at(-2);
@@ -235,7 +237,7 @@ Deno.test("the synchronous core reuses PCM and output views and composes raw fra
   assertEquals(raw.flushPcm(), 0);
   raw.pcm.set(pcm.subarray(0, 80));
   raw.pushPcm(80);
-  assertEquals(raw.flush({ partialTick: "pad" }).map((frame) => frame.tick), [11]);
+  assertEquals(raw.flush().map((frame) => frame.tick), [11]);
   raw.reset({ preserveCmvn: true });
   animator.reset();
   assertEquals(raw.read().tick, 0);
@@ -257,12 +259,20 @@ Deno.test("input gain and animator smoothing tune their respective layers", asyn
   using normal = createPcmStream(wasm, options);
   using boosted = createPcmStream(wasm, options);
   boosted.configure({ inputGain: 2 });
-  const voice = boosted.push(pcm);
+  boosted.configure({});
+  boosted.configure({ inputGain: undefined });
+  boosted.pcm.set(pcm);
+  const count = boosted.pushPcm(pcm.length);
+  assertEquals(boosted.pcm.subarray(0, pcm.length), pcm);
+  const voice = Array.from({ length: count }, (_, i) => boosted.readFrame(i));
   assert(voice.at(-1).level > normal.push(pcm).at(-1).level);
   assertThrows(() => boosted.configure({ inputGain: -1 }), RangeError);
 
   using original = createCoreAnimator(wasm);
-  using smoothed = createCoreAnimator(wasm, { mouthSmoothing: 0.5 });
+  using smoothed = createCoreAnimator(wasm);
+  smoothed.configure({ mouthSmoothing: 0.5 });
+  smoothed.configure({});
+  smoothed.configure({ mouthSmoothing: undefined });
   original.setDialogue("speak");
   smoothed.setDialogue("speak");
   const a = voice.map((frame) => original.step(frame)).at(-1);
@@ -280,6 +290,7 @@ Deno.test("animation advances by incoming tick delta, including scheduled contro
   for (const animator of [sequential, snapshots]) {
     animator.setDialogue("speak", 2);
     animator.setEmotion({ warmth: 0.8 }, 3);
+    animator.setPartnerSpeaking(true, 4);
     assertEquals(animator.step(createFrame()).tick, 0);
     assertEquals(animator.step(first).dialogue, "listening");
   }
@@ -301,7 +312,7 @@ Deno.test("buffer analysis pads its final tick by default", async () => {
     getChannelData: () => pcm,
   };
   assertEquals((await analyzeAudio(audio)).map((frame) => frame.tick), [1]);
-  assertEquals(await analyzeAudio(audio, { partialTick: "discard" }), []);
+  assertEquals(await analyzeAudio(audio, { flushMode: "discard" }), []);
 });
 
 Deno.test("worklets accept a caller-owned sink and preserve caller timing and connections", async () => {
@@ -355,6 +366,7 @@ Deno.test("worklets accept a caller-owned sink and preserve caller timing and co
       frontend: "dsp",
       inputGain: 2,
     });
+    assertEquals(lipSync.sampleRate, context.sampleRate);
     const input = edges("input");
     input.connect(context.destination);
     const detach = lipSync.attach(input);
@@ -371,6 +383,8 @@ Deno.test("worklets accept a caller-owned sink and preserve caller timing and co
       ["connect", "sink", context.destination],
     ]);
     await lipSync.configure({ inputGain: 3 });
+    await lipSync.configure({});
+    await lipSync.configure({ inputGain: undefined });
     assertEquals(messages, [{ id: 1, kind: "configure", inputGain: 3 }]);
     await assertRejects(() => lipSync.configure({ inputGain: -1 }), RangeError);
 
@@ -399,8 +413,8 @@ Deno.test("worklets accept a caller-owned sink and preserve caller timing and co
     detach();
     assertEquals(connections.at(-1), ["disconnect", "input", node]);
     lipSync.attach(input);
-    await lipSync.flush({ partialTick: "discard" });
-    assertEquals(messages.at(-1), { id: 2, kind: "flush", partialTick: "discard" });
+    await lipSync.flush();
+    assertEquals(messages.at(-1), { id: 2, kind: "flush", flushMode: "pad" });
     await lipSync.reset({ preserveCmvn: true });
     assertEquals(messages.at(-1), { id: 3, kind: "reset", preserveCmvn: true });
     assertEquals(lipSync.read().tick, 2);
@@ -498,7 +512,7 @@ Deno.test("worklet publishes levels through a mailbox or reusable on-demand snap
     const quantum = new Float32Array(128);
     assert(slow.process([[quantum]]));
     assert(slow.process([[quantum]]));
-    slow.port.onmessage({ data: { kind: "flush", partialTick: "pad", id: 1 } });
+    slow.port.onmessage({ data: { kind: "flush", id: 1 } });
     assertEquals(posted.at(-1), { kind: "ack", id: 1 });
     assertEquals(posted.filter(({ kind }) => kind === "frames").at(-1).words[FRAME_WORDS], 4);
     slow.port.onmessage({ data: { kind: "reset", preserveCmvn: true, id: 2 } });
@@ -515,6 +529,8 @@ Deno.test("worklet publishes levels through a mailbox or reusable on-demand snap
     });
     const words = new Int32Array(mailbox);
     const values = new Float32Array(mailbox);
+    acoustic.port.onmessage({ data: { kind: "configure", id: 0 } });
+    assertEquals(posted.at(-1), { kind: "ack", id: 0 });
     assert(acoustic.process([[input]]));
     assertEquals(Atomics.load(words, 0) % 2, 0);
     assertEquals(words[PAIR_START + FRAME_WORDS], 2);

@@ -1,9 +1,9 @@
 #![cfg(feature = "offline")]
 
 use pyoko::{
-    Animator, Dialogue, DialogueEvent, LipSync, Mouth, PartialTick, Persona,
+    Animator, Dialogue, FlushMode, LipSync, Mouth, Persona,
     frontend::Dsp,
-    offline::{Alignment, CompileOptions, Cue, TimedEvent, Viseme, compile},
+    offline::{Alignment, AlignmentEvent, CompileOptions, Cue, TimedEvent, Viseme, compile},
     profile::{Profile, Track, TrackMask},
 };
 use std::process::Command;
@@ -47,7 +47,8 @@ fn zero_lookahead_matches_live_and_exports_three_formats() {
         persona: Persona::Balanced,
         lookahead_ticks: 0,
         tail_ticks: 0,
-        partial_tick: PartialTick::Pad,
+        flush_mode: FlushMode::Pad,
+        ..Default::default()
     };
     let clip = compile(&pcm, 22_050, Dsp, options, Alignment::default()).unwrap();
     let mut live = LipSync::dsp(22_050).unwrap();
@@ -141,7 +142,7 @@ fn alignment_drives_visemes_and_keeps_discrete_transition_times() {
             }],
             events: vec![TimedEvent {
                 at: 0.31,
-                event: DialogueEvent::Interrupt,
+                event: AlignmentEvent::Interrupt,
             }],
         },
     )

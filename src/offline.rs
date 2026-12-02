@@ -3,7 +3,7 @@
 mod export;
 
 use crate::{
-    Animator, AnimatorFrame, DialogueEvent, Frame, LipSync, Parameter, PartialTick, Persona,
+    Animator, AnimatorFrame, DialogueMode, FlushMode, Frame, LipSync, Parameter, Persona,
     frontend::{Frontend, complete_ticks, samples_for_tick},
     rig::{TICK_HZ, TICK_SECONDS},
 };
@@ -13,18 +13,22 @@ use std::{error::Error, path::Path};
 #[derive(Clone, Copy, Debug)]
 pub struct CompileOptions {
     pub persona: Persona,
+    pub input_gain: f32,
+    pub mouth_smoothing: f32,
     pub lookahead_ticks: u8,
     pub tail_ticks: u16,
-    pub partial_tick: PartialTick,
+    pub flush_mode: FlushMode,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             persona: Persona::Balanced,
+            input_gain: 1.0,
+            mouth_smoothing: 0.0,
             lookahead_ticks: 1,
             tail_ticks: 18,
-            partial_tick: PartialTick::Pad,
+            flush_mode: FlushMode::default(),
         }
     }
 }
@@ -63,7 +67,34 @@ const fn full_strength() -> f32 {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TimedEvent {
     pub at: f64,
-    pub event: DialogueEvent,
+    pub event: AlignmentEvent,
+}
+
+/// A dialogue or partner action recorded in an offline alignment.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignmentEvent {
+    Automatic,
+    Listen,
+    Think,
+    Speak,
+    Interrupt,
+    PartnerStarted,
+    PartnerStopped,
+}
+
+impl AlignmentEvent {
+    fn apply(self, animator: &mut Animator) {
+        match self {
+            Self::Automatic => animator.set_dialogue(DialogueMode::Automatic),
+            Self::Listen => animator.set_dialogue(DialogueMode::Listen),
+            Self::Think => animator.set_dialogue(DialogueMode::Think),
+            Self::Speak => animator.set_dialogue(DialogueMode::Speak),
+            Self::Interrupt => animator.set_dialogue(DialogueMode::Interrupt),
+            Self::PartnerStarted => animator.set_partner_speaking(true),
+            Self::PartnerStopped => animator.set_partner_speaking(false),
+        }
+    }
 }
 
 /// Optional transcript, cues, and events for offline animation.
@@ -132,10 +163,12 @@ pub struct AnimationIr {
 }
 
 impl Clip {
+    #[must_use]
     pub fn frames(&self) -> &[AnimatorFrame] {
         &self.frames
     }
 
+    #[must_use]
     pub fn duration_seconds(&self) -> f64 {
         self.frames.last().unwrap().seconds()
     }
@@ -173,7 +206,10 @@ pub fn compile<F: Frontend>(
     options: CompileOptions,
     alignment: Alignment,
 ) -> Result<Clip, Box<dyn Error>> {
-    let mut acoustic = LipSync::with_frontend(sample_rate, frontend)?;
+    let mut acoustic =
+        LipSync::with_frontend(sample_rate, frontend)?.with_input_gain(options.input_gain)?;
+    let mut performance =
+        Animator::new(options.persona).with_mouth_smoothing(options.mouth_smoothing)?;
     if pcm.is_empty() {
         return Err(CompileError("PCM is empty").into());
     }
@@ -184,17 +220,16 @@ pub fn compile<F: Frontend>(
     alignment.validate(source_seconds)?;
     let complete = complete_ticks(pcm.len() as u64, sample_rate);
     let boundary = samples_for_tick(complete, sample_rate) as usize;
-    let pcm = match options.partial_tick {
-        PartialTick::Pad => pcm,
-        PartialTick::Discard | PartialTick::Keep => &pcm[..boundary],
+    let pcm = match options.flush_mode {
+        FlushMode::Pad => pcm,
+        FlushMode::Discard | FlushMode::Keep => &pcm[..boundary],
     };
     let mut measured = Vec::with_capacity(
         complete as usize + usize::from(boundary != pcm.len()) + usize::from(options.tail_ticks),
     );
     acoustic.push(pcm, |f| measured.push(f));
     acoustic.pad_to_tick(options.tail_ticks, |f| measured.push(f));
-    acoustic.flush(PartialTick::Keep, |f| measured.push(f));
-    let mut performance = Animator::new(options.persona);
+    acoustic.flush(FlushMode::Keep, |f| measured.push(f));
     let mut frames = Vec::with_capacity(measured.len() + 1);
     frames.push(AnimatorFrame::default());
     let mut events = alignment.events.iter().peekable();
@@ -225,7 +260,7 @@ pub fn compile<F: Frontend>(
         }
         let time = (i + 1) as f64 * TICK_SECONDS;
         while events.peek().is_some_and(|event| event.at <= time) {
-            performance.event(events.next().unwrap().event);
+            events.next().unwrap().event.apply(&mut performance);
         }
         let center = time - TICK_SECONDS / 2.0;
         while cues.peek().is_some_and(|cue| cue.end <= center) {

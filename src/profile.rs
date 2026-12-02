@@ -23,14 +23,17 @@ impl TrackMask {
     pub const ALL: Self = Self(7);
     pub const NONE: Self = Self(0);
 
+    #[must_use]
     pub const fn from_bits_truncate(bits: u8) -> Self {
         Self(bits & Self::ALL.0)
     }
 
+    #[must_use]
     pub const fn with(self, track: Track) -> Self {
         Self(self.0 | track as u8)
     }
 
+    #[must_use]
     pub const fn contains(self, track: Track) -> bool {
         self.0 & track as u8 != 0
     }
@@ -93,6 +96,15 @@ pub struct ProfileSpec {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ProfileError(String);
+
+/// The output slice has fewer slots than the profile has destinations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+#[error("profile output requires {required} slots, but the slice has {provided}")]
+pub struct ProfileOutputError {
+    pub required: usize,
+    pub provided: usize,
+}
 
 pub struct Profile {
     mappings: Vec<Mapping>,
@@ -163,13 +175,16 @@ impl Profile {
         })
     }
 
+    #[must_use]
     pub fn mappings(&self) -> &[Mapping] {
         &self.mappings
     }
 
     /// Retargets lip-sync estimates to mouth slots in mapping order.
-    /// Returns false if the slice has fewer slots than the profile has destinations.
-    pub fn apply(&self, frame: Frame, output: &mut [f32]) -> bool {
+    ///
+    /// Returns an error before writing if the slice has fewer slots than the
+    /// profile has destinations. Slots outside the mouth track are left untouched.
+    pub fn apply(&self, frame: Frame, output: &mut [f32]) -> Result<(), ProfileOutputError> {
         let vowels = frame.vowels.map(unit);
         let seal = unit(frame.closure);
         let breath = unit(frame.breath);
@@ -192,13 +207,16 @@ impl Profile {
     }
 
     /// Each destination occupies one output slot, in mapping order.
-    /// Masked slots are left untouched. Returns false if the slice is too short.
+    /// Masked slots are left untouched.
+    ///
+    /// Returns an error before writing if the slice has fewer slots than the
+    /// profile has destinations.
     pub fn apply_animator(
         &self,
         frame: AnimatorFrame,
         mask: TrackMask,
         output: &mut [f32],
-    ) -> bool {
+    ) -> Result<(), ProfileOutputError> {
         self.apply_sources(mask, output, |parameter| frame.get(parameter))
     }
 
@@ -207,9 +225,13 @@ impl Profile {
         mask: TrackMask,
         output: &mut [f32],
         get: impl Fn(Parameter) -> f32,
-    ) -> bool {
-        if output.len() < self.mappings.len() {
-            return false;
+    ) -> Result<(), ProfileOutputError> {
+        let required = self.mappings.len();
+        if output.len() < required {
+            return Err(ProfileOutputError {
+                required,
+                provided: output.len(),
+            });
         }
         let source = |parameter: Parameter| {
             let value = get(parameter);
@@ -251,7 +273,7 @@ impl Profile {
                 }
             }
         }
-        true
+        Ok(())
     }
 
     pub fn live2d() -> Self {

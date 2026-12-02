@@ -62,6 +62,7 @@ impl Parameter {
         "eye_wide",
     ];
 
+    #[must_use]
     pub const fn min(self) -> f32 {
         match self {
             Self::HeadPitch | Self::HeadYaw => -1.0,
@@ -117,10 +118,12 @@ pub struct AnimatorFrame {
 
 impl AnimatorFrame {
     /// Time of this frame's discrete state, in seconds since analysis started.
+    #[must_use]
     pub fn seconds(self) -> f64 {
         self.tick as f64 * TICK_SECONDS
     }
 
+    #[must_use]
     pub fn get(self, parameter: Parameter) -> f32 {
         self.values[parameter as usize]
     }
@@ -137,6 +140,7 @@ impl AnimatorFramePair {
     /// time, typically by rendering one tick behind the audio analysis clock.
     /// The returned tick and sprite come from the previous frame until the current
     /// frame's exact time. The continuous values are interpolated between the two.
+    #[must_use]
     pub fn sample(self, seconds: f64) -> AnimatorFrame {
         let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
         if fraction == 1.0 {

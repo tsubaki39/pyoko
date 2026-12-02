@@ -3,15 +3,15 @@ import {
   controlError,
   createAnimatorFrame,
   createFrame,
-  DialogueEvent,
+  DialogueMode,
   encodeEmotion,
   Frontend,
   Persona,
   PROTOCOL_VERSION,
   resolveEnum,
+  resolveFlushMode,
   resolveInputGain,
   resolveMouthSmoothing,
-  resolvePartialTick,
   resolveTick,
   validateSampleRate,
   WORKLET_LAYOUT,
@@ -79,10 +79,10 @@ class LipSync {
   #batchFloats;
   #count = 0;
 
-  constructor(api, handle, sampleRate, inputGain) {
+  constructor(api, handle, inputGain) {
     this.#api = api;
     this.#handle = handle;
-    this.#sampleRate = sampleRate;
+    this.#sampleRate = api.stream_sample_rate(handle);
     this.#lookahead = api.stream_lookahead_ticks(handle);
     this.#call("stream_set_input_gain", inputGain);
   }
@@ -103,8 +103,12 @@ class LipSync {
     return this.#handle === 0;
   }
 
-  #syncViews() {
+  #check() {
     if (this.disposed) throw new Error("Pyoko stream has been disposed");
+  }
+
+  #syncViews() {
+    this.#check();
     const api = this.#api;
     const buffer = api.memory.buffer;
     if (this.#buffer === buffer) return;
@@ -140,8 +144,8 @@ class LipSync {
     return this.#count = this.#call("stream_push", count);
   }
 
-  flushPcm(partialTick = "keep") {
-    return this.#count = this.#call("stream_flush", resolvePartialTick(partialTick));
+  flushPcm(flushMode) {
+    return this.#count = this.#call("stream_flush", resolveFlushMode(flushMode));
   }
 
   readFrame(index, frame = createFrame()) {
@@ -170,8 +174,8 @@ class LipSync {
     return frames;
   }
 
-  flush({ partialTick } = {}) {
-    const emitted = this.flushPcm(partialTick);
+  flush({ flushMode } = {}) {
+    const emitted = this.flushPcm(flushMode);
     return Array.from({ length: emitted }, (_, i) => this.readFrame(i));
   }
 
@@ -191,13 +195,15 @@ class LipSync {
   }
 
   #call(operation, value) {
-    if (this.disposed) throw new Error("Pyoko stream has been disposed");
+    this.#check();
     const status = this.#api[operation](this.#handle, value);
     if (status < 0) throw new Error("Invalid Pyoko stream operation");
     return status;
   }
 
   configure({ inputGain } = {}) {
+    this.#check();
+    if (inputGain === undefined) return;
     this.#call("stream_set_input_gain", resolveInputGain(inputGain));
   }
 
@@ -262,6 +268,11 @@ class Animator {
       this.#input[9] = lipSync.level;
       this.#api.animator_step(this.#handle, tick >>> 0, Math.floor(tick / 0x100000000));
     }
+    return this.read(frame);
+  }
+
+  read(frame = createAnimatorFrame()) {
+    this.#syncViews();
     return writeAnimatorWordSlice(this.#words, this.#floats, ANIMATOR_FRAME_WORDS, frame);
   }
 
@@ -278,23 +289,25 @@ class Animator {
   }
 
   setDialogue(mode, tick) {
-    this.#call("animator_event", resolveEnum(mode, DialogueEvent, "dialogue"), resolveTick(tick));
-  }
-
-  setPartnerSpeaking(speaking, tick) {
     this.#call(
-      "animator_event",
-      speaking ? DialogueEvent.partnerStarted : DialogueEvent.partnerStopped,
+      "animator_set_dialogue",
+      resolveEnum(mode, DialogueMode, "dialogue mode"),
       resolveTick(tick),
     );
   }
 
+  setPartnerSpeaking(speaking, tick) {
+    this.#call("animator_set_partner_speaking", Boolean(speaking), resolveTick(tick));
+  }
+
   setEmotion(emotion, tick) {
     const { warmth, tension, surprise } = encodeEmotion(emotion);
-    this.#call("animator_emotion", warmth, tension, surprise, resolveTick(tick));
+    this.#call("animator_set_emotion", warmth, tension, surprise, resolveTick(tick));
   }
 
   configure({ mouthSmoothing } = {}) {
+    this.#check();
+    if (mouthSmoothing === undefined) return;
     this.#call("animator_set_mouth_smoothing", resolveMouthSmoothing(mouthSmoothing));
   }
 
@@ -317,7 +330,7 @@ class Animator {
 export function createLipSync(wasm, options) {
   const gain = resolveInputGain(options.inputGain);
   const api = apiFor(wasm);
-  return new LipSync(api, createHandle(api, options), options.sampleRate, gain);
+  return new LipSync(api, createHandle(api, options), gain);
 }
 
 export function createAnimator(wasm, { persona = "balanced", mouthSmoothing } = {}) {
@@ -331,7 +344,7 @@ export function analyzeAudio(wasm, pcm, options) {
   const stream = createLipSync(wasm, options);
   try {
     const frames = stream.push(pcm);
-    frames.push(...stream.flush({ partialTick: options.partialTick ?? "pad" }));
+    frames.push(...stream.flush({ flushMode: options.flushMode }));
     return frames;
   } finally {
     stream.dispose();

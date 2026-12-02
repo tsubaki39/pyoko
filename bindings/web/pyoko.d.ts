@@ -29,13 +29,13 @@ export type {
   DialogueMode,
   DialogueState,
   Emotion,
+  FlushMode,
   FlushOptions,
   Frame,
   InputTuning,
   LipSyncValues,
   MouthShape,
   ParameterName,
-  PartialTick,
   Persona,
   ProfileOptions,
   ProfileSpec,
@@ -56,6 +56,7 @@ export interface LipSyncOptions extends AudioOptions {
 
 export interface LipSync extends EventTarget, AsyncDisposable {
   readonly node: AudioWorkletNode;
+  readonly sampleRate: number;
   readonly disposed: boolean;
   readonly lookaheadTicks: number;
   attach(source: AudioNode | MediaStream): () => void;
@@ -63,7 +64,7 @@ export interface LipSync extends EventTarget, AsyncDisposable {
   read(into?: Frame): Frame;
   /** Interpolate the latest pair at caller-selected, stream-relative seconds. */
   sample(seconds: number, into?: Frame): Frame;
-  configure(tuning: InputTuning): Promise<void>;
+  configure(tuning?: InputTuning): Promise<void>;
   flush(options?: FlushOptions): Promise<void>;
   reset(options?: ResetOptions): Promise<void>;
   dispose(): Promise<void>;

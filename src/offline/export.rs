@@ -144,7 +144,9 @@ impl Clip {
         }
         let mut output = vec![0.0; profile.mappings().len()];
         for &frame in &self.frames {
-            profile.apply_animator(frame, mask, &mut output);
+            profile
+                .apply_animator(frame, mask, &mut output)
+                .expect("output has one slot per profile mapping");
             for (i, track) in &mut tracks {
                 track.values.push(output[*i]);
             }

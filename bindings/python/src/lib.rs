@@ -4,21 +4,29 @@ use pyo3::{
     buffer::PyUntypedBuffer,
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::PyDict,
+    types::{PyBytes, PyDict, PyMemoryView, PyTuple},
 };
 use pyoko::{
-    Cmvn, Dialogue, DialogueEvent, Emotion, Mouth, Parameter, PartialTick, Persona,
+    Cmvn, Dialogue, DialogueMode, Emotion, FlushMode, Mouth, Parameter, Persona,
     frontend::{Dsp, Frontend, Micro},
     profile::{Track, TrackMask},
 };
 
 type Estimator = Box<dyn Frontend + Send + Sync>;
 
-fn load_frontend(frontend: &str, weights: Option<&[u8]>) -> PyResult<Estimator> {
+fn load_frontend(frontend: &str, weights: Option<&Bound<'_, PyAny>>) -> PyResult<Estimator> {
     match (frontend, weights) {
-        ("micro", Some(weights)) => Micro::from_bytes(weights)
-            .map(|micro| Box::new(micro) as Estimator)
-            .map_err(|err| PyValueError::new_err(err.to_string())),
+        ("micro", Some(weights)) => {
+            let bytes = match weights.cast::<PyBytes>() {
+                Ok(bytes) => bytes.clone(),
+                Err(_) => PyMemoryView::from(weights)?
+                    .call_method0("tobytes")?
+                    .cast_into::<PyBytes>()?,
+            };
+            Micro::from_bytes(bytes.as_bytes())
+                .map(|micro| Box::new(micro) as Estimator)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        }
         ("micro", None) => Ok(Box::new(Micro::default())),
         ("dsp", None) => Ok(Box::new(Dsp)),
         ("dsp", Some(_)) => Err(PyValueError::new_err(
@@ -37,13 +45,13 @@ fn parse_persona(persona: &str) -> PyResult<Persona> {
     }
 }
 
-fn partial_tick(value: &str) -> PyResult<PartialTick> {
+fn flush_mode(value: &str) -> PyResult<FlushMode> {
     match value {
-        "keep" => Ok(PartialTick::Keep),
-        "pad" => Ok(PartialTick::Pad),
-        "discard" => Ok(PartialTick::Discard),
+        "keep" => Ok(FlushMode::Keep),
+        "pad" => Ok(FlushMode::Pad),
+        "discard" => Ok(FlushMode::Discard),
         _ => Err(PyValueError::new_err(
-            "partial_tick must be 'keep', 'pad' or 'discard'",
+            "flush_mode must be 'pad', 'keep' or 'discard'",
         )),
     }
 }
@@ -69,26 +77,19 @@ fn pcm_samples(py: Python<'_>, pcm: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     }
 }
 
-fn dialogue_event(mode: &str) -> PyResult<DialogueEvent> {
+fn dialogue_mode(mode: &str) -> PyResult<DialogueMode> {
     match mode {
-        "automatic" => Ok(DialogueEvent::Automatic),
-        "listen" => Ok(DialogueEvent::Listen),
-        "think" => Ok(DialogueEvent::Think),
-        "speak" => Ok(DialogueEvent::Speak),
-        "interrupt" => Ok(DialogueEvent::Interrupt),
+        "automatic" => Ok(DialogueMode::Automatic),
+        "listen" => Ok(DialogueMode::Listen),
+        "think" => Ok(DialogueMode::Think),
+        "speak" => Ok(DialogueMode::Speak),
+        "interrupt" => Ok(DialogueMode::Interrupt),
         _ => Err(PyValueError::new_err("unknown dialogue mode")),
     }
 }
 
-fn partner_event(speaking: bool) -> DialogueEvent {
-    if speaking {
-        DialogueEvent::PartnerStarted
-    } else {
-        DialogueEvent::PartnerStopped
-    }
-}
-
-#[pyclass(frozen, module = "pyoko")]
+#[pyclass(frozen, eq, module = "pyoko")]
+#[derive(PartialEq)]
 struct Frame(pyoko::Frame);
 
 #[pymethods]
@@ -170,11 +171,33 @@ struct LipSync(pyoko::LipSync<Estimator>);
 #[pymethods]
 impl LipSync {
     #[new]
-    #[pyo3(signature = (sample_rate, *, frontend = "micro", weights = None))]
-    fn new(sample_rate: u32, frontend: &str, weights: Option<&[u8]>) -> PyResult<Self> {
-        pyoko::LipSync::with_frontend(sample_rate, load_frontend(frontend, weights)?)
+    #[pyo3(signature = (sample_rate, *, frontend = "micro", weights = None, input_gain = 1.0))]
+    fn new(
+        sample_rate: u32,
+        frontend: &str,
+        weights: Option<&Bound<'_, PyAny>>,
+        input_gain: f32,
+    ) -> PyResult<Self> {
+        let stream = pyoko::LipSync::with_frontend(sample_rate, load_frontend(frontend, weights)?)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        stream
+            .with_input_gain(input_gain)
             .map(Self)
             .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
+    #[pyo3(signature = (*, input_gain = None))]
+    fn configure(&mut self, input_gain: Option<f32>) -> PyResult<()> {
+        if let Some(value) = input_gain {
+            self.0
+                .set_input_gain(value)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> Frame {
+        Frame(self.0.read())
     }
 
     fn __repr__(&self) -> String {
@@ -208,12 +231,12 @@ impl LipSync {
         }))
     }
 
-    #[pyo3(signature = (*, partial_tick = "keep"))]
-    fn flush(&mut self, py: Python<'_>, partial_tick: &str) -> PyResult<Vec<Frame>> {
-        let partial = self::partial_tick(partial_tick)?;
+    #[pyo3(signature = (*, flush_mode = "pad"))]
+    fn flush(&mut self, py: Python<'_>, flush_mode: &str) -> PyResult<Vec<Frame>> {
+        let mode = self::flush_mode(flush_mode)?;
         Ok(py.detach(|| {
             let mut frames = Vec::new();
-            self.0.flush(partial, |frame| frames.push(Frame(frame)));
+            self.0.flush(mode, |frame| frames.push(Frame(frame)));
             frames
         }))
     }
@@ -225,7 +248,8 @@ impl LipSync {
 }
 
 /// A snapshot of the canonical weights and sprite state.
-#[pyclass(frozen, module = "pyoko")]
+#[pyclass(frozen, eq, module = "pyoko")]
+#[derive(PartialEq)]
 struct AnimatorFrame(pyoko::AnimatorFrame);
 
 #[pymethods]
@@ -296,25 +320,29 @@ impl AnimatorFrame {
 #[pyclass(module = "pyoko")]
 struct Animator(pyoko::Animator);
 
-impl Animator {
-    fn apply_event(&mut self, event: DialogueEvent, tick: Option<u64>) -> PyResult<()> {
-        if let Some(tick) = tick {
-            self.0
-                .event_at(tick, event)
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        } else {
-            self.0.event(event);
-        }
-        Ok(())
-    }
-}
-
 #[pymethods]
 impl Animator {
     #[new]
-    #[pyo3(signature = (*, persona = "balanced"))]
-    fn new(persona: &str) -> PyResult<Self> {
-        Ok(Self(pyoko::Animator::new(parse_persona(persona)?)))
+    #[pyo3(signature = (*, persona = "balanced", mouth_smoothing = 0.0))]
+    fn new(persona: &str, mouth_smoothing: f32) -> PyResult<Self> {
+        pyoko::Animator::new(parse_persona(persona)?)
+            .with_mouth_smoothing(mouth_smoothing)
+            .map(Self)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
+    #[pyo3(signature = (*, mouth_smoothing = None))]
+    fn configure(&mut self, mouth_smoothing: Option<f32>) -> PyResult<()> {
+        if let Some(value) = mouth_smoothing {
+            self.0
+                .set_mouth_smoothing(value)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> AnimatorFrame {
+        AnimatorFrame(self.0.read())
     }
 
     fn step(&mut self, acoustic: &Frame) -> AnimatorFrame {
@@ -322,7 +350,7 @@ impl Animator {
     }
 
     fn sample(&self, seconds: f64) -> AnimatorFrame {
-        AnimatorFrame(self.0.frames().sample(seconds))
+        AnimatorFrame(self.0.sample(seconds))
     }
 
     fn __repr__(&self) -> String {
@@ -339,12 +367,27 @@ impl Animator {
 
     #[pyo3(signature = (mode, *, tick = None))]
     fn set_dialogue(&mut self, mode: &str, tick: Option<u64>) -> PyResult<()> {
-        self.apply_event(dialogue_event(mode)?, tick)
+        let mode = dialogue_mode(mode)?;
+        if let Some(tick) = tick {
+            return self
+                .0
+                .set_dialogue_at(tick, mode)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()));
+        }
+        self.0.set_dialogue(mode);
+        Ok(())
     }
 
     #[pyo3(signature = (speaking, *, tick = None))]
     fn set_partner_speaking(&mut self, speaking: bool, tick: Option<u64>) -> PyResult<()> {
-        self.apply_event(partner_event(speaking), tick)
+        if let Some(tick) = tick {
+            return self
+                .0
+                .set_partner_speaking_at(tick, speaking)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()));
+        }
+        self.0.set_partner_speaking(speaking);
+        Ok(())
     }
 
     #[pyo3(signature = (*, warmth = 0.0, tension = 0.0, surprise = 0.0, tick = None))]
@@ -412,6 +455,18 @@ impl Profile {
         format!("Profile(destinations={destinations})")
     }
 
+    #[getter]
+    fn ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let ids: Vec<_> = self
+            .profile
+            .mappings()
+            .iter()
+            .filter(|mapping| self.mask.contains(mapping.track))
+            .map(|mapping| mapping.id.as_str())
+            .collect();
+        PyTuple::new(py, ids)
+    }
+
     #[staticmethod]
     #[pyo3(signature = (*, tracks = None))]
     fn live2d(tracks: Option<Vec<String>>) -> PyResult<Self> {
@@ -443,11 +498,14 @@ impl Profile {
         let mappings = self.profile.mappings();
         let mut values = vec![0.0; mappings.len()];
         let lip_sync = if let Ok(frame) = frame.cast::<Frame>() {
-            self.profile.apply(frame.get().0, &mut values);
+            self.profile
+                .apply(frame.get().0, &mut values)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
             true
         } else if let Ok(frame) = frame.cast::<AnimatorFrame>() {
             self.profile
-                .apply_animator(frame.get().0, self.mask, &mut values);
+                .apply_animator(frame.get().0, self.mask, &mut values)
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
             false
         } else {
             return Err(PyTypeError::new_err("expected a Frame or AnimatorFrame"));

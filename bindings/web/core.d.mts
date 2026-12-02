@@ -56,11 +56,11 @@ export function createFrame(): Frame;
 export function createAnimatorFrame(): AnimatorFrame;
 
 export interface InputTuning {
-  inputGain?: number;
+  inputGain?: number | undefined;
 }
 
 export interface AnimatorTuning {
-  mouthSmoothing?: number;
+  mouthSmoothing?: number | undefined;
 }
 
 export interface Emotion {
@@ -79,11 +79,11 @@ export interface AnimatorOptions extends AnimatorTuning {
   persona?: Persona;
 }
 
-export type PartialTick = "keep" | "pad" | "discard";
+export type FlushMode = "pad" | "keep" | "discard";
 
 export interface FlushOptions {
-  /** Defaults to "keep", which retains partial PCM. */
-  partialTick?: PartialTick;
+  /** Defaults to "pad", which pads an incomplete final tick with silence. */
+  flushMode?: FlushMode;
 }
 
 export interface ResetOptions {
@@ -109,11 +109,11 @@ export interface LipSync extends Disposable {
   readonly batchWords: Int32Array;
   /** Returns the number of frames written to the start of the batch view. */
   pushPcm(count: number): number;
-  flushPcm(partialTick?: PartialTick): number;
+  flushPcm(flushMode?: FlushMode): number;
   readFrame(index: number, into?: Frame): Frame;
   read(into?: Frame): Frame;
   sample(seconds: number, into?: Frame): Frame;
-  configure(tuning: InputTuning): void;
+  configure(tuning?: InputTuning): void;
   push(pcm: Float32Array): Frame[];
   flush(options?: FlushOptions): Frame[];
   reset(options?: ResetOptions): void;
@@ -127,11 +127,12 @@ export interface Animator extends Disposable {
    * the source restarts its clock. Zero, repeated and older ticks leave state unchanged.
    */
   step(lipSync: LipSyncValues, into?: AnimatorFrame): AnimatorFrame;
+  read(into?: AnimatorFrame): AnimatorFrame;
   sample(seconds: number, into?: AnimatorFrame): AnimatorFrame;
   setDialogue(mode: DialogueMode, tick?: number): void;
   setPartnerSpeaking(speaking: boolean, tick?: number): void;
   setEmotion(emotion?: Emotion, tick?: number): void;
-  configure(tuning: AnimatorTuning): void;
+  configure(tuning?: AnimatorTuning): void;
   reset(): void;
   dispose(): void;
 }

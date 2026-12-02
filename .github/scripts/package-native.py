@@ -61,22 +61,27 @@ int main(void) {
         return 1;
     }
 
-    float pcm[480] = {0};
+    float pcm[240] = {0};
     PyokoFrame frame = {0};
     PyokoAnimatorFrame animated = {0};
     PyokoEmotion emotion = {0};
-    PyokoAnimator *animator = pyoko_animator_create(PYOKO_PERSONA_BALANCED, NULL);
-    PyokoProfile *profile = pyoko_profile_create(PYOKO_PROFILE_KIND_LIVE2D);
+    PyokoAnimatorConfig animation = {0};
+    PyokoAnimator *animator = pyoko_animator_create(&animation, NULL);
+    PyokoStatus profile_status = PYOKO_STATUS_INVALID_ARGUMENT;
+    PyokoProfile *profile = pyoko_profile_create(PYOKO_PROFILE_KIND_LIVE2D, &profile_status);
     const char *id = pyoko_profile_id(profile, 0);
     int ok = animator != NULL && id != NULL && strcmp(id, "ParamMouthOpenY") == 0
+        && profile_status == PYOKO_STATUS_OK
         && strcmp(pyoko_status_message(status), "success") == 0
         && strcmp(pyoko_status_message(UINT32_MAX), "unknown status") == 0
         && pyoko_sample_rate(stream) == 48000
-        && pyoko_push(stream, pcm, 480, NULL, NULL) == PYOKO_STATUS_OK
-        && pyoko_flush(stream, PYOKO_PARTIAL_TICK_KEEP, NULL, NULL) == PYOKO_STATUS_OK
-        && pyoko_sample(stream, 1.0, &frame) == PYOKO_STATUS_OK && frame.tick == 1
-        && pyoko_animator_emotion(animator, emotion) == PYOKO_STATUS_OK
+        && pyoko_set_input_gain(stream, 1.0f) == PYOKO_STATUS_OK
+        && pyoko_push(stream, pcm, 240, NULL, NULL) == PYOKO_STATUS_OK
+        && pyoko_flush(stream, PYOKO_FLUSH_MODE_PAD, NULL, NULL) == PYOKO_STATUS_OK
+        && pyoko_read(stream, &frame) == PYOKO_STATUS_OK && frame.tick == 1
+        && pyoko_animator_set_emotion(animator, emotion) == PYOKO_STATUS_OK
         && pyoko_animator_step(animator, &frame, &animated) == PYOKO_STATUS_OK
+        && pyoko_animator_read(animator, &animated) == PYOKO_STATUS_OK
         && animated.tick == frame.tick;
     size_t mapped_len = pyoko_profile_count(profile);
     float *mapped = (float *)calloc(mapped_len, sizeof *mapped);

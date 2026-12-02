@@ -4,8 +4,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 
 use pyoko::{
-    Animator, AnimatorFrame, Cmvn, ControlError, DialogueEvent, Emotion, Frame, LipSync,
-    PartialTick, Persona, SampleRateError,
+    Animator, AnimatorFrame, Cmvn, ControlError, DialogueMode, Emotion, FlushMode, Frame, LipSync,
+    Persona, ProfileOutputError, SampleRateError,
     frontend::{Dsp, Frontend, Micro},
     profile::{Profile, TrackMask},
 };
@@ -17,13 +17,21 @@ pub use pyoko::rig::PARAMETER_COUNT as PYOKO_PARAMETER_COUNT;
 #[cfg(feature = "training")]
 pub const PYOKO_FEATURE_COUNT: usize = FEATURE_COUNT;
 
+/// cbindgen:no-export
 pub type PyokoFrontend = u32;
+/// cbindgen:no-export
 pub type PyokoPersona = u32;
-pub type PyokoPartialTick = u32;
-pub type PyokoEvent = u32;
+/// cbindgen:no-export
+pub type PyokoFlushMode = u32;
+/// cbindgen:no-export
+pub type PyokoDialogueMode = u32;
+/// cbindgen:no-export
 pub type PyokoDialogue = u32;
+/// cbindgen:no-export
 pub type PyokoMouth = u32;
+/// cbindgen:no-export
 pub type PyokoProfileKind = u32;
+/// cbindgen:no-export
 pub type PyokoTrack = u32;
 
 type Estimator = Box<dyn Frontend + Send + Sync>;
@@ -43,19 +51,21 @@ pub enum PyokoStatus {
     InvalidArgument = 6,
     ControlLate = 7,
     ControlQueueFull = 8,
+    InvalidProfileKind = 9,
+    InvalidProfile = 10,
 }
 
 #[unsafe(no_mangle)]
 /// Returns the native ABI version used by this library.
 pub extern "C" fn pyoko_abi_version() -> u32 {
-    5
+    7
 }
 
 unsafe fn report_creation<T>(result: Result<T, PyokoStatus>, status: *mut PyokoStatus) -> *mut T {
     if !status.is_null() {
         unsafe { status.write(result.as_ref().err().copied().unwrap_or(PyokoStatus::Ok)) };
     }
-    result.map_or(std::ptr::null_mut(), |value| Box::into_raw(Box::new(value)))
+    result.map_or(null_mut(), |value| Box::into_raw(Box::new(value)))
 }
 
 /// Returns a static, NUL-terminated English description, including for unknown status codes.
@@ -72,12 +82,14 @@ pub extern "C" fn pyoko_status_message(status: u32) -> *const c_char {
         x if x == PyokoStatus::InvalidArgument as u32 => c"invalid argument",
         x if x == PyokoStatus::ControlLate as u32 => c"the control tick has already been emitted",
         x if x == PyokoStatus::ControlQueueFull as u32 => c"the animation control queue is full",
+        x if x == PyokoStatus::InvalidProfileKind as u32 => c"invalid profile kind",
+        x if x == PyokoStatus::InvalidProfile as u32 => c"invalid retargeting profile",
         _ => c"unknown status",
     }
     .as_ptr()
 }
 
-/// Zero initialization selects the bundled Micro frontend at 16 kHz.
+/// Zero initialization selects the bundled Micro frontend at 16 kHz and unity gain.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct PyokoConfig {
@@ -87,6 +99,10 @@ pub struct PyokoConfig {
     /// Optional PYKO model bytes. When absent, set both weights and weights_len to 0.
     pub weights: *const c_void,
     pub weights_len: usize,
+    /// PCM multiplier from 0 to 16. A zero-initialized field uses unity gain.
+    pub input_gain: f32,
+    /// Set true to use an explicit gain of zero (mute).
+    pub has_input_gain: bool,
 }
 
 impl PyokoConfig {
@@ -118,9 +134,16 @@ impl PyokoConfig {
             (1, false, _) => return Err(PyokoStatus::InvalidArgument),
             _ => return Err(PyokoStatus::InvalidFrontend),
         };
+        let gain = if self.input_gain == 0.0 && !self.has_input_gain {
+            1.0
+        } else {
+            self.input_gain
+        };
         LipSync::with_frontend(rate, frontend)
+            .map_err(|_| PyokoStatus::InvalidSampleRate)?
+            .with_input_gain(gain)
             .map(Pyoko)
-            .map_err(|_| PyokoStatus::InvalidSampleRate)
+            .map_err(|_| PyokoStatus::InvalidArgument)
     }
 }
 
@@ -222,15 +245,6 @@ unsafe fn with_pcm<T>(
     PyokoStatus::Ok
 }
 
-fn partial_tick(value: PyokoPartialTick) -> Option<PartialTick> {
-    match value {
-        0 => Some(PartialTick::Keep),
-        1 => Some(PartialTick::Pad),
-        2 => Some(PartialTick::Discard),
-        _ => None,
-    }
-}
-
 fn cmvn_mode(preserve: bool) -> Cmvn {
     if preserve {
         Cmvn::Preserve
@@ -239,19 +253,18 @@ fn cmvn_mode(preserve: bool) -> Cmvn {
     }
 }
 
-unsafe fn write_sample<T, U>(
+unsafe fn write_frame<T, U>(
     handle: *const T,
-    seconds: f64,
     output: *mut U,
-    sample: impl FnOnce(&T, f64) -> U,
+    frame: impl FnOnce(&T) -> U,
 ) -> PyokoStatus {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return PyokoStatus::InvalidArgument;
     };
-    if output.is_null() || !seconds.is_finite() {
+    if output.is_null() {
         return PyokoStatus::InvalidArgument;
     }
-    unsafe { output.write(sample(handle, seconds)) };
+    unsafe { output.write(frame(handle)) };
     PyokoStatus::Ok
 }
 
@@ -280,7 +293,21 @@ pub unsafe extern "C" fn pyoko_sample_rate(handle: *const Pyoko) -> u32 {
     unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.sample_rate())
 }
 
-/// An optional callback receives each newly emitted tick. Pass NULL to sample later.
+/// Sets the PCM multiplier applied before analysis. Zero mutes the stream.
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_set_input_gain(handle: *mut Pyoko, gain: f32) -> PyokoStatus {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return PyokoStatus::InvalidArgument;
+    };
+    if handle.0.set_input_gain(gain).is_err() {
+        return PyokoStatus::InvalidArgument;
+    }
+    PyokoStatus::Ok
+}
+
+/// An optional callback receives each newly emitted tick. Pass NULL to read later.
 /// # Safety
 /// The handle must be live and exclusively accessible. Data must be readable
 /// for len floats, or may be NULL when len is zero. If provided, the callback
@@ -304,20 +331,21 @@ pub unsafe extern "C" fn pyoko_push(
     }
 }
 
+/// Drains the stream. PYOKO_FLUSH_MODE_PAD (0) pads an incomplete final tick.
 /// # Safety
 /// The handle must be live and exclusively accessible. An optional callback
 /// must not access the handle while flush is in progress.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_flush(
     handle: *mut Pyoko,
-    partial: PyokoPartialTick,
+    mode: PyokoFlushMode,
     emit: PyokoFrameEmit,
     user: *mut c_void,
 ) -> PyokoStatus {
-    let (Some(handle), Some(partial)) = (unsafe { handle.as_mut() }, partial_tick(partial)) else {
+    let (Some(handle), Ok(mode)) = (unsafe { handle.as_mut() }, FlushMode::try_from(mode)) else {
         return PyokoStatus::InvalidArgument;
     };
-    handle.0.flush(partial, |frame| {
+    handle.0.flush(mode, |frame| {
         if let Some(emit) = emit {
             unsafe { emit(user, &frame.into()) };
         }
@@ -336,19 +364,26 @@ pub unsafe extern "C" fn pyoko_reset(handle: *mut Pyoko, preserve_cmvn: bool) ->
     PyokoStatus::Ok
 }
 
+/// Copies the latest frame, or the tick-zero frame before any audio is emitted.
 /// # Safety
 /// The handle must be live. Output must be writable for one frame and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_read(handle: *const Pyoko, output: *mut PyokoFrame) -> PyokoStatus {
+    unsafe { write_frame(handle, output, |handle| handle.0.read().into()) }
+}
+
+/// # Safety
+/// The handle and output follow the rules of pyoko_read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_sample(
     handle: *const Pyoko,
     seconds: f64,
     output: *mut PyokoFrame,
 ) -> PyokoStatus {
-    unsafe {
-        write_sample(handle, seconds, output, |handle, seconds| {
-            handle.0.sample(seconds).into()
-        })
+    if !seconds.is_finite() {
+        return PyokoStatus::InvalidArgument;
     }
+    unsafe { write_frame(handle, output, |handle| handle.0.sample(seconds).into()) }
 }
 
 #[repr(C)]
@@ -393,17 +428,51 @@ impl From<PyokoEmotion> for Emotion {
     }
 }
 
+/// Zero initialization selects the balanced persona with mouth smoothing disabled.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PyokoAnimatorConfig {
+    pub persona: PyokoPersona,
+    /// Time constant in seconds from 0 to 1. Zero disables smoothing.
+    pub mouth_smoothing: f32,
+}
+
+/// Creates an animator. NULL config selects the defaults. Status is optional.
 /// # Safety
-/// A non-null status pointer must be aligned and writable.
+/// A non-null config must be aligned and readable. A non-null status pointer
+/// must be aligned, writable and disjoint from the config.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_animator_create(
-    persona: PyokoPersona,
+    config: *const PyokoAnimatorConfig,
     status: *mut PyokoStatus,
 ) -> *mut PyokoAnimator {
-    let result = Persona::try_from(persona)
-        .map(|persona| PyokoAnimator(Animator::new(persona)))
-        .map_err(|_| PyokoStatus::InvalidPersona);
+    let config = unsafe { config.as_ref() }.copied().unwrap_or_default();
+    let result = Persona::try_from(config.persona)
+        .map_err(|_| PyokoStatus::InvalidPersona)
+        .and_then(|persona| {
+            Animator::new(persona)
+                .with_mouth_smoothing(config.mouth_smoothing)
+                .map(PyokoAnimator)
+                .map_err(|_| PyokoStatus::InvalidArgument)
+        });
     unsafe { report_creation(result, status) }
+}
+
+/// Sets the mouth smoothing time constant in seconds. Zero disables smoothing.
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_animator_set_mouth_smoothing(
+    handle: *mut PyokoAnimator,
+    seconds: f32,
+) -> PyokoStatus {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return PyokoStatus::InvalidArgument;
+    };
+    if handle.0.set_mouth_smoothing(seconds).is_err() {
+        return PyokoStatus::InvalidArgument;
+    }
+    PyokoStatus::Ok
 }
 
 /// # Safety
@@ -425,51 +494,75 @@ pub unsafe extern "C" fn pyoko_animator_step(
     input: *const PyokoFrame,
     output: *mut PyokoAnimatorFrame,
 ) -> PyokoStatus {
-    let (Some(handle), Some(input), Some(output)) = (
-        unsafe { handle.as_mut() },
-        unsafe { input.as_ref() },
-        unsafe { output.as_mut() },
-    ) else {
+    let (Some(handle), Some(input)) = (unsafe { handle.as_mut() }, unsafe { input.as_ref() })
+    else {
         return PyokoStatus::InvalidArgument;
     };
-    *output = handle.0.step((*input).into()).into();
+    if output.is_null() {
+        return PyokoStatus::InvalidArgument;
+    }
+    unsafe { output.write(handle.0.step((*input).into()).into()) };
     PyokoStatus::Ok
 }
 
+/// Copies the latest animation frame, including the initial tick-zero frame.
 /// # Safety
-/// The handle and output follow the rules of pyoko_sample.
+/// The handle must be live. Output must be writable for one frame and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_animator_read(
+    handle: *const PyokoAnimator,
+    output: *mut PyokoAnimatorFrame,
+) -> PyokoStatus {
+    unsafe { write_frame(handle, output, |handle| handle.0.read().into()) }
+}
+
+/// # Safety
+/// The handle and output follow the rules of pyoko_animator_read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyoko_animator_sample(
     handle: *const PyokoAnimator,
     seconds: f64,
     output: *mut PyokoAnimatorFrame,
 ) -> PyokoStatus {
-    unsafe {
-        write_sample(handle, seconds, output, |handle, seconds| {
-            handle.0.frames().sample(seconds).into()
-        })
+    if !seconds.is_finite() {
+        return PyokoStatus::InvalidArgument;
     }
+    unsafe { write_frame(handle, output, |handle| handle.0.sample(seconds).into()) }
 }
 
 /// # Safety
 /// A non-null handle must be valid and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_animator_event(
+pub unsafe extern "C" fn pyoko_animator_set_dialogue(
     handle: *mut PyokoAnimator,
-    event: PyokoEvent,
+    mode: PyokoDialogueMode,
 ) -> PyokoStatus {
-    let (Some(handle), Ok(event)) = (unsafe { handle.as_mut() }, DialogueEvent::try_from(event))
+    let (Some(handle), Ok(mode)) = (unsafe { handle.as_mut() }, DialogueMode::try_from(mode))
     else {
         return PyokoStatus::InvalidArgument;
     };
-    handle.0.event(event);
+    handle.0.set_dialogue(mode);
+    PyokoStatus::Ok
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_animator_set_partner_speaking(
+    handle: *mut PyokoAnimator,
+    speaking: bool,
+) -> PyokoStatus {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return PyokoStatus::InvalidArgument;
+    };
+    handle.0.set_partner_speaking(speaking);
     PyokoStatus::Ok
 }
 
 /// # Safety
 /// A non-null handle must be valid and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_animator_emotion(
+pub unsafe extern "C" fn pyoko_animator_set_emotion(
     handle: *mut PyokoAnimator,
     emotion: PyokoEmotion,
 ) -> PyokoStatus {
@@ -496,30 +589,46 @@ fn control_status(result: Result<(), ControlError>) -> PyokoStatus {
         Ok(()) => PyokoStatus::Ok,
         Err(ControlError::Late) => PyokoStatus::ControlLate,
         Err(ControlError::Full) => PyokoStatus::ControlQueueFull,
+        Err(_) => PyokoStatus::InvalidArgument,
     }
 }
 
-/// Schedules a dialogue event on a future audio tick.
+/// Schedules a dialogue mode on a future audio tick.
 /// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_animator_event_at(
+pub unsafe extern "C" fn pyoko_animator_set_dialogue_at(
     handle: *mut PyokoAnimator,
     tick: u64,
-    event: PyokoEvent,
+    mode: PyokoDialogueMode,
 ) -> PyokoStatus {
-    let (Some(handle), Ok(event)) = (unsafe { handle.as_mut() }, DialogueEvent::try_from(event))
+    let (Some(handle), Ok(mode)) = (unsafe { handle.as_mut() }, DialogueMode::try_from(mode))
     else {
         return PyokoStatus::InvalidArgument;
     };
-    control_status(handle.0.event_at(tick, event))
+    control_status(handle.0.set_dialogue_at(tick, mode))
+}
+
+/// Schedules a partner speaking change on a future audio tick.
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyoko_animator_set_partner_speaking_at(
+    handle: *mut PyokoAnimator,
+    tick: u64,
+    speaking: bool,
+) -> PyokoStatus {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return PyokoStatus::InvalidArgument;
+    };
+    control_status(handle.0.set_partner_speaking_at(tick, speaking))
 }
 
 /// Schedules an emotion baseline on a future audio tick.
 /// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_animator_emotion_at(
+pub unsafe extern "C" fn pyoko_animator_set_emotion_at(
     handle: *mut PyokoAnimator,
     tick: u64,
     emotion: PyokoEmotion,
@@ -536,39 +645,53 @@ pub struct PyokoProfile {
 }
 
 impl PyokoProfile {
-    fn new(profile: Profile) -> *mut Self {
+    fn new(profile: Profile) -> Result<Self, PyokoStatus> {
         let ids = profile
             .mappings()
             .iter()
             .map(|m| CString::new(m.id.as_str()))
-            .collect::<Result<_, _>>();
-        match ids {
-            Ok(ids) => Box::into_raw(Box::new(Self { profile, ids })),
-            Err(_) => null_mut(),
-        }
+            .collect::<Result<_, _>>()
+            .map_err(|_| PyokoStatus::InvalidProfile)?;
+        Ok(Self { profile, ids })
     }
 }
 
+/// Creates a built-in retargeting profile. Status is optional.
+/// # Safety
+/// A non-null status pointer must be aligned and writable.
 #[unsafe(no_mangle)]
-pub extern "C" fn pyoko_profile_create(kind: PyokoProfileKind) -> *mut PyokoProfile {
-    match kind {
+pub unsafe extern "C" fn pyoko_profile_create(
+    kind: PyokoProfileKind,
+    status: *mut PyokoStatus,
+) -> *mut PyokoProfile {
+    let result = match kind {
         0 => PyokoProfile::new(Profile::live2d()),
         1 => PyokoProfile::new(Profile::vrm0()),
         2 => PyokoProfile::new(Profile::vrm1()),
-        _ => null_mut(),
-    }
+        _ => Err(PyokoStatus::InvalidProfileKind),
+    };
+    unsafe { report_creation(result, status) }
 }
 
 /// Loads a profile from UTF-8 JSON. Destination IDs cannot contain NUL.
+/// Status is optional.
 /// # Safety
 /// Non-null JSON must be readable up to and including its terminating NUL.
+/// A non-null status pointer must be aligned, writable and disjoint from JSON.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyoko_profile_from_json(json: *const c_char) -> *mut PyokoProfile {
-    if json.is_null() {
-        return null_mut();
-    }
-    let bytes = unsafe { CStr::from_ptr(json) }.to_bytes();
-    Profile::from_json(bytes).map_or(null_mut(), PyokoProfile::new)
+pub unsafe extern "C" fn pyoko_profile_from_json(
+    json: *const c_char,
+    status: *mut PyokoStatus,
+) -> *mut PyokoProfile {
+    let result = if json.is_null() {
+        Err(PyokoStatus::InvalidArgument)
+    } else {
+        let bytes = unsafe { CStr::from_ptr(json) }.to_bytes();
+        Profile::from_json(bytes)
+            .map_err(|_| PyokoStatus::InvalidProfile)
+            .and_then(PyokoProfile::new)
+    };
+    unsafe { report_creation(result, status) }
 }
 
 /// # Safety
@@ -653,17 +776,21 @@ unsafe fn apply_profile(
     handle: &PyokoProfile,
     output: *mut f32,
     len: usize,
-    apply: impl FnOnce(&Profile, &mut [f32]) -> bool,
+    apply: impl FnOnce(&Profile, &mut [f32]) -> Result<(), ProfileOutputError>,
 ) -> PyokoStatus {
-    let count = handle.ids.len();
-    if len < count || (count != 0 && output.is_null()) {
+    let count = len.min(handle.ids.len());
+    if count != 0 && output.is_null() {
         return PyokoStatus::InvalidArgument;
     }
-    if count != 0 {
-        let output = unsafe { std::slice::from_raw_parts_mut(output, count) };
-        apply(&handle.profile, output);
+    let output = if count == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(output, count) }
+    };
+    match apply(&handle.profile, output) {
+        Ok(()) => PyokoStatus::Ok,
+        Err(_) => PyokoStatus::InvalidArgument,
     }
-    PyokoStatus::Ok
 }
 
 /// Returns the number of rows written, or -1 for invalid input or insufficient output space.
@@ -796,7 +923,11 @@ mod tests {
                 assert!(pyoko_create(&config, &mut status).is_null());
                 assert_eq!(status, expected);
             }
-            assert!(pyoko_animator_create(42, &mut status).is_null());
+            let invalid_persona = PyokoAnimatorConfig {
+                persona: 42,
+                ..Default::default()
+            };
+            assert!(pyoko_animator_create(&invalid_persona, &mut status).is_null());
             assert_eq!(status, PyokoStatus::InvalidPersona);
             assert_eq!(
                 CStr::from_ptr(pyoko_status_message(status as u32)),
@@ -849,6 +980,8 @@ mod tests {
         let user = (&raw mut frames).cast();
         unsafe {
             let stream = pyoko_create(&config, null_mut());
+            assert_eq!(pyoko_read(stream, &mut frame), PyokoStatus::Ok);
+            assert_eq!(frame.tick, 0);
             assert_eq!(
                 pyoko_push(null_mut(), null(), 0, None, null_mut()),
                 PyokoStatus::InvalidArgument
@@ -865,27 +998,34 @@ mod tests {
                 pyoko_push(stream, pcm.as_ptr(), pcm.len(), Some(collect), user),
                 PyokoStatus::Ok
             );
-            assert_eq!(pyoko_flush(stream, 1, Some(collect), user), PyokoStatus::Ok);
+            assert_eq!(pyoko_flush(stream, 0, Some(collect), user), PyokoStatus::Ok);
             assert_eq!(frames.iter().map(|f| f.tick).collect::<Vec<_>>(), [1, 2, 3]);
             assert_eq!(
                 pyoko_push(stream, pcm.as_ptr(), 160, None, null_mut()),
                 PyokoStatus::Ok
             );
-            assert_eq!(pyoko_sample(stream, 1.0, &mut frame), PyokoStatus::Ok);
+            assert_eq!(pyoko_read(stream, &mut frame), PyokoStatus::Ok);
             assert_eq!(frame.tick, 4);
             assert_eq!(
                 pyoko_sample(stream, f64::NAN, &mut frame),
                 PyokoStatus::InvalidArgument
             );
 
-            let animator = pyoko_animator_create(0, null_mut());
-            assert_eq!(pyoko_animator_event_at(animator, 2, 2), PyokoStatus::Ok);
+            let animator = pyoko_animator_create(null(), null_mut());
+            assert_eq!(
+                pyoko_animator_set_dialogue_at(animator, 2, 2),
+                PyokoStatus::Ok
+            );
+            assert_eq!(
+                pyoko_animator_set_partner_speaking_at(animator, 2, true),
+                PyokoStatus::Ok
+            );
             let emotion = PyokoEmotion {
                 surprise: 1.0,
                 ..PyokoEmotion::default()
             };
             assert_eq!(
-                pyoko_animator_emotion_at(animator, 2, emotion),
+                pyoko_animator_set_emotion_at(animator, 2, emotion),
                 PyokoStatus::Ok
             );
             let mut output = PyokoAnimatorFrame::default();
@@ -900,14 +1040,17 @@ mod tests {
             );
             assert_eq!(output.dialogue, 1);
             assert_eq!(
-                pyoko_animator_event_at(animator, 2, 1),
+                pyoko_animator_set_dialogue_at(animator, 2, 1),
                 PyokoStatus::ControlLate
             );
             for tick in 3..67 {
-                assert_eq!(pyoko_animator_event_at(animator, tick, 1), PyokoStatus::Ok);
+                assert_eq!(
+                    pyoko_animator_set_dialogue_at(animator, tick, 1),
+                    PyokoStatus::Ok
+                );
             }
             assert_eq!(
-                pyoko_animator_event_at(animator, 67, 1),
+                pyoko_animator_set_dialogue_at(animator, 67, 1),
                 PyokoStatus::ControlQueueFull
             );
             assert_eq!(
@@ -915,7 +1058,9 @@ mod tests {
                 PyokoStatus::Ok
             );
             assert_eq!(output.tick, 2);
-            let profile = pyoko_profile_create(0);
+            assert_eq!(pyoko_animator_read(animator, &mut output), PyokoStatus::Ok);
+            assert_eq!(output.tick, 2);
+            let profile = pyoko_profile_create(0, null_mut());
             let mut mapped = [-1.0; 32];
             assert_eq!(
                 pyoko_profile_apply_animator(profile, &output, 7, mapped.as_mut_ptr(), 1),
@@ -943,6 +1088,49 @@ mod tests {
     }
 
     #[test]
+    fn gain_configuration_supports_default_and_explicit_mute() {
+        let mut config = PyokoConfig {
+            frontend: 1,
+            ..PyokoConfig::default()
+        };
+        let pcm = [0.1_f32; 320];
+        let mut out = PyokoFrame::default();
+        unsafe {
+            let stream = pyoko_create(&config, null_mut());
+            assert_eq!(
+                pyoko_push(stream, pcm.as_ptr(), pcm.len(), None, null_mut()),
+                PyokoStatus::Ok
+            );
+            assert_eq!(pyoko_read(stream, &mut out), PyokoStatus::Ok);
+            let unity = out.level;
+            assert!(unity > 0.0);
+            pyoko_destroy(stream);
+
+            config.has_input_gain = true;
+            let stream = pyoko_create(&config, null_mut());
+            assert_eq!(
+                pyoko_push(stream, pcm.as_ptr(), pcm.len(), None, null_mut()),
+                PyokoStatus::Ok
+            );
+            assert_eq!(pyoko_read(stream, &mut out), PyokoStatus::Ok);
+            assert_eq!(out.level, 0.0);
+            assert_eq!(pyoko_set_input_gain(stream, 2.0), PyokoStatus::Ok);
+            assert_eq!(
+                pyoko_set_input_gain(stream, f32::NAN),
+                PyokoStatus::InvalidArgument
+            );
+            assert_eq!(pyoko_reset(stream, false), PyokoStatus::Ok);
+            assert_eq!(
+                pyoko_push(stream, pcm.as_ptr(), pcm.len(), None, null_mut()),
+                PyokoStatus::Ok
+            );
+            assert_eq!(pyoko_read(stream, &mut out), PyokoStatus::Ok);
+            assert!(out.level > unity);
+            pyoko_destroy(stream);
+        }
+    }
+
+    #[test]
     fn profile_ids_are_c_strings_and_acoustic_mapping_writes_only_mouth() {
         let mut output = [-1.0; 32];
         let raw = PyokoFrame {
@@ -953,7 +1141,7 @@ mod tests {
             ..PyokoFrame::default()
         };
         unsafe {
-            let live2d = pyoko_profile_create(0);
+            let live2d = pyoko_profile_create(0, null_mut());
             assert_eq!(
                 CStr::from_ptr(pyoko_profile_id(live2d, 0)),
                 c"ParamMouthOpenY"
@@ -967,18 +1155,34 @@ mod tests {
             assert!(output[2..].iter().all(|&value| value == -1.0));
             pyoko_profile_destroy(live2d);
 
-            let vrm0 = pyoko_profile_create(1);
+            let vrm0 = pyoko_profile_create(1, null_mut());
             assert_eq!(CStr::from_ptr(pyoko_profile_id(vrm0, 0)), c"a");
             assert_eq!(CStr::from_ptr(pyoko_profile_id(vrm0, 6)), c"joy");
             pyoko_profile_destroy(vrm0);
 
             let json = cr#"{"mappings":[{"id":"mouth","track":"mouth","terms":[],"offset":0,"min":0,"max":1}]}"#;
-            let custom = pyoko_profile_from_json(json.as_ptr());
+            let mut status = PyokoStatus::InvalidArgument;
+            let custom = pyoko_profile_from_json(json.as_ptr(), &mut status);
+            assert_eq!(status, PyokoStatus::Ok);
             assert_eq!(CStr::from_ptr(pyoko_profile_id(custom, 0)), c"mouth");
             pyoko_profile_destroy(custom);
             let interior = cr#"{"mappings":[{"id":"a\u0000b","track":"mouth","terms":[],"offset":0,"min":0,"max":1}]}"#;
-            assert!(pyoko_profile_from_json(interior.as_ptr()).is_null());
-            assert!(pyoko_profile_from_json(null()).is_null());
+            assert!(pyoko_profile_from_json(interior.as_ptr(), &mut status).is_null());
+            assert_eq!(status, PyokoStatus::InvalidProfile);
+            assert!(pyoko_profile_from_json(c"{".as_ptr(), &mut status).is_null());
+            assert_eq!(status, PyokoStatus::InvalidProfile);
+            assert!(pyoko_profile_from_json(null(), &mut status).is_null());
+            assert_eq!(status, PyokoStatus::InvalidArgument);
+            assert!(pyoko_profile_create(u32::MAX, &mut status).is_null());
+            assert_eq!(status, PyokoStatus::InvalidProfileKind);
+            assert_eq!(
+                CStr::from_ptr(pyoko_status_message(status as u32)),
+                c"invalid profile kind"
+            );
+            let builtin = pyoko_profile_create(2, &mut status);
+            assert_eq!(status, PyokoStatus::Ok);
+            assert!(!builtin.is_null());
+            pyoko_profile_destroy(builtin);
         }
     }
 

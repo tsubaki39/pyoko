@@ -37,6 +37,8 @@ class _PyokoConfig(ctypes.Structure):
         ("frontend", ctypes.c_uint32),
         ("weights", ctypes.c_void_p),
         ("weights_len", ctypes.c_size_t),
+        ("input_gain", ctypes.c_float),
+        ("has_input_gain", ctypes.c_bool),
     ]
 
 
@@ -50,8 +52,8 @@ class RustFrontend:
         self.lib = ctypes.CDLL(str(resolved))
         self.lib.pyoko_abi_version.argtypes = []
         self.lib.pyoko_abi_version.restype = ctypes.c_uint32
-        if self.lib.pyoko_abi_version() != 5:
-            raise RuntimeError(f"{resolved} must use Pyoko C ABI 5")
+        if self.lib.pyoko_abi_version() != 7:
+            raise RuntimeError(f"{resolved} must use Pyoko C ABI 7")
         try:
             extract_features = self.lib.pyoko_extract_features
         except AttributeError as exc:

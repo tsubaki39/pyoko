@@ -29,18 +29,18 @@ cargo add pyoko
 The default `bundled-weights` feature embeds the acoustic model; `LipSync::dsp` provides a weight-free fallback. Enable `profiles` to load custom JSON profiles, or `offline` for file export.
 
 ```rust
-use pyoko::{LipSync, PartialTick, profile::Profile};
+use pyoko::{FlushMode, LipSync, Profile};
 
 let mut lip_sync = LipSync::new(48_000)?;
 let profile = Profile::live2d();
 let mut values = vec![0.0; profile.mappings().len()];
 let mut apply = |frame| {
-    profile.apply(frame, &mut values);
+    profile.apply(frame, &mut values).expect("buffer matches profile");
     // Only mouth slots are updated; apply those to your rig.
 };
 
 lip_sync.push(&pcm, &mut apply);
-lip_sync.flush(PartialTick::Pad, apply);
+lip_sync.flush(FlushMode::Pad, apply);
 ```
 
 Accepts mono audio at 8–192 kHz. Call `flush` at the end of an utterance to drain remaining frames, or `reset` to clear buffered state. Pair with `Animator` and `profile.apply_animator` for full facial and head animation, and `Profile::vrm0()` or `Profile::vrm1()` for VRM.
@@ -102,7 +102,7 @@ import pyoko
 
 lip_sync = pyoko.LipSync(48_000)
 profile = pyoko.Profile.live2d()
-for frame in lip_sync.push(pcm) + lip_sync.flush(partial_tick="pad"):
+for frame in lip_sync.push(pcm) + lip_sync.flush(flush_mode="pad"):
     values = profile.map(frame)
     # Apply the values to your rig.
 ```
@@ -124,7 +124,7 @@ let (mut audio, frames) = connect(LipSync::new(48_000)?);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Feed PCM via `audio.push` / `audio.flush` and read `Res<LipSyncFrames>` in `Update`. Pair with `Animator` in Bevy for facial and head animation.
+Feed PCM via `audio.push` / `audio.flush` and read `Res<LipSyncFrames>` in `Update`, or use `LipSyncReceiver` for per-entity streams. Pair with `Animator` in Bevy for facial and head animation.
 
 ### C / C++
 
@@ -136,7 +136,7 @@ Download `pyoko-c` from [GitHub Releases](https://github.com/tsubaki39/pyoko/rel
 PyokoConfig config = { .sample_rate = 48000 };
 Pyoko *ls = pyoko_create(&config, NULL);
 pyoko_push(ls, pcm, pcm_len, on_frame, user);
-pyoko_flush(ls, PYOKO_PARTIAL_TICK_PAD, on_frame, user);
+pyoko_flush(ls, PYOKO_FLUSH_MODE_PAD, on_frame, user);
 pyoko_destroy(ls);
 ```
 

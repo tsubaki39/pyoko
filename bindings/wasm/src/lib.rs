@@ -4,8 +4,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::ptr::null_mut;
 
 use pyoko_core::{
-    Animator, AnimatorFrame, Cmvn, ControlError, DialogueEvent, Emotion, Frame, LipSync, Parameter,
-    PartialTick, Persona, SampleRateError, TICK_SECONDS,
+    Animator, AnimatorFrame, Cmvn, ControlError, DialogueMode, Emotion, FlushMode, Frame, LipSync,
+    Persona, SampleRateError,
     frontend::{Dsp, Frontend, Micro},
     rig::PARAMETER_COUNT,
 };
@@ -20,7 +20,6 @@ type Estimator = Box<dyn Frontend + Send + Sync>;
 pub struct WasmStream {
     stream: LipSync<Estimator>,
     pcm: [f32; PCM_CAPACITY],
-    input_gain: f32,
     output: Output,
 }
 
@@ -79,7 +78,6 @@ impl WasmStream {
         Box::into_raw(Box::new(Self {
             stream,
             pcm: [0.0; PCM_CAPACITY],
-            input_gain: 1.0,
             output: Output {
                 pair: [0; 2 * ACOUSTIC_WORDS],
                 batch: [0; BATCH_CAPACITY * ACOUSTIC_WORDS],
@@ -91,7 +89,7 @@ impl WasmStream {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn protocol_version() -> u32 {
-    4
+    5
 }
 
 fn staging_layout(len: usize) -> Option<Layout> {
@@ -186,20 +184,22 @@ pub unsafe extern "C" fn stream_lookahead_ticks(handle: *const WasmStream) -> us
 }
 
 /// # Safety
+/// A non-null handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stream_sample_rate(handle: *const WasmStream) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |handle| handle.stream.sample_rate())
+}
+
+/// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stream_push(handle: *mut WasmStream, len: usize) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    let Some(pcm) = handle.pcm.get_mut(..len) else {
+    let Some(pcm) = handle.pcm.get(..len) else {
         return -1;
     };
-    if handle.input_gain != 1.0 {
-        for sample in pcm.iter_mut() {
-            *sample *= handle.input_gain;
-        }
-    }
     let output = &mut handle.output;
     output.count = 0;
     handle.stream.push(pcm, |frame| output.record(frame));
@@ -209,19 +209,16 @@ pub unsafe extern "C" fn stream_push(handle: *mut WasmStream, len: usize) -> i32
 /// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stream_flush(handle: *mut WasmStream, partial: u32) -> i32 {
+pub unsafe extern "C" fn stream_flush(handle: *mut WasmStream, mode: u32) -> i32 {
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    let partial = match partial {
-        0 => PartialTick::Keep,
-        1 => PartialTick::Pad,
-        2 => PartialTick::Discard,
-        _ => return -1,
+    let Ok(mode) = FlushMode::try_from(mode) else {
+        return -1;
     };
     let output = &mut handle.output;
     output.count = 0;
-    handle.stream.flush(partial, |frame| output.record(frame));
+    handle.stream.flush(mode, |frame| output.record(frame));
     output.count as i32
 }
 
@@ -250,10 +247,9 @@ pub unsafe extern "C" fn stream_set_input_gain(handle: *mut WasmStream, gain: f3
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    if !(0.0..=16.0).contains(&gain) {
+    if handle.stream.set_input_gain(gain).is_err() {
         return -1;
     }
-    handle.input_gain = gain;
     0
 }
 
@@ -266,6 +262,7 @@ fn control_status(result: Result<(), ControlError>) -> i32 {
         Ok(()) => 0,
         Err(ControlError::Late) => -2,
         Err(ControlError::Full) => -3,
+        Err(_) => -1,
     }
 }
 
@@ -274,7 +271,6 @@ pub struct WasmAnimator {
     input: [f32; ACOUSTIC_WORDS - 2],
     output: [u32; 2 * ANIMATOR_WORDS],
     last: Frame,
-    smoothing: f32,
 }
 
 impl WasmAnimator {
@@ -290,29 +286,15 @@ impl WasmAnimator {
         if self.last.tick != 0 {
             let start = (self.last.tick + 1).max(input.tick.saturating_sub(99));
             for tick in start..input.tick {
-                self.advance(Frame { tick, ..self.last });
+                self.animator.step(Frame { tick, ..self.last });
             }
         }
-        self.advance(input);
+        self.animator.step(input);
         self.last = input;
-    }
-
-    fn advance(&mut self, acoustic: Frame) {
-        let frame = self.animator.step(acoustic);
+        let pair = self.animator.frames();
         let (previous, current) = self.output.split_at_mut(ANIMATOR_WORDS);
-        previous.copy_from_slice(current);
-        pack_frame(frame, current);
-        if self.smoothing < 1.0 {
-            for parameter in [Parameter::JawOpen, Parameter::LipSeal]
-                .into_iter()
-                .chain(Parameter::VOWELS)
-            {
-                let index = parameter as usize + 2;
-                let old = f32::from_bits(previous[index]);
-                let new = f32::from_bits(current[index]);
-                current[index] = (old + self.smoothing * (new - old)).to_bits();
-            }
-        }
+        pack_frame(pair.previous, previous);
+        pack_frame(pair.current, current);
     }
 }
 
@@ -326,7 +308,6 @@ pub extern "C" fn animator_create(persona: u32) -> *mut WasmAnimator {
         input: [0.0; ACOUSTIC_WORDS - 2],
         output: [0; 2 * ANIMATOR_WORDS],
         last: Frame::default(),
-        smoothing: 1.0,
     }))
 }
 
@@ -380,26 +361,49 @@ pub unsafe extern "C" fn animator_step(
 /// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animator_event(handle: *mut WasmAnimator, event: u32, tick: f64) -> i32 {
-    let (Some(handle), Ok(event), Some(tick)) = (
+pub unsafe extern "C" fn animator_set_dialogue(
+    handle: *mut WasmAnimator,
+    mode: u32,
+    tick: f64,
+) -> i32 {
+    let (Some(handle), Ok(mode), Some(tick)) = (
         unsafe { handle.as_mut() },
-        DialogueEvent::try_from(event),
+        DialogueMode::try_from(mode),
         control_tick(tick),
     ) else {
         return -1;
     };
     if tick == 0 {
-        handle.animator.event(event);
+        handle.animator.set_dialogue(mode);
         0
     } else {
-        control_status(handle.animator.event_at(tick, event))
+        control_status(handle.animator.set_dialogue_at(tick, mode))
     }
 }
 
 /// # Safety
 /// A non-null handle must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animator_emotion(
+pub unsafe extern "C" fn animator_set_partner_speaking(
+    handle: *mut WasmAnimator,
+    speaking: bool,
+    tick: f64,
+) -> i32 {
+    let (Some(handle), Some(tick)) = (unsafe { handle.as_mut() }, control_tick(tick)) else {
+        return -1;
+    };
+    if tick == 0 {
+        handle.animator.set_partner_speaking(speaking);
+        0
+    } else {
+        control_status(handle.animator.set_partner_speaking_at(tick, speaking))
+    }
+}
+
+/// # Safety
+/// A non-null handle must be live and exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animator_set_emotion(
     handle: *mut WasmAnimator,
     warmth: f32,
     tension: f32,
@@ -432,14 +436,9 @@ pub unsafe extern "C" fn animator_set_mouth_smoothing(
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    if !(0.0..=1.0).contains(&seconds) {
+    if handle.animator.set_mouth_smoothing(seconds).is_err() {
         return -1;
     }
-    handle.smoothing = if seconds == 0.0 {
-        1.0
-    } else {
-        1.0 - (-(TICK_SECONDS as f32) / seconds).exp()
-    };
     0
 }
 
@@ -488,7 +487,7 @@ mod tests {
             assert!(!raw.is_null());
             assert_eq!(stream_push(raw, 880), 2);
             assert_eq!(stream_flush(raw, 9), -1);
-            assert_eq!(stream_flush(raw, 1), 4);
+            assert_eq!(stream_flush(raw, 0), 4);
             let batch = std::slice::from_raw_parts(stream_batch_ptr(raw), 4 * ACOUSTIC_WORDS);
             assert_eq!(
                 batch
@@ -500,7 +499,7 @@ mod tests {
                 [3, 4, 5, 6]
             );
             assert_eq!(stream_push(raw, 160), 0);
-            assert_eq!(stream_flush(raw, 0), 1);
+            assert_eq!(stream_flush(raw, 1), 1);
             assert_eq!(*stream_batch_ptr(raw), 7);
             assert_eq!(stream_reset(raw, true), 0);
             assert_eq!(*stream_pair_ptr(raw).add(ACOUSTIC_WORDS), 0);

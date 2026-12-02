@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-use crate::Frame;
 use crate::rig::{
     AnimatorFrame, AnimatorFramePair, Dialogue, Mouth, PARAMETER_COUNT, Parameter, Sprite,
     TICK_SECONDS, jaw_open, unit,
 };
+use crate::{Frame, TuningError};
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,20 +40,17 @@ pub struct Emotion {
 }
 
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "offline", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "offline", serde(rename_all = "snake_case"))]
-pub enum DialogueEvent {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogueMode {
+    #[default]
     Automatic,
     Listen,
     Think,
     Speak,
     Interrupt,
-    PartnerStarted,
-    PartnerStopped,
 }
 
-impl TryFrom<u32> for DialogueEvent {
+impl TryFrom<u32> for DialogueMode {
     type Error = ();
 
     fn try_from(value: u32) -> Result<Self, Self::Error> {
@@ -63,8 +60,6 @@ impl TryFrom<u32> for DialogueEvent {
             2 => Ok(Self::Think),
             3 => Ok(Self::Speak),
             4 => Ok(Self::Interrupt),
-            5 => Ok(Self::PartnerStarted),
-            6 => Ok(Self::PartnerStopped),
             _ => Err(()),
         }
     }
@@ -73,6 +68,7 @@ impl TryFrom<u32> for DialogueEvent {
 const CONTROL_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ControlError {
     #[error("the control tick has already been emitted")]
     Late,
@@ -82,7 +78,8 @@ pub enum ControlError {
 
 #[derive(Clone, Copy)]
 enum Control {
-    Event(DialogueEvent),
+    Dialogue(DialogueMode),
+    PartnerSpeaking(bool),
     Emotion(Emotion),
 }
 
@@ -150,6 +147,7 @@ pub struct Animator {
     quiet_ticks: u8,
     recovery_ticks: u8,
     expression_gain: f32,
+    mouth_blend: f32,
     blink_at: u64,
     blink_rng: u32,
 }
@@ -197,15 +195,28 @@ impl Animator {
             quiet_ticks: 0,
             recovery_ticks: 0,
             expression_gain,
+            mouth_blend: 1.0,
             blink_at: 260,
             blink_rng: 0x26fd_8a31,
         }
     }
 
+    #[must_use]
+    pub fn read(&self) -> AnimatorFrame {
+        self.frames.current
+    }
+
+    #[must_use]
+    pub fn sample(&self, seconds: f64) -> AnimatorFrame {
+        self.frames.sample(seconds)
+    }
+
+    #[must_use]
     pub fn frames(&self) -> AnimatorFramePair {
         self.frames
     }
 
+    #[must_use]
     pub fn persona(&self) -> Persona {
         self.persona
     }
@@ -213,7 +224,29 @@ impl Animator {
     pub fn reset(&mut self) {
         let mut controls = std::mem::take(&mut self.controls);
         controls.clear();
-        *self = Self::with_controls(self.persona, controls);
+        *self = Self {
+            mouth_blend: self.mouth_blend,
+            ..Self::with_controls(self.persona, controls)
+        };
+    }
+
+    /// Sets the time constant in seconds for smoothing the continuous mouth weights.
+    /// A value of zero disables smoothing.
+    pub fn set_mouth_smoothing(&mut self, seconds: f32) -> Result<(), TuningError> {
+        if !(0.0..=1.0).contains(&seconds) {
+            return Err(TuningError::MouthSmoothing);
+        }
+        self.mouth_blend = if seconds == 0.0 {
+            1.0
+        } else {
+            1.0 - (-(TICK_SECONDS as f32) / seconds).exp()
+        };
+        Ok(())
+    }
+
+    pub fn with_mouth_smoothing(mut self, seconds: f32) -> Result<Self, TuningError> {
+        self.set_mouth_smoothing(seconds)?;
+        Ok(self)
     }
 
     pub fn set_emotion(&mut self, emotion: Emotion) {
@@ -224,30 +257,39 @@ impl Animator {
         };
     }
 
-    pub fn event(&mut self, event: DialogueEvent) {
-        match event {
-            DialogueEvent::Automatic => self.automatic = true,
-            DialogueEvent::Listen => self.set_dialogue(Dialogue::Listening),
-            DialogueEvent::Think => self.set_dialogue(Dialogue::Thinking),
-            DialogueEvent::Speak => self.set_dialogue(Dialogue::Speaking),
-            DialogueEvent::Interrupt => self.interrupt(),
-            DialogueEvent::PartnerStarted => {
-                if !self.partner {
-                    self.partner_pulse = 24;
-                }
-                self.partner = true;
-                if self.dialogue == Dialogue::Speaking {
-                    self.interrupt();
-                }
-            }
-            DialogueEvent::PartnerStopped => self.partner = false,
+    pub fn set_dialogue(&mut self, mode: DialogueMode) {
+        match mode {
+            DialogueMode::Automatic => self.automatic = true,
+            DialogueMode::Listen => self.enter_dialogue(Dialogue::Listening),
+            DialogueMode::Think => self.enter_dialogue(Dialogue::Thinking),
+            DialogueMode::Speak => self.enter_dialogue(Dialogue::Speaking),
+            DialogueMode::Interrupt => self.interrupt(),
         }
     }
 
-    /// Schedules an event on a future audio tick. Controls on the same tick run in
-    /// submission order. Up to 64 controls can be pending.
-    pub fn event_at(&mut self, tick: u64, event: DialogueEvent) -> Result<(), ControlError> {
-        self.schedule(tick, Control::Event(event))
+    pub fn set_partner_speaking(&mut self, speaking: bool) {
+        if speaking && !self.partner {
+            self.partner_pulse = 24;
+        }
+        self.partner = speaking;
+        if speaking && self.dialogue == Dialogue::Speaking {
+            self.interrupt();
+        }
+    }
+
+    /// Schedules a dialogue mode on a future audio tick. Controls on the same
+    /// tick run in submission order. Up to 64 controls can be pending.
+    pub fn set_dialogue_at(&mut self, tick: u64, mode: DialogueMode) -> Result<(), ControlError> {
+        self.schedule(tick, Control::Dialogue(mode))
+    }
+
+    /// Schedules a partner speaking change on a future audio tick.
+    pub fn set_partner_speaking_at(
+        &mut self,
+        tick: u64,
+        speaking: bool,
+    ) -> Result<(), ControlError> {
+        self.schedule(tick, Control::PartnerSpeaking(speaking))
     }
 
     /// Schedules emotion on a future audio tick.
@@ -268,7 +310,7 @@ impl Animator {
         Ok(())
     }
 
-    fn set_dialogue(&mut self, dialogue: Dialogue) {
+    fn enter_dialogue(&mut self, dialogue: Dialogue) {
         self.automatic = false;
         self.dialogue = dialogue;
         self.voice_streak = 0;
@@ -277,7 +319,7 @@ impl Animator {
     }
 
     fn interrupt(&mut self) {
-        self.set_dialogue(Dialogue::Recovering);
+        self.enter_dialogue(Dialogue::Recovering);
         self.recovery_ticks = 14;
     }
 
@@ -291,7 +333,8 @@ impl Animator {
         while let Some(&(_, control)) = self.controls.front().filter(|(at, _)| *at <= tick) {
             self.controls.pop_front();
             match control {
-                Control::Event(event) => self.event(event),
+                Control::Dialogue(mode) => self.set_dialogue(mode),
+                Control::PartnerSpeaking(speaking) => self.set_partner_speaking(speaking),
                 Control::Emotion(emotion) => self.set_emotion(emotion),
             }
         }
@@ -474,6 +517,16 @@ impl Animator {
             } else {
                 shapes[best]
             };
+        }
+        if self.mouth_blend < 1.0 {
+            for parameter in [Parameter::JawOpen, Parameter::LipSeal]
+                .into_iter()
+                .chain(Parameter::VOWELS)
+            {
+                let weight = &mut values[parameter as usize];
+                let old = previous.get(parameter);
+                *weight = old + self.mouth_blend * (*weight - old);
+            }
         }
         let current = AnimatorFrame {
             level: unit(acoustic.level),

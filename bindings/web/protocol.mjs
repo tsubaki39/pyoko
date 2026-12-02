@@ -26,14 +26,12 @@ export const PARAMETER_MINS = Object.freeze(
 export const Frontend = Object.freeze({ micro: 0, dsp: 1 });
 export const Persona = Object.freeze({ balanced: 0, lively: 1, reserved: 2 });
 
-export const DialogueEvent = Object.freeze({
+export const DialogueMode = Object.freeze({
   automatic: 0,
   listen: 1,
   think: 2,
   speak: 3,
   interrupt: 4,
-  partnerStarted: 5,
-  partnerStopped: 6,
 });
 
 export const MouthNames = Object.freeze([
@@ -52,8 +50,8 @@ export const DialogueNames = Object.freeze([
   "recovering",
 ]);
 export const Tracks = Object.freeze({ mouth: 1, face: 2, body: 4, all: 7 });
-export const PROTOCOL_VERSION = 4;
-const PartialTick = Object.freeze({ keep: 0, pad: 1, discard: 2 });
+export const PROTOCOL_VERSION = 5;
+const FlushMode = Object.freeze({ pad: 0, keep: 1, discard: 2 });
 
 const VALUES_WORD = 2;
 const MOUTH_WORD = VALUES_WORD + Parameters.length;
@@ -135,8 +133,8 @@ export function resolveTick(tick) {
   return tick;
 }
 
-export function resolvePartialTick(partialTick = "keep") {
-  return resolveEnum(partialTick, PartialTick, "partialTick");
+export function resolveFlushMode(flushMode = "pad") {
+  return resolveEnum(flushMode, FlushMode, "flushMode");
 }
 
 export function controlError(status) {

@@ -1,6 +1,6 @@
 //! Shared causal feature extraction and interchangeable acoustic estimators.
 
-use crate::{TICK_HZ, TICK_SECONDS};
+use crate::{TICK_HZ, TICK_SECONDS, TuningError};
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use half::f16;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
@@ -43,6 +43,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[must_use]
     pub fn seconds(self) -> f64 {
         self.tick as f64 * TICK_SECONDS
     }
@@ -56,6 +57,7 @@ pub struct FramePair {
 
 impl FramePair {
     /// Interpolates all acoustic channels between the two frame times.
+    #[must_use]
     pub fn sample(self, seconds: f64) -> Frame {
         let fraction = crate::pair_fraction(self.previous.tick, self.current.tick, seconds);
         if fraction == 1.0 {
@@ -125,18 +127,31 @@ impl SampleRateError {
     }
 }
 
-/// Handling of the final incomplete 10 ms audio tick.
+/// What to do with incomplete audio when flushing the stream.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "offline", derive(clap::ValueEnum))]
-pub enum PartialTick {
-    /// Pad the tick to its boundary with silence.
+pub enum FlushMode {
+    /// Pad the final tick with silence and close the segment.
     #[default]
-    Pad,
-    /// Emit only complete ticks.
-    Discard,
-    /// Drain complete ticks, retaining incomplete PCM for the next push.
-    #[cfg_attr(feature = "offline", value(skip))]
-    Keep,
+    Pad = 0,
+    /// Drain complete ticks and retain incomplete PCM for the next push.
+    Keep = 1,
+    /// Drop incomplete PCM and close the segment.
+    Discard = 2,
+}
+
+impl TryFrom<u32> for FlushMode {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Pad),
+            1 => Ok(Self::Keep),
+            2 => Ok(Self::Discard),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Treatment of the adaptive normalization statistics when resetting a stream.
@@ -234,6 +249,7 @@ fn spectral_basis() -> &'static SpectralBasis {
 pub struct LipSync<F = Micro> {
     analyzer: PcmAnalyzer,
     frontend: F,
+    input_gain: f32,
     input_samples: u64,
     input_tick_base: u64,
     output: LipSyncOutput,
@@ -314,6 +330,7 @@ impl<F: Frontend> LipSync<F> {
         Ok(Self {
             analyzer,
             frontend,
+            input_gain: 1.0,
             input_samples: 0,
             input_tick_base: 0,
             output: LipSyncOutput {
@@ -326,14 +343,36 @@ impl<F: Frontend> LipSync<F> {
         })
     }
 
+    #[must_use]
     pub fn sample_rate(&self) -> u32 {
         self.analyzer.input_rate
     }
 
+    /// Sets the PCM multiplier applied before clipping and resampling.
+    pub fn set_input_gain(&mut self, gain: f32) -> Result<(), TuningError> {
+        if !(0.0..=16.0).contains(&gain) {
+            return Err(TuningError::InputGain);
+        }
+        self.input_gain = gain;
+        Ok(())
+    }
+
+    pub fn with_input_gain(mut self, gain: f32) -> Result<Self, TuningError> {
+        self.set_input_gain(gain)?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn read(&self) -> Frame {
+        self.output.frames.current
+    }
+
+    #[must_use]
     pub fn frames(&self) -> FramePair {
         self.output.frames
     }
 
+    #[must_use]
     pub fn sample(&self, seconds: f64) -> Frame {
         self.frames().sample(seconds)
     }
@@ -342,16 +381,18 @@ impl<F: Frontend> LipSync<F> {
         self.input_samples += pcm.len() as u64;
         let frontend = &mut self.frontend;
         let output = &mut self.output;
-        self.analyzer.push(pcm, |row| {
+        self.analyzer.push_with_gain(pcm, self.input_gain, |row| {
             output.last_features = *row;
             output.step(frontend, row, &mut emit);
         });
     }
 
+    #[must_use]
     pub fn lookahead_ticks(&self) -> usize {
         self.output.levels.len()
     }
 
+    #[must_use]
     pub fn input_ticks(&self) -> u64 {
         self.input_tick_base + complete_ticks(self.input_samples, self.analyzer.input_rate)
     }
@@ -376,8 +417,8 @@ impl<F: Frontend> LipSync<F> {
     /// Pad and Discard close the current segment and retain CMVN for the next one.
     /// Keep retains the PCM analysis history and any partial tick. Draining
     /// restarts model lookahead so synthetic tail features stay in this segment.
-    pub fn flush(&mut self, partial: PartialTick, mut emit: impl FnMut(Frame)) {
-        if partial == PartialTick::Pad {
+    pub fn flush(&mut self, mode: FlushMode, mut emit: impl FnMut(Frame)) {
+        if mode == FlushMode::Pad {
             self.pad_to_tick(0, &mut emit);
         }
         let ticks = self.input_ticks();
@@ -388,11 +429,11 @@ impl<F: Frontend> LipSync<F> {
                 self.output.step(&mut self.frontend, &tail, &mut emit);
             }
         }
-        if pending || partial != PartialTick::Keep {
+        if pending || mode != FlushMode::Keep {
             self.frontend.reset();
             self.output.reset_history();
         }
-        if partial != PartialTick::Keep {
+        if mode != FlushMode::Keep {
             self.analyzer.reset(Cmvn::Preserve);
             self.input_tick_base = ticks;
             self.input_samples = 0;
@@ -483,8 +524,18 @@ impl PcmAnalyzer {
         })
     }
 
-    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(&[f32; FEATURE_COUNT])) {
+    pub fn push(&mut self, pcm: &[f32], emit: impl FnMut(&[f32; FEATURE_COUNT])) {
+        self.push_with_gain(pcm, 1.0, emit);
+    }
+
+    fn push_with_gain(
+        &mut self,
+        pcm: &[f32],
+        gain: f32,
+        mut emit: impl FnMut(&[f32; FEATURE_COUNT]),
+    ) {
         for &input in pcm {
+            let input = input * gain;
             let mut sample = if input.is_finite() {
                 input.clamp(-1.0, 1.0)
             } else {
@@ -767,6 +818,7 @@ pub struct Micro {
 pub struct WeightError;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LipSyncLoadError {
     #[error(transparent)]
     SampleRate(#[from] SampleRateError),

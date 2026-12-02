@@ -1,6 +1,6 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use pyoko::{
-    PartialTick, Persona,
+    FlushMode, Persona,
     frontend::{Dsp, Frontend, Micro},
     offline::{Alignment, CompileOptions, compile, read_wav},
     profile::{Profile, ProfileSpec, Track, TrackMask},
@@ -22,7 +22,7 @@ struct Cli {
 enum Command {
     /// Compile a WAV file to motion3 JSON, VRMA, or animation IR JSON.
     #[command(args_override_self = true)]
-    Compile(CompileArgs),
+    Compile(Box<CompileArgs>),
     /// Print a built-in retargeting profile.
     Profile { kind: ProfileKind },
 }
@@ -37,13 +37,20 @@ struct CompileArgs {
     weights: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = CompileOptions::default().persona)]
     persona: Persona,
+    /// Multiply input PCM before acoustic analysis (0 to 16).
+    #[arg(long, default_value_t = CompileOptions::default().input_gain)]
+    input_gain: f32,
+    /// Smooth continuous mouth weights with a time constant in seconds (0 to 1).
+    #[arg(long, default_value_t = CompileOptions::default().mouth_smoothing)]
+    mouth_smoothing: f32,
     #[arg(long, default_value_t = CompileOptions::default().lookahead_ticks)]
     lookahead_ticks: u8,
     #[arg(long, default_value_t = CompileOptions::default().tail_ticks)]
     tail_ticks: u16,
-    /// Pad or discard an incomplete final 10 ms audio tick.
-    #[arg(long, value_enum, default_value_t = CompileOptions::default().partial_tick)]
-    partial_tick: PartialTick,
+    /// How to handle an incomplete final 10 ms audio tick.
+    /// Keep retains it for a later push in streaming, so a standalone export emits only full ticks.
+    #[arg(long, value_enum, default_value_t = CompileOptions::default().flush_mode)]
+    flush_mode: FlushMode,
     #[arg(long, default_value_t = 0.012)]
     tolerance: f32,
     #[arg(long)]
@@ -118,7 +125,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
-        Some(Command::Compile(args)) => compile_file(args),
+        Some(Command::Compile(args)) => compile_file(*args),
         Some(Command::Profile { kind }) => {
             let spec = match kind {
                 ProfileKind::Live2d => ProfileSpec::live2d(),
@@ -143,9 +150,11 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
         dsp,
         weights,
         persona,
+        input_gain,
+        mouth_smoothing,
         lookahead_ticks,
         tail_ticks,
-        partial_tick,
+        flush_mode,
         tolerance,
         alignment,
         profile,
@@ -190,9 +199,11 @@ fn compile_file(args: CompileArgs) -> Result<(), Box<dyn Error>> {
         frontend,
         CompileOptions {
             persona,
+            input_gain,
+            mouth_smoothing,
             lookahead_ticks,
             tail_ticks,
-            partial_tick,
+            flush_mode,
         },
         alignment,
     )?;
@@ -231,7 +242,33 @@ mod tests {
         assert_eq!(args.lookahead_ticks, defaults.lookahead_ticks);
         assert_eq!(args.tail_ticks, defaults.tail_ticks);
         assert_eq!(args.persona, defaults.persona);
+        assert_eq!(args.flush_mode, FlushMode::Pad);
+        assert_eq!(args.input_gain, 1.0);
+        assert_eq!(args.mouth_smoothing, 0.0);
         assert_eq!(args.tracks, [Track::Mouth, Track::Face]);
+    }
+
+    #[test]
+    fn accepts_explicit_flush_mode_and_tuning() {
+        let cli = Cli::try_parse_from([
+            "pyoko",
+            "compile",
+            "input.wav",
+            "output.json",
+            "--flush-mode",
+            "keep",
+            "--input-gain",
+            "0",
+            "--mouth-smoothing",
+            "0.25",
+        ])
+        .unwrap();
+        let Some(Command::Compile(args)) = cli.command else {
+            panic!("expected compile");
+        };
+        assert_eq!(args.flush_mode, FlushMode::Keep);
+        assert_eq!(args.input_gain, 0.0);
+        assert_eq!(args.mouth_smoothing, 0.25);
     }
 
     #[test]

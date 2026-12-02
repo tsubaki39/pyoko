@@ -50,7 +50,7 @@ class PyokoProcessor extends AudioWorkletProcessor {
           this.port.postMessage({ kind: "ack", id });
           break;
         case "flush": {
-          stream.flushPcm(data.partialTick);
+          stream.flushPcm(data.flushMode);
           this.publish();
           this.sendSnapshot();
           this.port.postMessage({ kind: "ack", id });

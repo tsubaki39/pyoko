@@ -16,26 +16,43 @@ enum {
     PYOKO_PARAMETER_EYE_WIDE, PYOKO_PARAMETER_COUNT
 };
 typedef uint32_t PyokoParameter;
+
 enum { PYOKO_FRONTEND_MICRO, PYOKO_FRONTEND_DSP };
+typedef uint32_t PyokoFrontend;
+
 enum { PYOKO_PERSONA_BALANCED, PYOKO_PERSONA_LIVELY, PYOKO_PERSONA_RESERVED };
-enum { PYOKO_PARTIAL_TICK_KEEP, PYOKO_PARTIAL_TICK_PAD, PYOKO_PARTIAL_TICK_DISCARD };
+typedef uint32_t PyokoPersona;
+
+enum { PYOKO_FLUSH_MODE_PAD, PYOKO_FLUSH_MODE_KEEP, PYOKO_FLUSH_MODE_DISCARD };
+typedef uint32_t PyokoFlushMode;
+
 enum {
-    PYOKO_EVENT_AUTOMATIC, PYOKO_EVENT_LISTEN, PYOKO_EVENT_THINK, PYOKO_EVENT_SPEAK,
-    PYOKO_EVENT_INTERRUPT, PYOKO_EVENT_PARTNER_STARTED, PYOKO_EVENT_PARTNER_STOPPED
+    PYOKO_DIALOGUE_MODE_AUTOMATIC, PYOKO_DIALOGUE_MODE_LISTEN, PYOKO_DIALOGUE_MODE_THINK,
+    PYOKO_DIALOGUE_MODE_SPEAK, PYOKO_DIALOGUE_MODE_INTERRUPT
 };
+typedef uint32_t PyokoDialogueMode;
+
 enum {
     PYOKO_DIALOGUE_LISTENING, PYOKO_DIALOGUE_THINKING, PYOKO_DIALOGUE_SPEAKING,
     PYOKO_DIALOGUE_RECOVERING
 };
+typedef uint32_t PyokoDialogue;
+
 enum {
     PYOKO_MOUTH_CLOSED, PYOKO_MOUTH_NEUTRAL_OPEN, PYOKO_MOUTH_A, PYOKO_MOUTH_I,
     PYOKO_MOUTH_U, PYOKO_MOUTH_E, PYOKO_MOUTH_O
 };
+typedef uint32_t PyokoMouth;
+
 enum { PYOKO_PROFILE_KIND_LIVE2D, PYOKO_PROFILE_KIND_VRM0, PYOKO_PROFILE_KIND_VRM1 };
+typedef uint32_t PyokoProfileKind;
+
 enum {
     PYOKO_TRACK_NONE = 0, PYOKO_TRACK_MOUTH = 1, PYOKO_TRACK_FACE = 2, PYOKO_TRACK_BODY = 4,
     PYOKO_TRACK_ALL = 7
 };
+typedef uint32_t PyokoTrack;
+
 
 
 enum PyokoStatus
@@ -52,6 +69,8 @@ enum PyokoStatus
   PYOKO_STATUS_INVALID_ARGUMENT = 6,
   PYOKO_STATUS_CONTROL_LATE = 7,
   PYOKO_STATUS_CONTROL_QUEUE_FULL = 8,
+  PYOKO_STATUS_INVALID_PROFILE_KIND = 9,
+  PYOKO_STATUS_INVALID_PROFILE = 10,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -67,10 +86,8 @@ typedef struct PyokoAnimator PyokoAnimator;
 
 typedef struct PyokoProfile PyokoProfile;
 
-typedef uint32_t PyokoFrontend;
-
 /*
- Zero initialization selects the bundled Micro frontend at 16 kHz.
+ Zero initialization selects the bundled Micro frontend at 16 kHz and unity gain.
  */
 typedef struct PyokoConfig {
   /*
@@ -83,6 +100,14 @@ typedef struct PyokoConfig {
    */
   const void *weights;
   size_t weights_len;
+  /*
+   PCM multiplier from 0 to 16. A zero-initialized field uses unity gain.
+   */
+  float input_gain;
+  /*
+   Set true to use an explicit gain of zero (mute).
+   */
+  bool has_input_gain;
 } PyokoConfig;
 
 typedef struct PyokoFrame {
@@ -103,13 +128,16 @@ typedef struct PyokoFrame {
  */
 typedef void (*PyokoFrameEmit)(void *user, const struct PyokoFrame *frame);
 
-typedef uint32_t PyokoPartialTick;
-
-typedef uint32_t PyokoPersona;
-
-typedef uint32_t PyokoMouth;
-
-typedef uint32_t PyokoDialogue;
+/*
+ Zero initialization selects the balanced persona with mouth smoothing disabled.
+ */
+typedef struct PyokoAnimatorConfig {
+  PyokoPersona persona;
+  /*
+   Time constant in seconds from 0 to 1. Zero disables smoothing.
+   */
+  float mouth_smoothing;
+} PyokoAnimatorConfig;
 
 typedef struct PyokoAnimatorFrame {
   uint64_t tick;
@@ -120,17 +148,11 @@ typedef struct PyokoAnimatorFrame {
   float level;
 } PyokoAnimatorFrame;
 
-typedef uint32_t PyokoEvent;
-
 typedef struct PyokoEmotion {
   float warmth;
   float tension;
   float surprise;
 } PyokoEmotion;
-
-typedef uint32_t PyokoProfileKind;
-
-typedef uint32_t PyokoTrack;
 
 #ifdef __cplusplus
 extern "C" {
@@ -177,7 +199,14 @@ size_t pyoko_lookahead_ticks(const struct Pyoko *handle);
 uint32_t pyoko_sample_rate(const struct Pyoko *handle);
 
 /*
- An optional callback receives each newly emitted tick. Pass NULL to sample later.
+ Sets the PCM multiplier applied before analysis. Zero mutes the stream.
+ # Safety
+ A non-null handle must be live and exclusively accessible.
+ */
+PyokoStatus pyoko_set_input_gain(struct Pyoko *handle, float gain);
+
+/*
+ An optional callback receives each newly emitted tick. Pass NULL to read later.
  # Safety
  The handle must be live and exclusively accessible. Data must be readable
  for len floats, or may be NULL when len is zero. If provided, the callback
@@ -190,14 +219,12 @@ PyokoStatus pyoko_push(struct Pyoko *handle,
                        void *user);
 
 /*
+ Drains the stream. PYOKO_FLUSH_MODE_PAD (0) pads an incomplete final tick.
  # Safety
  The handle must be live and exclusively accessible. An optional callback
  must not access the handle while flush is in progress.
  */
-PyokoStatus pyoko_flush(struct Pyoko *handle,
-                        PyokoPartialTick partial,
-                        PyokoFrameEmit emit,
-                        void *user);
+PyokoStatus pyoko_flush(struct Pyoko *handle, PyokoFlushMode mode, PyokoFrameEmit emit, void *user);
 
 /*
  # Safety
@@ -206,16 +233,33 @@ PyokoStatus pyoko_flush(struct Pyoko *handle,
 PyokoStatus pyoko_reset(struct Pyoko *handle, bool preserve_cmvn);
 
 /*
+ Copies the latest frame, or the tick-zero frame before any audio is emitted.
  # Safety
  The handle must be live. Output must be writable for one frame and disjoint.
+ */
+PyokoStatus pyoko_read(const struct Pyoko *handle, struct PyokoFrame *output);
+
+/*
+ # Safety
+ The handle and output follow the rules of pyoko_read.
  */
 PyokoStatus pyoko_sample(const struct Pyoko *handle, double seconds, struct PyokoFrame *output);
 
 /*
+ Creates an animator. NULL config selects the defaults. Status is optional.
  # Safety
- A non-null status pointer must be aligned and writable.
+ A non-null config must be aligned and readable. A non-null status pointer
+ must be aligned, writable and disjoint from the config.
  */
-struct PyokoAnimator *pyoko_animator_create(PyokoPersona persona, PyokoStatus *status);
+struct PyokoAnimator *pyoko_animator_create(const struct PyokoAnimatorConfig *config,
+                                            PyokoStatus *status);
+
+/*
+ Sets the mouth smoothing time constant in seconds. Zero disables smoothing.
+ # Safety
+ A non-null handle must be live and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_set_mouth_smoothing(struct PyokoAnimator *handle, float seconds);
 
 /*
  # Safety
@@ -234,8 +278,16 @@ PyokoStatus pyoko_animator_step(struct PyokoAnimator *handle,
                                 struct PyokoAnimatorFrame *output);
 
 /*
+ Copies the latest animation frame, including the initial tick-zero frame.
  # Safety
- The handle and output follow the rules of pyoko_sample.
+ The handle must be live. Output must be writable for one frame and disjoint.
+ */
+PyokoStatus pyoko_animator_read(const struct PyokoAnimator *handle,
+                                struct PyokoAnimatorFrame *output);
+
+/*
+ # Safety
+ The handle and output follow the rules of pyoko_animator_read.
  */
 PyokoStatus pyoko_animator_sample(const struct PyokoAnimator *handle,
                                   double seconds,
@@ -245,13 +297,19 @@ PyokoStatus pyoko_animator_sample(const struct PyokoAnimator *handle,
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_animator_event(struct PyokoAnimator *handle, PyokoEvent event);
+PyokoStatus pyoko_animator_set_dialogue(struct PyokoAnimator *handle, PyokoDialogueMode mode);
+
+/*
+ # Safety
+ A non-null handle must be live and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_set_partner_speaking(struct PyokoAnimator *handle, bool speaking);
 
 /*
  # Safety
  A non-null handle must be valid and exclusively accessible.
  */
-PyokoStatus pyoko_animator_emotion(struct PyokoAnimator *handle, struct PyokoEmotion emotion);
+PyokoStatus pyoko_animator_set_emotion(struct PyokoAnimator *handle, struct PyokoEmotion emotion);
 
 /*
  # Safety
@@ -260,29 +318,47 @@ PyokoStatus pyoko_animator_emotion(struct PyokoAnimator *handle, struct PyokoEmo
 PyokoStatus pyoko_animator_reset(struct PyokoAnimator *handle);
 
 /*
- Schedules a dialogue event on a future audio tick.
+ Schedules a dialogue mode on a future audio tick.
  # Safety
  A non-null handle must be live and exclusively accessible.
  */
-PyokoStatus pyoko_animator_event_at(struct PyokoAnimator *handle, uint64_t tick, PyokoEvent event);
+PyokoStatus pyoko_animator_set_dialogue_at(struct PyokoAnimator *handle,
+                                           uint64_t tick,
+                                           PyokoDialogueMode mode);
+
+/*
+ Schedules a partner speaking change on a future audio tick.
+ # Safety
+ A non-null handle must be live and exclusively accessible.
+ */
+PyokoStatus pyoko_animator_set_partner_speaking_at(struct PyokoAnimator *handle,
+                                                   uint64_t tick,
+                                                   bool speaking);
 
 /*
  Schedules an emotion baseline on a future audio tick.
  # Safety
  A non-null handle must be live and exclusively accessible.
  */
-PyokoStatus pyoko_animator_emotion_at(struct PyokoAnimator *handle,
-                                      uint64_t tick,
-                                      struct PyokoEmotion emotion);
+PyokoStatus pyoko_animator_set_emotion_at(struct PyokoAnimator *handle,
+                                          uint64_t tick,
+                                          struct PyokoEmotion emotion);
 
-struct PyokoProfile *pyoko_profile_create(PyokoProfileKind kind);
+/*
+ Creates a built-in retargeting profile. Status is optional.
+ # Safety
+ A non-null status pointer must be aligned and writable.
+ */
+struct PyokoProfile *pyoko_profile_create(PyokoProfileKind kind, PyokoStatus *status);
 
 /*
  Loads a profile from UTF-8 JSON. Destination IDs cannot contain NUL.
+ Status is optional.
  # Safety
  Non-null JSON must be readable up to and including its terminating NUL.
+ A non-null status pointer must be aligned, writable and disjoint from JSON.
  */
-struct PyokoProfile *pyoko_profile_from_json(const char *json);
+struct PyokoProfile *pyoko_profile_from_json(const char *json, PyokoStatus *status);
 
 /*
  # Safety

@@ -19,7 +19,7 @@ let (mut audio, frames) = connect(LipSync::new(48_000)?);
 app.insert_resource(frames).add_plugins(PyokoPlugin);
 ```
 
-Feed PCM via `audio.push` / `audio.flush` and read `Res<LipSyncFrames>` in `Update`. Pair with `Animator` in Bevy for facial and head animation.
+Feed PCM via `audio.push` / `audio.flush` and read `Res<LipSyncFrames>` in `Update`, or use `LipSyncReceiver` for per-entity streams. Pair with `Animator` in Bevy for facial and head animation.
 
 The full engine API is available through `bevy_pyoko::pyoko`. See the [pyoko repository](https://github.com/tsubaki39/pyoko) for configuration, retargeting profiles (`Live2D` / `VRM`), and custom weights.
 
