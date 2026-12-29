@@ -1,0 +1,34 @@
+{
+  "name": "pyoko-web",
+  "version": "0.6.0",
+  "description": "Real-time lip sync for Live2D and VRM from streaming speech",
+  "keywords": ["lip-sync", "viseme", "live2d", "vrm", "audioworklet", "wasm"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsubaki39/pyoko.git",
+    "directory": "web"
+  },
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node build.mjs && node --test pyoko.test.mjs",
+    "prepack": "node build.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./pyoko.d.ts",
+      "default": "./pyoko.mjs"
+    },
+    "./worklet": "./pyoko-worklet.mjs",
+    "./pyoko.wasm": "./pyoko.wasm"
+  },
+  "types": "./pyoko.d.ts",
+  "files": [
+    "pyoko.mjs",
+    "pyoko-worklet.mjs",
+    "pyoko.d.ts",
+    "pyoko.wasm",
+    "LICENSE-*"
+  ]
+}

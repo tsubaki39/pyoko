@@ -1,6 +1,5 @@
-target/
-/training/.venv/
-/training/data/
-/training/runs/
-/bindings/web/pyoko.wasm
-__pycache__/
+/target/
+/web/pyoko.wasm
+/web/README.md
+/web/LICENSE-*
+/dist/

@@ -1,0 +1,19 @@
+[package]
+name = "pyoko-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+description = "C and WebAssembly interface to pyoko"
+
+[features]
+default = ["bundled"]
+bundled = ["pyoko/bundled"]
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+pyoko = { path = "..", default-features = false }

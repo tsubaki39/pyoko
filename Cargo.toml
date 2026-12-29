@@ -1,71 +1,42 @@
 [workspace]
-members = ["bindings/bevy", "bindings/c", "bindings/python"]
-exclude = ["bindings/wasm"]
-default-members = ["."]
+members = ["c"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.0"
-categories = ["multimedia::audio", "game-development"]
+version = "0.6.0"
 edition = "2024"
-keywords = ["lip-sync", "viseme", "live2d", "vrm", "audio"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tsubaki39/pyoko"
-rust-version = "1.95"
-
-[workspace.dependencies]
-pyoko = { version = "0.5.0", path = ".", default-features = false }
+rust-version = "1.98"
 
 [package]
 name = "pyoko"
 version.workspace = true
 categories = ["multimedia::audio", "game-development", "wasm"]
-documentation = "https://docs.rs/pyoko"
 edition.workspace = true
-include = [
-  "/Cargo.toml",
-  "/README.md",
-  "/LICENSE-*",
-  "/src/**",
-  "/assets/**",
-  "/examples/**",
-  "/tests/**",
-]
-keywords.workspace = true
+include = ["/src/**", "/assets/toneprism.gguf", "/tests/**", "/README.md", "/LICENSE-*"]
+keywords = ["lip-sync", "viseme", "live2d", "vrm", "audio"]
 license.workspace = true
-readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
-description = "Pure-Rust, CPU-only real-time lip-sync engine for Mandarin, Japanese, and English, with optional animation and Live2D/VRM retargeting"
+description = "Real-time lip sync for Live2D and VRM from streaming speech"
 
 [features]
-default = ["bundled-weights"]
-bundled-weights = []
-profiles = ["dep:serde", "dep:serde_json"]
-offline = ["dep:clap", "dep:glam", "dep:gltf", "dep:hound", "profiles"]
+default = ["bundled"]
+bundled = []
 
 [dependencies]
-biquad = "0.6"
-clap = { version = "4.5", features = ["derive"], optional = true }
-glam = { version = "0.34", optional = true }
-gltf = { version = "1.4", default-features = false, features = [
-  "extensions",
-  "names",
-], optional = true }
-half = { version = "2", default-features = false }
-hound = { version = "3.5", optional = true }
-realfft = "3.5"
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+microfft = { version = "0.6", default-features = false, features = ["size-512"] }
+paperhako = { version = "0.1.1", default-features = false, features = ["simd"] }
 thiserror = "2"
 
-[[bin]]
-name = "pyoko"
-path = "src/bin/pyoko.rs"
-required-features = ["offline"]
-
 [profile.release]
-opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.wasm]
+inherits = "release"
+panic = "abort"
+lto = "fat"
+strip = "symbols"
